@@ -91,6 +91,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("HORIZON_GRAPHICS_API", graphicsApi, true);
 
             int maxHz = org.freedomsmp.client.FreedomGraphicsProbe.getMaxRefreshHz(this);
+            android.util.Log.i("FreebuffDiag", "budget=" + isBudget + " safe=" + isSafeMode + " maxHz=" + maxHz + " api=" + backendOverride);
             int effectiveMaxHz = (isBudget || isSafeMode) ? 60 : maxHz;
             android.system.Os.setenv("FREEDOM_MAX_REFRESH_HZ", String.valueOf(effectiveMaxHz), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
@@ -666,10 +667,31 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     int effectivePreferredHz = preferredHz;
                     // Budget/safe devices always lock to 60 Hz, even when the
                     // game requests 120 through device preferences.
-                    if (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
+                    boolean lowMem = false;
+                    try {
+                        android.app.ActivityManager am = (android.app.ActivityManager) activity
+                                .getApplicationContext()
+                                .getSystemService(android.content.Context.ACTIVITY_SERVICE);
+                        if (am != null) {
+                            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                            am.getMemoryInfo(mi);
+                            lowMem = mi.totalMem > 0 && mi.totalMem <= 6800000000L;
+                        }
+                    } catch (Throwable ignored) {}
+                    if (lowMem
+                            || org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
                             || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity)) {
                         effectivePreferredHz = 60;
                     }
+                    try {
+                        String cap = android.system.Os.getenv("FREEDOM_MAX_REFRESH_HZ");
+                        if (cap != null) {
+                            int capHz = Integer.parseInt(cap.trim());
+                            if (capHz > 0 && (effectivePreferredHz <= 0 || effectivePreferredHz > capHz)) {
+                                effectivePreferredHz = capHz;
+                            }
+                        }
+                    } catch (Throwable ignored) {}
                     android.view.Display.Mode current = display.getMode();
                     android.view.Display.Mode[] modes = display.getSupportedModes();
                     android.view.Display.Mode best = current;
