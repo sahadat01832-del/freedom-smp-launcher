@@ -105,7 +105,9 @@ public final class FreedomGraphicsProbe {
             long version = ctx.getApplicationContext().getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0).getLongVersionCode();
             int lastVersion = sp.getInt(KEY_LAST_SEEN_VERSION, 0);
-            if (lastVersion != 0 && lastVersion != (int) version) {
+            if (lastVersion != (int) version) {
+                // Also runs for an update from a build that never stored the
+                // version (lastVersion == 0), which is the first fixed upgrade.
                 sp.edit()
                         .remove(KEY_BOOT_PENDING)
                         .remove(KEY_BLACKLIST_MASK)
@@ -113,10 +115,8 @@ public final class FreedomGraphicsProbe {
                         .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                         .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                         .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                        .putInt(KEY_LAST_SEEN_VERSION, (int) version)
                         .commit();
-            }
-            if (lastVersion != (int) version) {
-                sp.edit().putInt(KEY_LAST_SEEN_VERSION, (int) version).apply();
             }
         } catch (Throwable ignored) {}
         int pending = sp.getInt(KEY_BOOT_PENDING, 0);
