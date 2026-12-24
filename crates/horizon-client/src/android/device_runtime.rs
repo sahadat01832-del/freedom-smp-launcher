@@ -118,6 +118,10 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
                     }
                 }
                 if r.window != ptr || r.hz != requested {
+                    log::info!(
+                        "Android frame pacing: hz={hz} requested={requested} fixed={fixed_source} env={:?} mem_low={low_mem}",
+                        std::env::var("FREEDOM_MAX_REFRESH_HZ").ok().as_deref()
+                    );
                     unsafe {
                         let p = r.symbol(c"ANativeWindow_setFrameRate");
                         r.rate_status = if p.is_null() {
@@ -125,11 +129,13 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
                         } else {
                             let f: unsafe extern "C" fn(*mut c_void, f32, i8) -> i32 =
                                 std::mem::transmute(p);
-                            f(
+                            let status = f(
                                 ptr as *mut c_void,
                                 f32::from(requested),
                                 if fixed_source { 1 } else { 0 },
-                            )
+                            );
+                            log::info!("Android frame pacing: setFrameRate status={status}");
+                            status
                         };
                     }
                     if active {
