@@ -88,27 +88,27 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
                 // Budget/safe devices cap the panel through FREEDOM_MAX_REFRESH_HZ;
                 // an uncapped 120 request would override the 60 Hz pin and make
                 // SurfaceFlinger flip between 120 and 60.
+                let env_cap = std::env::var("FREEDOM_MAX_REFRESH_HZ")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                    .filter(|m| *m > 0);
+                // Fallback when the Java-set env var is not visible: cap any
+                // phone with <= 8 GB RAM (budget/safe device class) to 60 Hz.
+                let low_mem = env_cap.is_none()
+                    && std::fs::read_to_string("/proc/meminfo")
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .find_map(|l| l.strip_prefix("MemTotal:"))
+                                .and_then(|v| {
+                                    v.split_whitespace()
+                                        .next()
+                                        .and_then(|n| n.parse::<u64>().ok())
+                                })
+                        })
+                        .is_some_and(|kb| kb <= 7_900_000);
                 let mut fixed_source = false;
                 if active && requested > 60 {
-                    let env_cap = std::env::var("FREEDOM_MAX_REFRESH_HZ")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u16>().ok())
-                        .filter(|m| *m > 0);
-                    // Fallback when the Java-set env var is not visible: cap any
-                    // phone with <= 8 GB RAM (budget/safe device class) to 60 Hz.
-                    let low_mem = env_cap.is_none()
-                        && std::fs::read_to_string("/proc/meminfo")
-                            .ok()
-                            .and_then(|s| {
-                                s.lines()
-                                    .find_map(|l| l.strip_prefix("MemTotal:"))
-                                    .and_then(|v| {
-                                        v.split_whitespace()
-                                            .next()
-                                            .and_then(|n| n.parse::<u64>().ok())
-                                    })
-                            })
-                            .is_some_and(|kb| kb <= 7_900_000);
                     if let Some(max_hz) = env_cap.filter(|m| requested > *m) {
                         requested = max_hz;
                         fixed_source = true;
