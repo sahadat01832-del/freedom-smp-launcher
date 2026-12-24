@@ -346,7 +346,7 @@ impl Config {
             let max_rd = if safe_mode {
                 4
             } else {
-                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6)
+                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5)
             };
             let target_fps = std::env::var("FREEDOM_TARGET_FPS")
                 .ok()
@@ -354,7 +354,7 @@ impl Config {
                 .map(|v| v.clamp(30, 60))
                 .unwrap_or(60);
             // Older builds forced and saved 3-4 chunks on budget phones. Lift
-            // those old capped values to the new 6-chunk default (safe mode
+            // those old capped values to the new 5-chunk default (safe mode
             // keeps 4); the player can lower it again in video settings.
             if !safe_mode && settings.render_distance <= 4 {
                 settings.render_distance = max_rd;

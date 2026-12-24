@@ -22283,7 +22283,7 @@ impl Game<'_> {
                         .map(|v| v.clamp(60, 100))
                         .unwrap_or(if horizon_client::freedom_bridge::low_ram_budget_active() { 72 } else { 100 });
                     self.settings.horizon.resolution_scale = def_scale;
-                    self.settings.render_distance = horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6);
+                    self.settings.render_distance = horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5);
                     self.settings.entity_shadows = false;
                     self.settings.particles = 2;
                     self.settings.clouds = "fast".to_string();
@@ -22454,7 +22454,7 @@ impl Game<'_> {
             let max_rd = if freedom_safe {
                 4
             } else {
-                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6)
+                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5)
             };
             if self.settings.render_distance > max_rd {
                 self.settings.render_distance = max_rd;

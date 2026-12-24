@@ -8,8 +8,20 @@ use std::{
     },
 };
 
-pub const CURRENT_VERSION: &str = "1.1.6";
+/// Fallback when the app version env var is not set (unit tests, desktop).
+pub const CURRENT_VERSION: &str = "1.2.0";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
+
+/// The installed app's version name, set from BuildConfig.VERSION_NAME by the
+/// Android activity. The hardcoded 1.1.6 here made every newer APK (1.2.0)
+/// compare against release v1.1.8 and show an update banner on every launch.
+pub fn current_version() -> String {
+    std::env::var("FREEDOM_APP_VERSION")
+        .ok()
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| CURRENT_VERSION.to_owned())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReleaseInfo {
@@ -81,7 +93,7 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
     let repo = std::env::var("FREEDOM_GITHUB_UPDATE_REPO").ok().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| REPO.to_string());
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let resp = ureq::get(&url)
-        .set("User-Agent", &format!("Freedom SMP-Android/{CURRENT_VERSION}"))
+        .set("User-Agent", &format!("Freedom SMP-Android/{}", current_version()))
         .set("Accept", "application/vnd.github.v3+json")
         .timeout(std::time::Duration::from_secs(12))
         .call()
@@ -100,7 +112,7 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
         .to_owned();
 
     let remote_ver = tag.trim_start_matches('v').trim_start_matches('V');
-    if !is_newer_version(remote_ver, CURRENT_VERSION) {
+    if !is_newer_version(remote_ver, &current_version()) {
         return Ok(None);
     }
 
@@ -146,7 +158,7 @@ pub fn check_in_background() {
                     set_status(UpdateStatus::Available(info));
                 }
                 Ok(None) => {
-                    log::info!("Freedom SMP is up to date (version {CURRENT_VERSION})");
+                    log::info!("Freedom SMP is up to date (version {})", current_version());
                     set_status(UpdateStatus::Idle);
                 }
                 Err(err) => {
@@ -185,7 +197,7 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
                 let apk_path = updates_dir.join(&info.asset_name);
 
                 let resp = ureq::get(&url)
-                    .set("User-Agent", &format!("Freedom SMP-Android/{CURRENT_VERSION}"))
+                    .set("User-Agent", &format!("Freedom SMP-Android/{}", current_version()))
                     .timeout(std::time::Duration::from_secs(60))
                     .call()
                     .map_err(|e| format!("Failed to download update: {e}"))?;

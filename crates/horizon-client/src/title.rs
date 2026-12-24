@@ -2329,9 +2329,15 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     }
                 }
                 #[cfg(target_os = "android")]
+                let app_version = std::env::var("FREEDOM_APP_VERSION")
+                    .ok()
+                    .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "1.2.0".to_owned());
+                #[cfg(target_os = "android")]
                 let version = format!(
-                    "Freedom SMP {} · Android v1.1.6",
-                    horizon_core::VANILLA_VERSION
+                    "Freedom SMP {} · Android v{}",
+                    horizon_core::VANILLA_VERSION, app_version
                 );
                 #[cfg(not(target_os = "android"))]
                 let version = format!("Freedom SMP {}", horizon_core::VANILLA_VERSION);

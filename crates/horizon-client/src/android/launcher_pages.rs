@@ -1319,7 +1319,7 @@ impl Launcher {
 
         let brand_w = (eq_btn_rect[0] - 66.0).max(70.0);
         ui.text(Face::SemiBold, 15.5, 54.0, 10.0, my3_text(), "Freedom SMP");
-        let version_line = "v1.1.6".to_owned();
+        let version_line = format!("v{}", crate::updater::current_version());
         let fitted_version = ui.fit_text(Face::Regular, 11.0, &version_line, brand_w);
         ui.text(
             Face::Regular,
@@ -1786,7 +1786,7 @@ impl Launcher {
                 } else if installed {
                     format!(
                         "CHANGELOG — MINECRAFT 26.3 • FREEDOM SMP v{} (DOWNLOADED)",
-                        crate::updater::CURRENT_VERSION
+                        crate::updater::current_version()
                     )
                 } else {
                     "RELEASE HIGHLIGHTS — MINECRAFT 26.3 • FREEDOM SMP".to_owned()
@@ -4211,7 +4211,7 @@ impl Launcher {
             my3_text(),
             "Freedom SMP Update",
         );
-        let badge_text = format!("v1.1.6  →  v{}", info.version);
+        let badge_text = format!("v{}  →  v{}", crate::updater::current_version(), info.version);
         let badge_w = ui.measure(Face::SemiBold, 11.0, &badge_text) + 16.0;
         let badge_r = [title_x, head_y + 24.0, badge_w, 20.0];
         ui.rounded(

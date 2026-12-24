@@ -97,6 +97,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_MAX_REFRESH_HZ", String.valueOf(effectiveMaxHz), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
             android.system.Os.setenv("FREEDOM_GITHUB_UPDATE_REPO", BuildConfig.GITHUB_UPDATE_REPO, true);
+            // The in-game updater compares GitHub releases with this version.
+            android.system.Os.setenv("FREEDOM_APP_VERSION", BuildConfig.VERSION_NAME, true);
             boolean initPbOn = org.freedomsmp.client.FreedomFloatingMenu.isPerfBoostEnabledPref(this);
             int initPbFlags = org.freedomsmp.client.FreedomFloatingMenu.getPerfBoostFlagsPref(this);
             android.system.Os.setenv("FREEDOM_PERF_BOOST", (initPbOn ? "1:" : "0:") + initPbFlags, true);
@@ -104,11 +106,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
             int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
             if (isBudget || isSafeMode) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
-                // 4 chunks cut the world off after a few blocks. 6 on budget
-                // (4 in safe mode) still fits the memory budget and lets new
-                // chunks stream in while walking.
-                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "4" : "6", true);
-                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", isSafeMode ? "70" : "80", true);
+                // 5 chunks on budget (4 safe) loads new chunks while walking
+                // and keeps outdoor frame rate and memory in range; 70% render
+                // scale cuts the GPU fill cost outdoors.
+                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "4" : "5", true);
+                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", "70", true);
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
             }
             if (isSafeMode) {
