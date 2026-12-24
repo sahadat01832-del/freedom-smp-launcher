@@ -102,8 +102,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
             int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
             if (isBudget || isSafeMode) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
-                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : "4", true);
-                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", isSafeMode ? "65" : "70", true);
+                // 4 chunks cut the world off after a few blocks. 6 on budget
+                // (4 in safe mode) still fits the memory budget and lets new
+                // chunks stream in while walking.
+                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "4" : "6", true);
+                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", isSafeMode ? "70" : "80", true);
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
             }
             if (isSafeMode) {

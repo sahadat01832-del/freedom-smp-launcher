@@ -344,9 +344,9 @@ impl Config {
         let safe_mode = horizon_client::freedom_bridge::safe_mode_active();
         if safe_mode || low_ram {
             let max_rd = if safe_mode {
-                3
+                4
             } else {
-                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(4)
+                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6)
             };
             let target_fps = std::env::var("FREEDOM_TARGET_FPS")
                 .ok()
@@ -361,8 +361,8 @@ impl Config {
             settings.menu_blur = 0;
             settings.particles = 2;
             settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
-            settings.horizon.chunk_updates = if safe_mode { 1 } else { 2 };
-            settings.horizon.upload_budget_kib = if safe_mode { 512 } else { 768 };
+            settings.horizon.chunk_updates = if safe_mode { 2 } else { 4 };
+            settings.horizon.upload_budget_kib = if safe_mode { 768 } else { 1024 };
             settings.horizon.shader_pack.clear();
         } else if self.battery_perf_mode {
             settings.render_distance = settings.render_distance.min(8);

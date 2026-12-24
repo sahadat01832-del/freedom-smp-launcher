@@ -16129,9 +16129,9 @@ impl Game<'_> {
                 let interactive = self.screen != Screen::Playing
                     || self.last_input.elapsed() < Duration::from_millis(120);
                 let effective_chunk_updates = if horizon_client::freedom_bridge::safe_mode_active() {
-                    1usize
+                    2usize
                 } else if horizon_client::freedom_bridge::low_ram_budget_active() {
-                    if g.chunk_updates == 0 { 2 } else { (g.chunk_updates as usize).min(2) }
+                    if g.chunk_updates == 0 { 4 } else { (g.chunk_updates as usize).min(4) }
                 } else {
                     g.chunk_updates as usize
                 };
@@ -22283,7 +22283,7 @@ impl Game<'_> {
                         .map(|v| v.clamp(60, 100))
                         .unwrap_or(if horizon_client::freedom_bridge::low_ram_budget_active() { 72 } else { 100 });
                     self.settings.horizon.resolution_scale = def_scale;
-                    self.settings.render_distance = horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(4);
+                    self.settings.render_distance = horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6);
                     self.settings.entity_shadows = false;
                     self.settings.particles = 2;
                     self.settings.clouds = "fast".to_string();
@@ -22452,9 +22452,9 @@ impl Game<'_> {
         }
         if freedom_safe || horizon_client::freedom_bridge::low_ram_budget_active() {
             let max_rd = if freedom_safe {
-                3
+                4
             } else {
-                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(4)
+                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(6)
             };
             if self.settings.render_distance > max_rd {
                 self.settings.render_distance = max_rd;
