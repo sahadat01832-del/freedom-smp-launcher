@@ -22,6 +22,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private String freedomUsername = "";
     private boolean insetsListenerAttached;
     private Runnable pendingFullscreenSync;
+    private Runnable refreshTicker;
+    private final android.os.Handler uiHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
 
 
     private native void nativeDocumentResult(int request, int result, String uri);
@@ -279,6 +282,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onPause() {
         if (freedomMenu != null) freedomMenu.onPause();
+        if (refreshTicker != null) {
+            uiHandler.removeCallbacks(refreshTicker);
+            refreshTicker = null;
+        }
         super.onPause();
     }
 
@@ -641,6 +648,17 @@ public final class HorizonActivity extends android.app.NativeActivity {
         h.postDelayed(new Runnable() {
             @Override public void run() { applyHighRefreshRate(HorizonActivity.this, 0); }
         }, 4000L);
+        // The native window lifecycle can reset the panel to 120 Hz on some
+        // firmware; re-assert the capped rate while the game is in front.
+        if (refreshTicker != null) uiHandler.removeCallbacks(refreshTicker);
+        refreshTicker = new Runnable() {
+            @Override public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                applyHighRefreshRate(HorizonActivity.this, 0);
+                uiHandler.postDelayed(this, 1500L);
+            }
+        };
+        uiHandler.postDelayed(refreshTicker, 1500L);
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
