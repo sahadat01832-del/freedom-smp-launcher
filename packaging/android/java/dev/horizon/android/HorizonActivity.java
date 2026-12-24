@@ -390,6 +390,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         if (decor != null) decor.requestLayout();
                     }
                 } catch (Throwable ignored) {}
+                applyHighRefreshRate(HorizonActivity.this, 0);
             }
         };
         handler.postDelayed(pendingFullscreenSync, 250L);
@@ -631,6 +632,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             freedomMenu.onResume();
         }
         applyImmersiveFullscreen();
+        sLastFrameRate = 0.0f;
         applyHighRefreshRate(this, 0);
     }
 
@@ -702,26 +704,34 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     if (android.os.Build.VERSION.SDK_INT >= 30
                             && targetRate > 0.0f
                             && Math.abs(sLastFrameRate - targetRate) >= 0.5f) {
-                        sLastFrameRate = targetRate;
                         try {
                             android.view.View decor = window.getDecorView();
-                            if (decor instanceof android.view.ViewGroup) {
-                                android.view.ViewGroup vg = (android.view.ViewGroup) decor;
-                                for (int i = 0; i < vg.getChildCount(); i++) {
-                                    android.view.View child = vg.getChildAt(i);
-                                    if (child instanceof android.view.SurfaceView) {
-                                        android.view.Surface s = ((android.view.SurfaceView) child).getHolder().getSurface();
-                                        if (s != null && s.isValid()) {
-                                            s.setFrameRate(targetRate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
-                                        }
-                                    }
-                                }
-                            }
+                            boolean applied = applyFrameRateToSurfaceViews(decor, targetRate);
+                            if (applied) sLastFrameRate = targetRate;
                         } catch (Throwable ignored) {}
                     }
                 } catch (Throwable ignored) {}
             }
         });
+    }
+
+    /** Finds every SurfaceView below the decor and pins its frame rate. */
+    private static boolean applyFrameRateToSurfaceViews(android.view.View view, float rate) {
+        if (view == null) return false;
+        boolean applied = false;
+        if (view instanceof android.view.SurfaceView) {
+            android.view.Surface s = ((android.view.SurfaceView) view).getHolder().getSurface();
+            if (s != null && s.isValid()) {
+                s.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                applied = true;
+            }
+        } else if (view instanceof android.view.ViewGroup) {
+            android.view.ViewGroup vg = (android.view.ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (applyFrameRateToSurfaceViews(vg.getChildAt(i), rate)) applied = true;
+            }
+        }
+        return applied;
     }
 
     @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
