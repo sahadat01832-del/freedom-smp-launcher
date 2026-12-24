@@ -77,8 +77,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
             // Always disable fake HDR10 (PQ) on Android SDR surfaces.
             android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
-            // Cap background worker threads on mobile CPUs (2 on budget/safe, 3 on mid/high-end).
-            android.system.Os.setenv("HORIZON_WORKER_THREADS", (isBudget || isSafeMode) ? "2" : "3", true);
+            // Chunk generation/meshing workers: 4 on 8-core phones (the engine
+            // caps Android at 4), 2 in safe mode. Two gave budget phones only
+            // two builders, so new chunks arrived one by one.
+            android.system.Os.setenv("HORIZON_WORKER_THREADS", isSafeMode ? "2" : "4", true);
             // Wire explicit graphics backend API to Rust.
             String graphicsApi = "auto";
             if ("gles".equals(backendOverride)) {

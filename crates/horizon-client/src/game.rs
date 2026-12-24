@@ -22591,7 +22591,10 @@ fn freedom_auto_fps_tuner_tick(
             }
             st.low_fps_secs = 0;
         }
-    } else if st.ema_fps >= 62.0 {
+    } else if st.ema_fps >= 55.0 {
+        // The budget target is 60 fps, so a 62 fps restore threshold could
+        // never be reached: a single dip below 50 fps kept the shorter
+        // render distance for the rest of the session.
         st.low_fps_secs = 0;
         st.high_fps_secs = st.high_fps_secs.saturating_add(1);
         if st.high_fps_secs >= 8 {
