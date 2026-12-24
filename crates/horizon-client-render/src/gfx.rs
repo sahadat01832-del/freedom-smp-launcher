@@ -140,22 +140,6 @@ fn gpu_culling_requested(info: &wgpu::AdapterInfo, env: Option<&str>) -> bool {
     env != Some("0") && (env.is_some() || info.device_type != wgpu::DeviceType::Cpu)
 }
 
-/// Android presents only with Fifo at a frame latency of 2, on Vulkan and
-/// GLES alike: Immediate/Mailbox thrash SurfaceFlinger and the hwcomposer on
-/// mobile GPUs. Applied at every surface configuration site (initial,
-/// resize/recreate via `surface_config`/`configure`, and `set_present_mode`)
-/// so no path can leak another mode or latency onto Android; other systems
-/// keep their configured mode and latency untouched.
-fn enforce_present_safety(config: &mut wgpu::SurfaceConfiguration, android: bool) {
-    if android {
-        config.present_mode = wgpu::PresentMode::Fifo;
-        config.desired_maximum_frame_latency = 2;
-    }
-}
-fn enforce_android_present(config: &mut wgpu::SurfaceConfiguration) {
-    enforce_present_safety(config, cfg!(target_os = "android"));
-}
-
 /// The chunk radius past which every section is wholly inside distance fog.
 ///
 /// Fragments at or beyond the environmental fog's end are blended to the fog
@@ -2085,11 +2069,7 @@ impl Renderer {
                 format,
                 width: size.width.clamp(1, max_side),
                 height: size.height.clamp(1, max_side),
-                present_mode: if cfg!(target_os = "android") {
-                    wgpu::PresentMode::Fifo
-                } else {
-                    wgpu::PresentMode::Immediate
-                },
+                present_mode: wgpu::PresentMode::Immediate,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![format],
@@ -4802,9 +4782,8 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             P::Mailbox => Some(PresentMode::Mailbox),
             P::Immediate => Some(PresentMode::Immediate),
         };
-        // Android never presents with Immediate/Mailbox: both thrash
-        // SurfaceFlinger on mobile GPUs, whatever the user setting says.
-        let force_fifo = cfg!(target_os = "android");
+        let force_fifo = cfg!(target_os = "android")
+            && std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1");
         let mode = if force_fifo {
             wgpu::PresentMode::Fifo
         } else {
@@ -4834,9 +4813,16 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         if self.surface.is_none() && self.offscreen.is_none() {
             // A resize can precede Resumed. Keep the windowed renderer suspended
             // until its new ANativeWindow exists; absence is not offscreen intent.
-            if width > 0 && height > 0 {
+            if width > 0 && height > 0
+                && [self.config.width, self.config.height] != [width, height]
+            {
                 self.config.width = width;
                 self.config.height = height;
+                // The depth target must match the frame size even while the
+                // window is suspended, or the first resumed frame fails
+                // validation (depth 697 vs colour 720 after an inset change).
+                self.depth = Self::depth(&self.device, &self.config);
+                self.invalidate_menu_blur();
             }
             self.suspended = true;
             return;
@@ -5568,7 +5554,6 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             config.color_space = hdr.output.color_space();
             config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
-        enforce_android_present(&mut config);
         config
     }
     /// The F3 screen's HDR line while the setting is on: the swapchain HDR presents to with

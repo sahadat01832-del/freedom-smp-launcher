@@ -22,9 +22,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private String freedomUsername = "";
     private boolean insetsListenerAttached;
     private Runnable pendingFullscreenSync;
-    private Runnable refreshTicker;
-    private final android.os.Handler uiHandler =
-            new android.os.Handler(android.os.Looper.getMainLooper());
 
 
     private native void nativeDocumentResult(int request, int result, String uri);
@@ -282,10 +279,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onPause() {
         if (freedomMenu != null) freedomMenu.onPause();
-        if (refreshTicker != null) {
-            uiHandler.removeCallbacks(refreshTicker);
-            refreshTicker = null;
-        }
         super.onPause();
     }
 
@@ -390,13 +383,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 pendingFullscreenSync = null;
                 if (isFinishing() || isDestroyed()) return;
                 applyImmersiveFullscreen();
-                try {
-                    android.view.Window window = getWindow();
-                    if (window != null) {
-                        android.view.View decor = window.getDecorView();
-                        if (decor != null) decor.requestLayout();
-                    }
-                } catch (Throwable ignored) {}
                 applyHighRefreshRate(HorizonActivity.this, 0);
             }
         };
@@ -640,25 +626,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
         }
         applyImmersiveFullscreen();
         applyHighRefreshRate(this, 0);
-        // Re-pin once the SurfaceView's surface exists and again after boot.
-        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
-        h.postDelayed(new Runnable() {
-            @Override public void run() { applyHighRefreshRate(HorizonActivity.this, 0); }
-        }, 1500L);
-        h.postDelayed(new Runnable() {
-            @Override public void run() { applyHighRefreshRate(HorizonActivity.this, 0); }
-        }, 4000L);
-        // The native window lifecycle can reset the panel to 120 Hz on some
-        // firmware; re-assert the capped rate while the game is in front.
-        if (refreshTicker != null) uiHandler.removeCallbacks(refreshTicker);
-        refreshTicker = new Runnable() {
-            @Override public void run() {
-                if (isFinishing() || isDestroyed()) return;
-                applyHighRefreshRate(HorizonActivity.this, 0);
-                uiHandler.postDelayed(this, 1500L);
-            }
-        };
-        uiHandler.postDelayed(refreshTicker, 1500L);
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -683,33 +650,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     android.view.Display display = window.getWindowManager().getDefaultDisplay();
                     if (display == null) return;
                     int effectivePreferredHz = preferredHz;
-                    // Budget/safe devices always lock to 60 Hz, even when the
-                    // game requests 120 through device preferences.
-                    boolean lowMem = false;
-                    try {
-                        android.app.ActivityManager am = (android.app.ActivityManager) activity
-                                .getApplicationContext()
-                                .getSystemService(android.content.Context.ACTIVITY_SERVICE);
-                        if (am != null) {
-                            android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
-                            am.getMemoryInfo(mi);
-                            lowMem = mi.totalMem > 0 && mi.totalMem <= 6800000000L;
-                        }
-                    } catch (Throwable ignored) {}
-                    if (lowMem
-                            || org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
-                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity)) {
+                    if (effectivePreferredHz <= 0
+                            && (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
+                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity))) {
                         effectivePreferredHz = 60;
                     }
-                    try {
-                        String cap = android.system.Os.getenv("FREEDOM_MAX_REFRESH_HZ");
-                        if (cap != null) {
-                            int capHz = Integer.parseInt(cap.trim());
-                            if (capHz > 0 && (effectivePreferredHz <= 0 || effectivePreferredHz > capHz)) {
-                                effectivePreferredHz = capHz;
-                            }
-                        }
-                    } catch (Throwable ignored) {}
                     android.view.Display.Mode current = display.getMode();
                     android.view.Display.Mode[] modes = display.getSupportedModes();
                     android.view.Display.Mode best = current;
@@ -766,7 +711,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         if (view instanceof android.view.SurfaceView) {
             android.view.Surface s = ((android.view.SurfaceView) view).getHolder().getSurface();
             if (s != null && s.isValid()) {
-                s.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                s.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
                 applied = true;
             }
         } else if (view instanceof android.view.ViewGroup) {
