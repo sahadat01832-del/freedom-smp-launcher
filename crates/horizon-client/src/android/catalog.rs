@@ -353,6 +353,12 @@ impl Config {
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .map(|v| v.clamp(30, 60))
                 .unwrap_or(60);
+            // Older builds forced and saved 3-4 chunks on budget phones. Lift
+            // those old capped values to the new 6-chunk default (safe mode
+            // keeps 4) while still honouring lower values the player changed.
+            if !safe_mode && settings.render_distance <= 4 {
+                settings.render_distance = max_rd;
+            }
             settings.render_distance = settings.render_distance.min(max_rd);
             settings.simulation_distance = settings.simulation_distance.min(max_rd);
             settings.max_fps = target_fps;

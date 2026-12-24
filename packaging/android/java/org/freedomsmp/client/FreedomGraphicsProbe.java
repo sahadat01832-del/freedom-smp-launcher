@@ -44,6 +44,7 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_SHADER_BLACKLIST = "shader_blacklist_csv";
     private static final String KEY_LAST_SESSION_CLEAN_EXIT = "last_session_clean_exit";
     private static final String KEY_STARTUP_CRASH_COUNT = "startup_crash_count";
+    private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
     private static final String KEY_JUST_ENTERED_SAFE_MODE = "just_entered_safe_mode";
     private static final String KEY_BACKEND_OVERRIDE = "graphics_backend_override";
@@ -98,6 +99,26 @@ public final class FreedomGraphicsProbe {
 
     public static ProbeResult resolve(Context ctx) {
         SharedPreferences sp = prefs(ctx);
+        // An app update starts the boot guard fresh once: a stale crash guard
+        // from an older build must not pin the new build to Safe Ultra-Low.
+        try {
+            long version = ctx.getApplicationContext().getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0).getLongVersionCode();
+            int lastVersion = sp.getInt(KEY_LAST_SEEN_VERSION, 0);
+            if (lastVersion != 0 && lastVersion != (int) version) {
+                sp.edit()
+                        .remove(KEY_BOOT_PENDING)
+                        .remove(KEY_BLACKLIST_MASK)
+                        .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
+                        .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
+                        .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                        .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                        .commit();
+            }
+            if (lastVersion != (int) version) {
+                sp.edit().putInt(KEY_LAST_SEEN_VERSION, (int) version).apply();
+            }
+        } catch (Throwable ignored) {}
         int pending = sp.getInt(KEY_BOOT_PENDING, 0);
         int blacklist = sp.getInt(KEY_BLACKLIST_MASK, 0);
         boolean justDowngraded = false;
@@ -362,6 +383,12 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_SHADER_PENDING)
                 .remove(KEY_ACTIVE_SHADER)
                 .remove(KEY_SHADER_BLACKLIST)
+                // Reset must also leave Safe Ultra-Low: before this it stayed
+                // on and kept the game at 3-4 chunks after the user reset.
+                .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
+                .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
+                .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                 .commit();
     }
 
