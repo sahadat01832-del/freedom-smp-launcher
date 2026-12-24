@@ -355,7 +355,7 @@ impl Config {
                 .unwrap_or(60);
             // Older builds forced and saved 3-4 chunks on budget phones. Lift
             // those old capped values to the new 6-chunk default (safe mode
-            // keeps 4) while still honouring lower values the player changed.
+            // keeps 4); the player can lower it again in video settings.
             if !safe_mode && settings.render_distance <= 4 {
                 settings.render_distance = max_rd;
             }
