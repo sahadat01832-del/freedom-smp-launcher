@@ -664,9 +664,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     android.view.Display display = window.getWindowManager().getDefaultDisplay();
                     if (display == null) return;
                     int effectivePreferredHz = preferredHz;
-                    if (effectivePreferredHz <= 0
-                            && (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
-                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity))) {
+                    // Budget/safe devices always lock to 60 Hz, even when the
+                    // game requests 120 through device preferences.
+                    if (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
+                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity)) {
                         effectivePreferredHz = 60;
                     }
                     android.view.Display.Mode current = display.getMode();
