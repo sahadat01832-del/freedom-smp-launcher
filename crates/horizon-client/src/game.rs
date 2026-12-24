@@ -22275,66 +22275,41 @@ pub(crate) fn android_reset_bundled_mods() {
 impl Game<'_> {
     fn apply_freedom_bridge_updates(&mut self) {
         if let Some(preset) = horizon_client::freedom_bridge::take_pending_preset() {
-            let (style, label): (u32, &str) = match preset {
-                horizon_client::freedom_bridge::PRESET_SMOOTH => {
-                    let def_scale = std::env::var("FREEDOM_DEFAULT_RENDER_SCALE")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u32>().ok())
-                        .map(|v| v.clamp(60, 100))
-                        .unwrap_or(if horizon_client::freedom_bridge::low_ram_budget_active() { 72 } else { 100 });
-                    self.settings.horizon.resolution_scale = def_scale;
-                    self.settings.render_distance = horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5);
-                    self.settings.entity_shadows = false;
-                    self.settings.particles = 2;
-                    self.settings.clouds = "fast".to_string();
-                    self.settings.horizon.cave_culling = true;
-                    self.settings.horizon.shader_pack.clear();
-                    (0, "OFF (Smooth 80+ FPS)")
-                }
-                horizon_client::freedom_bridge::PRESET_STANDARD => {
-                    self.settings.horizon.resolution_scale = 100;
-                    self.settings.render_distance = 6;
-                    self.settings.particles = 1;
-                    self.settings.horizon.shader_pack.clear();
-                    (0, "OFF (Vanilla 75+ FPS)")
-                }
-                horizon_client::freedom_bridge::PRESET_COMPLEMENTARY => {
-                    self.settings.horizon.resolution_scale = 100;
-                    self.settings.render_distance = 6;
-                    self.settings.particles = 0;
-                    self.settings.horizon.shader_pack.clear();
-                    (1, "Complementary Clean (Single-Pass)")
-                }
-                horizon_client::freedom_bridge::PRESET_BSL => {
-                    self.settings.horizon.resolution_scale = 100;
-                    self.settings.render_distance = 6;
-                    self.settings.particles = 0;
-                    self.settings.horizon.shader_pack.clear();
-                    (2, "BSL Soft (Single-Pass)")
-                }
-                horizon_client::freedom_bridge::PRESET_SILDURS => {
-                    self.settings.horizon.resolution_scale = 100;
-                    self.settings.render_distance = 6;
-                    self.settings.particles = 0;
-                    self.settings.horizon.shader_pack.clear();
-                    (3, "Sildur's Vibrant (Single-Pass)")
-                }
-                _ => (0, "OFF (Vanilla 75+ FPS)"),
-            };
-            self.native_shaders.picked.clear();
+            let cleared_shader = preset == horizon_client::freedom_bridge::PRESET_VANILLA;
+            let scale = horizon_client::freedom_bridge::apply_graphics_preset(
+                &mut self.settings,
+                preset,
+            )
+            .unwrap_or(self.settings.horizon.resolution_scale);
+            if cleared_shader {
+                self.native_shaders.picked.clear();
+                horizon_client::freedom_bridge::set_shader_runtime_status("OFF (Vanilla)");
+            }
+            let vsync = self.settings.vsync;
+            let present_mode = self.settings.horizon.present_mode;
             if let Some(renderer) = &mut self.renderer {
                 freedom_apply_resolution_scale(
-                    self.settings.horizon.resolution_scale,
+                    scale,
                     self.settings.horizon.fxaa,
                     self.settings.horizon.taa,
                     self.settings.horizon.upscaling.ratio(),
                     self.title.is_some(),
                     renderer,
                 );
-                renderer.drop_shader_packs();
-                renderer.set_builtin_shader_style(style);
+                if cleared_shader {
+                    renderer.drop_shader_packs();
+                    renderer.set_builtin_shader_style(0);
+                }
+                renderer.set_present_mode(vsync, present_mode);
             }
-            horizon_client::freedom_bridge::set_shader_runtime_status(label);
+            log::info!(
+                "[FreedomPreset] applied {} ({}) scale={}% render_distance={} max_fps={}",
+                horizon_client::freedom_bridge::preset_name(preset),
+                preset,
+                scale,
+                self.settings.render_distance,
+                self.settings.max_fps,
+            );
             let _ = self.settings.save(&Self::options_path());
         }
         if let Some(shader_name) = horizon_client::freedom_bridge::take_pending_shader_pack() {
@@ -22443,19 +22418,20 @@ impl Game<'_> {
                 self.settings.horizon.shader_pack.clear();
             }
             self.settings.entity_shadows = false;
-            self.settings.horizon.chunk_updates = 1;
+            // Safe mode keeps chunk uploads low but stays consistent with the
+            // Very Low preset (2 per frame instead of 1).
+            self.settings.horizon.chunk_updates = self.settings.horizon.chunk_updates.clamp(1, 2);
             if self.settings.horizon.resolution_scale > 65 {
                 self.settings.horizon.resolution_scale = 65;
             }
         } else if let Some((true, _)) = horizon_client::freedom_bridge::perf_boost_env() {
             self.settings.entity_shadows = false;
         }
-        if freedom_safe || horizon_client::freedom_bridge::low_ram_budget_active() {
-            let max_rd = if freedom_safe {
-                4
-            } else {
-                horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5)
-            };
+        // Budget phones no longer get their chosen preset clamped here: the
+        // preset itself picks a safe tier (Medium by default) and every higher
+        // tier the player selects must really apply. Only crash safe mode caps.
+        if freedom_safe {
+            let max_rd = 4;
             if self.settings.render_distance > max_rd {
                 self.settings.render_distance = max_rd;
             }
@@ -22560,6 +22536,14 @@ fn freedom_auto_fps_tuner_tick(
 
     if instant_fps > 0.5 {
         horizon_client::freedom_bridge::set_live_fps(instant_fps);
+    }
+    // High, Very High, Ultra, Max and Vanilla must stay exactly as chosen;
+    // the automatic distance tuner only helps Medium and lower tiers.
+    if horizon_client::freedom_bridge::active_preset()
+        > horizon_client::freedom_bridge::PRESET_MEDIUM
+    {
+        st.reset();
+        return;
     }
     if !in_3d_gameplay || !enabled || instant_fps <= 1.0 {
         st.reset();

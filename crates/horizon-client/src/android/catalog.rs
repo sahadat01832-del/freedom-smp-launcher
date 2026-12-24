@@ -342,7 +342,18 @@ impl Config {
         settings.horizon.battery = self.battery_perf_mode;
         let low_ram = horizon_client::freedom_bridge::low_ram_budget_active();
         let safe_mode = horizon_client::freedom_bridge::safe_mode_active();
-        if safe_mode || low_ram {
+        let active_preset = horizon_client::freedom_bridge::active_preset();
+        // High .. Max and Vanilla were picked by the player and must stay as
+        // chosen even on a budget phone; only the default tiers are capped.
+        let preset_over_budget = matches!(
+            active_preset,
+            horizon_client::freedom_bridge::PRESET_HIGH
+                | horizon_client::freedom_bridge::PRESET_VERY_HIGH
+                | horizon_client::freedom_bridge::PRESET_ULTRA
+                | horizon_client::freedom_bridge::PRESET_MAX
+                | horizon_client::freedom_bridge::PRESET_VANILLA
+        );
+        if safe_mode || (low_ram && !preset_over_budget) {
             let max_rd = if safe_mode {
                 4
             } else {
@@ -410,7 +421,7 @@ impl Config {
         // (1600x720) and lost outdoor frame rate. Cap it at the budget default
         // (70%) unless the player picked something lower.
         let mut render_scale = self.render_scale.percent().clamp(25, 100);
-        if low_ram || safe_mode {
+        if (low_ram || safe_mode) && !preset_over_budget {
             let budget_scale = std::env::var("FREEDOM_DEFAULT_RENDER_SCALE")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())

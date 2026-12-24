@@ -5103,7 +5103,11 @@ impl Launcher {
                 let sd_frac = ((opts.simulation_distance - 5) as f32 / 27.0).clamp(0.0, 1.0);
                 let fov_str = format!("{:.0}°", opts.fov);
                 let fov_frac = ((opts.fov - 30.0) / 80.0).clamp(0.0, 1.0);
-                let preset_str = format!("{} ›", capitalize(&opts.graphics_preset));
+                let active_quality = horizon_client::freedom_bridge::active_preset();
+                let preset_str = format!(
+                    "{} ›",
+                    horizon_client::freedom_bridge::preset_name(active_quality)
+                );
                 let fps_str = if opts.max_fps >= 260 {
                     "Unlimited ›".to_owned()
                 } else {
@@ -5239,7 +5243,7 @@ impl Launcher {
                     ),
                     (
                         "Graphics Quality Preset",
-                        "Cycle between Fast, Fancy and Fabulous rendering modes",
+                        "Cycle Very Low → Low → Medium → Standard → High → Very High → Ultra → Max → Vanilla; each tier sets all graphics options",
                         SettingControl::Button(&preset_str, Action::CycleGraphicsPreset, false),
                     ),
                     (
@@ -6927,13 +6931,29 @@ impl Launcher {
                 let _ = self.catalog.config.save(&self.home);
             }
             Some(Action::CycleGraphicsPreset) => {
+                let current = horizon_client::freedom_bridge::active_preset();
+                let next = if current >= horizon_client::freedom_bridge::PRESET_LAST {
+                    horizon_client::freedom_bridge::PRESET_FIRST
+                } else {
+                    (current + 1).max(horizon_client::freedom_bridge::PRESET_FIRST)
+                };
+                let mut render_scale: Option<u32> = None;
                 self.modify_game_settings(|s| {
-                    s.graphics_preset = match s.graphics_preset.as_str() {
-                        "fast" => "fancy".into(),
-                        "fancy" => "fabulous".into(),
-                        _ => "fast".into(),
-                    };
+                    render_scale = horizon_client::freedom_bridge::apply_graphics_preset(s, next);
                 });
+                horizon_client::freedom_bridge::set_active_preset(next);
+                horizon_client::freedom_bridge::queue_graphics_preset(next);
+                crate::android::save_graphics_preset_pref(next);
+                if let Some(scale) = render_scale {
+                    if let Ok(rs) = crate::display::RenderScale::parse(&scale.to_string()) {
+                        self.catalog.config.render_scale = rs;
+                        let _ = self.catalog.config.save(&self.home);
+                        crate::display::set_scale(rs);
+                    }
+                }
+                let label = horizon_client::freedom_bridge::preset_summary(next);
+                log::info!("[FreedomPreset] launcher selected {label}");
+                self.catalog.status = format!("Graphics preset: {label}");
             }
             Some(Action::ToggleVsync) => {
                 let mut vsync_now = false;

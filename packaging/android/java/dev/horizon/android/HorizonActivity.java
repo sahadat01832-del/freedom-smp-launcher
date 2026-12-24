@@ -52,13 +52,18 @@ public final class HorizonActivity extends android.app.NativeActivity {
         return sCopyFilesDone + "|" + sCopyFilesTotal + "|" + (sCopyCurrentFile != null ? sCopyCurrentFile : "");
     }
 
+    /** Called from Rust when a quality preset is chosen in the in-game launcher pages. */
+    public void saveGraphicsPresetFromNative(int preset) {
+        org.freedomsmp.client.FreedomGraphicsProbe.savePreset(this, preset);
+    }
+
     @Override protected void onCreate(android.os.Bundle savedInstanceState) {
         org.freedomsmp.client.FreedomCrashReporter.install(this);
         org.freedomsmp.client.FreedomCrashReporter.markLaunchStarted(this);
         android.content.Intent it = getIntent();
         if (it != null) {
             freedomTier = it.getIntExtra("freedom_tier", 1);
-            freedomPreset = it.getIntExtra("freedom_preset", 1);
+            freedomPreset = it.getIntExtra("freedom_preset", org.freedomsmp.client.FreedomGraphicsProbe.PRESET_STANDARD);
             String u = it.getStringExtra("freedom_username");
             if (u != null) freedomUsername = u.trim();
         }
@@ -115,7 +120,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             }
             if (isSafeMode) {
                 android.system.Os.setenv("FREEDOM_SAFE_MODE", "1", true);
-                freedomPreset = org.freedomsmp.client.FreedomGraphicsProbe.PRESET_SMOOTH;
+                freedomPreset = org.freedomsmp.client.FreedomGraphicsProbe.PRESET_VERY_LOW;
                 android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
             } else {
                 android.system.Os.setenv("FREEDOM_SAFE_MODE", "0", true);
@@ -198,7 +203,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 @Override public void run() {
                     android.widget.Toast.makeText(
                             HorizonActivity.this,
-                            "ক্র্যাশ প্রতিরোধে Safe Ultra-Low মোড চালু করা হয়েছে (৪ চাঙ্ক, ৭০% স্কেল)",
+                            "ক্র্যাশ প্রতিরোধে Safe Very Low মোড চালু করা হয়েছে (৩ চাঙ্ক, ৫০% স্কেল)",
                             android.widget.Toast.LENGTH_LONG).show();
                 }
             }, 1500L);

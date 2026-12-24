@@ -84,6 +84,20 @@ pub fn restart_app() {
     });
 }
 
+/// Stores the quality preset chosen in the native launcher pages in the Java
+/// preferences, so the floating menu shows it and the next start keeps it.
+pub fn save_graphics_preset_pref(preset_id: i32) {
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(
+            activity,
+            "saveGraphicsPresetFromNative",
+            "(I)V",
+            &[jni::objects::JValue::Int(preset_id)],
+        )?;
+        Ok(())
+    });
+}
+
 /// Freedom SMP JNI exports called from HorizonActivity (floating orb & lifecycle shields).
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeApplyGraphicsPreset")]
 pub extern "system" fn freedom_native_apply_graphics_preset(

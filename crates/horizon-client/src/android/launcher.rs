@@ -244,12 +244,30 @@ impl Launcher {
                 }
             }
         }
-        // Only apply non-default preset if user explicitly picked Smooth/Ultra/Max Ultra;
-        // Standard (1) uses stock Horizon's exact 60+ FPS vanilla defaults (Shaders OFF).
+        // Apply the saved quality preset (Very Low .. Max, Vanilla) to the game
+        // options now so the launcher pages and the game show the same values.
         if let Some(preset) = horizon_client::freedom_bridge::initial_preset_from_env() {
-            if preset != horizon_client::freedom_bridge::PRESET_STANDARD {
-                horizon_client::freedom_bridge::queue_graphics_preset(preset);
+            horizon_client::freedom_bridge::set_active_preset(preset);
+            let game_home = catalog.config.game_home(&home);
+            let _ = std::fs::create_dir_all(&game_home);
+            let options_path = game_home.join("options.txt");
+            let mut settings = horizon_client::settings::Settings::load(&options_path);
+            if let Some(scale) =
+                horizon_client::freedom_bridge::apply_graphics_preset(&mut settings, preset)
+            {
+                settings.save(&options_path);
+                if let Ok(render_scale) = crate::display::RenderScale::parse(&scale.to_string()) {
+                    catalog.config.render_scale = render_scale;
+                    let _ = catalog.config.save(&home);
+                    crate::display::set_scale(render_scale);
+                }
             }
+            horizon_client::freedom_bridge::queue_graphics_preset(preset);
+            log::info!(
+                "[FreedomPreset] startup preset {} ({})",
+                horizon_client::freedom_bridge::preset_name(preset),
+                preset
+            );
         }
         // Sync first-launch FREEDOM_USERNAME into Horizon's real accounts.json before Accounts::load().
         if let Ok(raw_user) = std::env::var("FREEDOM_USERNAME") {

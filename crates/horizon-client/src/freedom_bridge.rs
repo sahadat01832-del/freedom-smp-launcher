@@ -8,16 +8,23 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 
-/// Free Fire-style graphics preset IDs:
-/// 0 = Smooth, 1 = Standard, 2 = Ultra (Daybreak Medium), 3 = Max Ultra (Daybreak High/Ultra)
+/// Quality preset ladder used by the Android launcher, floating menu and the
+/// in-game launcher graphics page. Every preset sets all graphics options that
+/// belong to its tier, so choosing one really changes the game.
+/// 0 = Very Low, 1 = Low, 2 = Medium, 3 = Standard, 4 = High,
+/// 5 = Very High, 6 = Ultra, 7 = Max, 8 = Vanilla (stock Minecraft Fancy).
 pub const PRESET_NONE: i32 = -1;
-pub const PRESET_SMOOTH: i32 = 0;
-pub const PRESET_STANDARD: i32 = 1;
-pub const PRESET_COMPLEMENTARY: i32 = 2;
-pub const PRESET_BSL: i32 = 3;
-pub const PRESET_SILDURS: i32 = 4;
-pub const PRESET_ULTRA: i32 = PRESET_COMPLEMENTARY;
-pub const PRESET_MAX_ULTRA: i32 = PRESET_SILDURS;
+pub const PRESET_VERY_LOW: i32 = 0;
+pub const PRESET_LOW: i32 = 1;
+pub const PRESET_MEDIUM: i32 = 2;
+pub const PRESET_STANDARD: i32 = 3;
+pub const PRESET_HIGH: i32 = 4;
+pub const PRESET_VERY_HIGH: i32 = 5;
+pub const PRESET_ULTRA: i32 = 6;
+pub const PRESET_MAX: i32 = 7;
+pub const PRESET_VANILLA: i32 = 8;
+pub const PRESET_FIRST: i32 = PRESET_VERY_LOW;
+pub const PRESET_LAST: i32 = PRESET_VANILLA;
 
 static PENDING_PRESET: AtomicI32 = AtomicI32::new(PRESET_NONE);
 static ACTIVE_PRESET: AtomicI32 = AtomicI32::new(PRESET_STANDARD);
@@ -64,15 +71,25 @@ static PENDING_SHADER_PACK: Mutex<Option<String>> = Mutex::new(None);
 static SHADER_REVERTED_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn queue_graphics_preset(preset_id: i32) {
-    if (PRESET_SMOOTH..=PRESET_SILDURS).contains(&preset_id) {
+    if (PRESET_FIRST..=PRESET_LAST).contains(&preset_id) {
         ACTIVE_PRESET.store(preset_id, Ordering::Relaxed);
         PENDING_PRESET.store(preset_id, Ordering::Release);
     }
 }
 
+/// Sets the showing preset without queueing a live change (used when the
+/// launcher reads the saved preset at startup).
+pub fn set_active_preset(preset_id: i32) {
+    if (PRESET_FIRST..=PRESET_LAST).contains(&preset_id) {
+        ACTIVE_PRESET.store(preset_id, Ordering::Relaxed);
+    }
+}
+
 pub fn take_pending_preset() -> Option<i32> {
     let v = PENDING_PRESET.swap(PRESET_NONE, Ordering::AcqRel);
-    (v >= PRESET_SMOOTH).then_some(v)
+    (PRESET_FIRST..=PRESET_LAST)
+        .contains(&v)
+        .then_some(v)
 }
 
 pub fn active_preset() -> i32 {
@@ -365,7 +382,7 @@ pub fn initial_preset_from_env() -> Option<i32> {
     std::env::var("FREEDOM_DEFAULT_PRESET")
         .ok()
         .and_then(|s| s.parse::<i32>().ok())
-        .filter(|v| (PRESET_SMOOTH..=PRESET_SILDURS).contains(v))
+        .filter(|v| (PRESET_FIRST..=PRESET_LAST).contains(v))
 }
 
 /// Reads the 5-Tier Auto-Graphics tier chosen by `FreedomLauncherActivity` (`FREEDOM_GRAPHICS_TIER`).
@@ -451,4 +468,295 @@ pub fn push_server_activity(username: &str, server_name: &str, server_address: &
 
 pub fn take_server_activity() -> Option<(String, String, String)> {
     SERVER_ACTIVITY.lock().ok().and_then(|mut g| g.take())
+}
+
+// ==================== QUALITY PRESETS (VERY LOW .. MAX + VANILLA) ====================
+
+/// One real graphics tier. `apply_graphics_preset` writes every field below
+/// into the game settings, so no tier is just a label.
+pub struct QualityPreset {
+    pub id: i32,
+    pub name: &'static str,
+    pub detail: &'static str,
+    pub render_distance: i32,
+    pub simulation_distance: i32,
+    pub resolution_scale: u32,
+    pub vanilla_preset: &'static str,
+    pub clouds: &'static str,
+    pub cloud_range: i32,
+    pub particles: u8,
+    pub entity_distance: f32,
+    pub entity_shadows: bool,
+    pub smooth_lighting: bool,
+    pub cutout_leaves: bool,
+    pub mipmap_levels: i32,
+    pub biome_blend: i32,
+    pub menu_blur: i32,
+    pub weather_radius: i32,
+    pub chunk_updates: i32,
+    pub upload_budget_kib: i32,
+    pub max_fps: u32,
+}
+
+pub const QUALITY_PRESETS: [QualityPreset; 9] = [
+    QualityPreset {
+        id: PRESET_VERY_LOW,
+        name: "Very Low",
+        detail: "3 chunks • 50% scale • 60 FPS",
+        render_distance: 3,
+        simulation_distance: 5,
+        resolution_scale: 50,
+        vanilla_preset: "fast",
+        clouds: "false",
+        cloud_range: 32,
+        particles: 2,
+        entity_distance: 0.5,
+        entity_shadows: false,
+        smooth_lighting: false,
+        cutout_leaves: false,
+        mipmap_levels: 0,
+        biome_blend: 0,
+        menu_blur: 0,
+        weather_radius: 2,
+        chunk_updates: 2,
+        upload_budget_kib: 512,
+        max_fps: 60,
+    },
+    QualityPreset {
+        id: PRESET_LOW,
+        name: "Low",
+        detail: "4 chunks • 60% scale • 60 FPS",
+        render_distance: 4,
+        simulation_distance: 5,
+        resolution_scale: 60,
+        vanilla_preset: "fast",
+        clouds: "fast",
+        cloud_range: 32,
+        particles: 2,
+        entity_distance: 0.5,
+        entity_shadows: false,
+        smooth_lighting: false,
+        cutout_leaves: false,
+        mipmap_levels: 1,
+        biome_blend: 1,
+        menu_blur: 0,
+        weather_radius: 5,
+        chunk_updates: 2,
+        upload_budget_kib: 768,
+        max_fps: 60,
+    },
+    QualityPreset {
+        id: PRESET_MEDIUM,
+        name: "Medium",
+        detail: "5 chunks • 70% scale • 60 FPS",
+        render_distance: 5,
+        simulation_distance: 5,
+        resolution_scale: 70,
+        vanilla_preset: "fast",
+        clouds: "fast",
+        cloud_range: 32,
+        particles: 2,
+        entity_distance: 0.75,
+        entity_shadows: false,
+        smooth_lighting: true,
+        cutout_leaves: false,
+        mipmap_levels: 2,
+        biome_blend: 1,
+        menu_blur: 0,
+        weather_radius: 5,
+        chunk_updates: 4,
+        upload_budget_kib: 1024,
+        max_fps: 60,
+    },
+    QualityPreset {
+        id: PRESET_STANDARD,
+        name: "Standard",
+        detail: "6 chunks • 80% scale • shadows • 120 FPS",
+        render_distance: 6,
+        simulation_distance: 6,
+        resolution_scale: 80,
+        vanilla_preset: "fancy",
+        clouds: "fast",
+        cloud_range: 64,
+        particles: 1,
+        entity_distance: 1.0,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 3,
+        biome_blend: 2,
+        menu_blur: 2,
+        weather_radius: 8,
+        chunk_updates: 4,
+        upload_budget_kib: 2048,
+        max_fps: 120,
+    },
+    QualityPreset {
+        id: PRESET_HIGH,
+        name: "High",
+        detail: "8 chunks • 90% scale • shadows • 260 FPS cap",
+        render_distance: 8,
+        simulation_distance: 8,
+        resolution_scale: 90,
+        vanilla_preset: "fancy",
+        clouds: "true",
+        cloud_range: 64,
+        particles: 1,
+        entity_distance: 1.0,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 3,
+        biome_blend: 2,
+        menu_blur: 3,
+        weather_radius: 10,
+        chunk_updates: 4,
+        upload_budget_kib: 2048,
+        max_fps: 260,
+    },
+    QualityPreset {
+        id: PRESET_VERY_HIGH,
+        name: "Very High",
+        detail: "10 chunks • 100% scale • full detail",
+        render_distance: 10,
+        simulation_distance: 10,
+        resolution_scale: 100,
+        vanilla_preset: "fancy",
+        clouds: "true",
+        cloud_range: 128,
+        particles: 0,
+        entity_distance: 1.0,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 4,
+        biome_blend: 2,
+        menu_blur: 4,
+        weather_radius: 10,
+        chunk_updates: 4,
+        upload_budget_kib: 4096,
+        max_fps: 260,
+    },
+    QualityPreset {
+        id: PRESET_ULTRA,
+        name: "Ultra",
+        detail: "12 chunks • 100% scale • max detail",
+        render_distance: 12,
+        simulation_distance: 12,
+        resolution_scale: 100,
+        vanilla_preset: "fancy",
+        clouds: "true",
+        cloud_range: 128,
+        particles: 0,
+        entity_distance: 1.25,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 4,
+        biome_blend: 2,
+        menu_blur: 5,
+        weather_radius: 10,
+        chunk_updates: 4,
+        upload_budget_kib: 4096,
+        max_fps: 260,
+    },
+    QualityPreset {
+        id: PRESET_MAX,
+        name: "Max",
+        detail: "16 chunks • Fabulous transparency • 260 FPS cap",
+        render_distance: 16,
+        simulation_distance: 16,
+        resolution_scale: 100,
+        vanilla_preset: "fabulous",
+        clouds: "true",
+        cloud_range: 128,
+        particles: 0,
+        entity_distance: 1.25,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 4,
+        biome_blend: 2,
+        menu_blur: 5,
+        weather_radius: 10,
+        chunk_updates: 4,
+        upload_budget_kib: 8192,
+        max_fps: 260,
+    },
+    QualityPreset {
+        id: PRESET_VANILLA,
+        name: "Vanilla",
+        detail: "Stock Minecraft Fancy • 12 chunks • no shader",
+        render_distance: 12,
+        simulation_distance: 12,
+        resolution_scale: 100,
+        vanilla_preset: "fancy",
+        clouds: "true",
+        cloud_range: 64,
+        particles: 0,
+        entity_distance: 1.0,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 4,
+        biome_blend: 2,
+        menu_blur: 5,
+        weather_radius: 10,
+        chunk_updates: 0,
+        upload_budget_kib: 0,
+        max_fps: 120,
+    },
+];
+
+pub fn preset_info(preset_id: i32) -> Option<&'static QualityPreset> {
+    QUALITY_PRESETS.iter().find(|p| p.id == preset_id)
+}
+
+pub fn preset_name(preset_id: i32) -> &'static str {
+    preset_info(preset_id).map_or("Custom", |p| p.name)
+}
+
+pub fn preset_summary(preset_id: i32) -> String {
+    preset_info(preset_id).map_or_else(
+        || "Custom settings".to_owned(),
+        |p| format!("{} — {}", p.name, p.detail),
+    )
+}
+
+/// Applies the whole preset to `settings` and returns the resolution scale the
+/// renderer must use. `PRESET_VANILLA` also clears any active shader pack.
+pub fn apply_graphics_preset(
+    settings: &mut crate::settings::Settings,
+    preset_id: i32,
+) -> Option<u32> {
+    let p = preset_info(preset_id)?;
+    // Start from Minecraft's own Fast/Fancy/Fabulous preset so texture
+    // filtering and anisotropy match the tier, then set the real values.
+    settings.graphics_preset = p.vanilla_preset.to_owned();
+    crate::options_ui::apply_preset(settings);
+    settings.render_distance = p.render_distance;
+    settings.simulation_distance = p.simulation_distance.max(5);
+    settings.smooth_lighting = p.smooth_lighting;
+    settings.clouds = p.clouds.to_owned();
+    settings.cloud_range = p.cloud_range;
+    settings.particles = p.particles;
+    settings.entity_distance = p.entity_distance;
+    settings.entity_shadows = p.entity_shadows;
+    settings.cutout_leaves = p.cutout_leaves;
+    settings.mipmap_levels = p.mipmap_levels;
+    settings.biome_blend = p.biome_blend;
+    settings.menu_blur = p.menu_blur;
+    settings.weather_radius = p.weather_radius;
+    settings.max_fps = p.max_fps;
+    settings.vsync = true;
+    settings.horizon.resolution_scale = p.resolution_scale;
+    settings.horizon.chunk_updates = p.chunk_updates;
+    settings.horizon.upload_budget_kib = p.upload_budget_kib;
+    settings.horizon.cave_culling = true;
+    settings.horizon.entity_culling = true;
+    settings.horizon.present_mode = crate::graphics::PresentMode::Fifo;
+    if preset_id == PRESET_VANILLA {
+        settings.horizon.shader_pack.clear();
+    }
+    Some(p.resolution_scale)
 }

@@ -48,6 +48,8 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
     private static final String KEY_JUST_ENTERED_SAFE_MODE = "just_entered_safe_mode";
     private static final String KEY_BACKEND_OVERRIDE = "graphics_backend_override";
+    private static final String KEY_PRESET_MODEL = "preset_model_version";
+    private static final int PRESET_MODEL = 2;
 
     public static final int VULKAN_1_1 = 0x401000;
 
@@ -57,13 +59,16 @@ public final class FreedomGraphicsProbe {
     public static final int TIER_4_GLES_POTATO = 4;
     public static final int TIER_5_UNSUPPORTED = 5;
 
-    public static final int PRESET_SMOOTH = 0;
-    public static final int PRESET_STANDARD = 1;
-    public static final int PRESET_COMPLEMENTARY = 2;
-    public static final int PRESET_BSL = 3;
-    public static final int PRESET_SILDURS = 4;
-    public static final int PRESET_ULTRA = PRESET_COMPLEMENTARY;
-    public static final int PRESET_MAX_ULTRA = PRESET_SILDURS;
+    // Quality preset ladder (must match crates/horizon-client/src/freedom_bridge.rs).
+    public static final int PRESET_VERY_LOW = 0;
+    public static final int PRESET_LOW = 1;
+    public static final int PRESET_MEDIUM = 2;
+    public static final int PRESET_STANDARD = 3;
+    public static final int PRESET_HIGH = 4;
+    public static final int PRESET_VERY_HIGH = 5;
+    public static final int PRESET_ULTRA = 6;
+    public static final int PRESET_MAX = 7;
+    public static final int PRESET_VANILLA = 8;
 
     public static final class ProbeResult {
         public final int tier;
@@ -199,19 +204,33 @@ public final class FreedomGraphicsProbe {
             if (chosenTier > TIER_2_VULKAN_COMPAT) chosenTier = TIER_2_VULKAN_COMPAT;
         }
 
-        // Budget devices (<= 6 GB RAM, isLowRamDevice, or Mali-G52/G57/G31/PowerVR/Adreno 610)
-        // default on first run to PRESET_SMOOTH (Vanilla OFF, Shadows OFF, 4 chunks, 72% scale).
+        // Default tier per device, used only until the player picks a preset:
+        // safe mode -> Very Low, potato GPU -> Low, budget phone -> Medium,
+        // everything else -> Standard.
         int defaultPreset;
-        if (safeMode || budgetDev || chosenTier >= TIER_4_GLES_POTATO) {
-            defaultPreset = PRESET_SMOOTH;
+        if (safeMode) {
+            defaultPreset = PRESET_VERY_LOW;
+        } else if (chosenTier >= TIER_4_GLES_POTATO) {
+            defaultPreset = PRESET_LOW;
+        } else if (budgetDev) {
+            defaultPreset = PRESET_MEDIUM;
         } else {
             defaultPreset = PRESET_STANDARD;
         }
-        int savedPreset = sp.getInt(KEY_ACTIVE_PRESET, -1);
-        int finalPreset = (savedPreset >= PRESET_SMOOTH && savedPreset <= PRESET_SILDURS)
-                ? savedPreset : defaultPreset;
-        if (safeMode || chosenTier == TIER_4_GLES_POTATO) {
-            finalPreset = PRESET_SMOOTH;
+        // Version 1 stored the old 0..4 preset ids (Smooth/Standard/shader
+        // styles). Discard that value once so the new ladder starts clean.
+        int savedPreset = -1;
+        if (sp.getInt(KEY_PRESET_MODEL, 1) >= PRESET_MODEL) {
+            int stored = sp.getInt(KEY_ACTIVE_PRESET, -1);
+            if (stored >= PRESET_VERY_LOW && stored <= PRESET_VANILLA) {
+                savedPreset = stored;
+            }
+        } else {
+            sp.edit().putInt(KEY_PRESET_MODEL, PRESET_MODEL).remove(KEY_ACTIVE_PRESET).apply();
+        }
+        int finalPreset = (savedPreset >= 0) ? savedPreset : defaultPreset;
+        if (safeMode) {
+            finalPreset = PRESET_VERY_LOW;
         }
 
         return new ProbeResult(
@@ -322,7 +341,11 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void savePreset(Context ctx, int preset) {
-        prefs(ctx).edit().putInt(KEY_ACTIVE_PRESET, preset).apply();
+        if (preset < PRESET_VERY_LOW || preset > PRESET_VANILLA) return;
+        prefs(ctx).edit()
+                .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
+                .putInt(KEY_ACTIVE_PRESET, preset)
+                .apply();
     }
 
     public static int getSavedPreset(Context ctx, int fallback) {
@@ -370,6 +393,7 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_SHADER_PENDING)
                 .putString(KEY_ACTIVE_SHADER, "")
                 .putInt(KEY_ACTIVE_PRESET, PRESET_STANDARD)
+                .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
                 .putString(KEY_SHADER_BLACKLIST, bl)
                 .commit();
         return pending;
@@ -380,6 +404,7 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_BOOT_PENDING)
                 .remove(KEY_BLACKLIST_MASK)
                 .remove(KEY_ACTIVE_PRESET)
+                .remove(KEY_PRESET_MODEL)
                 .remove(KEY_SHADER_PENDING)
                 .remove(KEY_ACTIVE_SHADER)
                 .remove(KEY_SHADER_BLACKLIST)
@@ -511,7 +536,8 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_BLACKLIST_MASK)
                 .remove(KEY_SHADER_PENDING)
                 .putString(KEY_ACTIVE_SHADER, "")
-                .putInt(KEY_ACTIVE_PRESET, PRESET_SMOOTH)
+                .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
+                .putInt(KEY_ACTIVE_PRESET, PRESET_LOW)
                 .putString(KEY_BACKEND_OVERRIDE, "auto")
                 .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
                 .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)

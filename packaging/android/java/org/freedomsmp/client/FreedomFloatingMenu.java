@@ -487,7 +487,7 @@ public final class FreedomFloatingMenu {
 
     public void onShaderReverted() {
         activeShader = "";
-        activePreset = FreedomGraphicsProbe.PRESET_STANDARD;
+        activePreset = FreedomGraphicsProbe.getSavedPreset(activity, activePreset);
         if (panelOpen && activeTab == 3) {
             renderGraphicsTab();
         }
@@ -1948,23 +1948,32 @@ public final class FreedomFloatingMenu {
     // ==================== TAB 3: PERF & SHADERS (LANDSCAPE 2-COLUMN) ====================
     private void renderGraphicsTab() {
         contentContainer.removeAllViews();
-        contentContainer.addView(makeSectionLabel("PRESETS & BUILT-IN SHADERS (100% NATIVE SURFACE)"));
+        final int savedPreset = FreedomGraphicsProbe.getSavedPreset(activity, activePreset);
+        if (savedPreset >= FreedomGraphicsProbe.PRESET_VERY_LOW
+                && savedPreset <= FreedomGraphicsProbe.PRESET_VANILLA) {
+            activePreset = savedPreset;
+        }
+        contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE)"));
 
-        final String[][] shaderCards = {
-            {"0", "Smooth 80+ FPS", "4 Chunks • Zero-Bloat"},
-            {"1", "Vanilla 75+ FPS", "Pure Vanilla • Zero-Bloat"},
-            {"2", "Complementary", "Crisp Sun • Glowing Ores"},
-            {"3", "BSL Soft", "Pastel Light • Silky Water"},
-            {"4", "Sildur's", "Vibrant Sky • Warm Torch"}
+        final String[][] presetCards = {
+            {"0", "Very Low", "3 Chunks • 50% Scale • 60 FPS"},
+            {"1", "Low", "4 Chunks • 60% Scale • 60 FPS"},
+            {"2", "Medium", "5 Chunks • 70% Scale • 60 FPS"},
+            {"3", "Standard", "6 Chunks • 80% • Shadows • 120 FPS"},
+            {"4", "High", "8 Chunks • 90% • Shadows • 260 FPS"},
+            {"5", "Very High", "10 Chunks • 100% • Full Detail"},
+            {"6", "Ultra", "12 Chunks • 100% • Max Detail"},
+            {"7", "Max", "16 Chunks • Fabulous Transparency"},
+            {"8", "Vanilla", "Stock Minecraft Fancy • 12 Chunks"}
         };
 
-        // Clean 2-column grid of compact preset tiles
-        for (int i = 0; i < shaderCards.length; i += 2) {
+        // Clean 2-column grid of compact quality preset tiles.
+        for (int i = 0; i < presetCards.length; i += 2) {
             LinearLayout gridRow = makeRow();
             for (int col = 0; col < 2; col++) {
                 int idx = i + col;
-                if (idx < shaderCards.length) {
-                    final String[] card = shaderCards[idx];
+                if (idx < presetCards.length) {
+                    final String[] card = presetCards[idx];
                     final int pid = Integer.parseInt(card[0]);
                     final String title = card[1];
                     final String desc = card[2];
@@ -1989,11 +1998,65 @@ public final class FreedomFloatingMenu {
                     tile.setOnClickListener(new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             activePreset = pid;
-                            activeShader = "";
                             FreedomGraphicsProbe.savePreset(activity, pid);
-                            FreedomGraphicsProbe.saveActiveShader(activity, "");
-                            FreedomGraphicsProbe.clearShaderPending(activity);
                             callbacks.onApplyGraphicsPreset(pid);
+                            shaderRuntimeStatus = title;
+                            lastTabRenderSig = "";
+                            renderGraphicsTab();
+                        }
+                    });
+                    gridRow.addView(tile, weightLp(1f));
+                } else {
+                    View spacer = new View(activity);
+                    gridRow.addView(spacer, weightLp(1f));
+                }
+            }
+            contentContainer.addView(gridRow, fullLp(4));
+        }
+
+        // Shaders are separate from the quality preset: every tier works with
+        // Vanilla OFF or any built-in shader style.
+        contentContainer.addView(makeSectionLabel("SHADER STYLES (LIVE — BUILT-IN)"));
+        final String[][] styleCards = {
+            {"", "OFF (Vanilla)", "No shader • crisp vanilla look"},
+            {"complementary", "Complementary Clean", "Crisp sun • glowing ores"},
+            {"bsl", "BSL Soft", "Pastel light • silky water"},
+            {"sildur", "Sildur's Vibrant", "Vibrant sky • warm torch"}
+        };
+        for (int i = 0; i < styleCards.length; i += 2) {
+            LinearLayout gridRow = makeRow();
+            for (int col = 0; col < 2; col++) {
+                int idx = i + col;
+                if (idx < styleCards.length) {
+                    final String[] card = styleCards[idx];
+                    final String tag = card[0];
+                    final String title = card[1];
+                    final String desc = card[2];
+                    final boolean sel = tag.equals(activeShader)
+                            || (tag.isEmpty() && activeShader.isEmpty());
+
+                    LinearLayout tile = new LinearLayout(activity);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setPadding(dp(9), dp(7), dp(9), dp(7));
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                    bg.setCornerRadius(dp(10));
+                    bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
+                    tile.setBackground(bg);
+
+                    TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_GOLD_BRIGHT : COL_TEXT);
+                    tTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    tTv.setTextSize(11.5f);
+                    TextView dTv = makeInfoText(desc, COL_MUTED);
+                    dTv.setTextSize(9.5f);
+                    tile.addView(tTv);
+                    tile.addView(dTv);
+                    tile.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            activeShader = tag;
+                            FreedomGraphicsProbe.saveActiveShader(activity, tag);
+                            FreedomGraphicsProbe.clearShaderPending(activity);
+                            callbacks.onApplyShader(tag);
                             shaderRuntimeStatus = title;
                             lastTabRenderSig = "";
                             renderGraphicsTab();
@@ -2102,10 +2165,12 @@ public final class FreedomFloatingMenu {
                 FreedomGraphicsProbe.resetToSafeDefaults(activity);
                 saveTargetFpsPref(activity, 60);
                 callbacks.onApplyShader("");
-                callbacks.onApplyGraphicsPreset(FreedomGraphicsProbe.PRESET_SMOOTH);
+                activeShader = "";
+                activePreset = FreedomGraphicsProbe.PRESET_LOW;
+                callbacks.onApplyGraphicsPreset(FreedomGraphicsProbe.PRESET_LOW);
                 callbacks.onSetTargetFps(60);
-                callbacks.onSetRenderScale(70);
-                Toast.makeText(activity, "Reset to Safe Defaults (Vanilla, 70% scale, 60 FPS)", Toast.LENGTH_LONG).show();
+                callbacks.onSetRenderScale(60);
+                Toast.makeText(activity, "Reset to Safe Defaults (Low, 60% scale, 60 FPS)", Toast.LENGTH_LONG).show();
                 lastTabRenderSig = "";
                 renderGraphicsTab();
             }
