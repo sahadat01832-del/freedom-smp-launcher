@@ -22483,54 +22483,18 @@ impl Game<'_> {
         }
 
         if let Some(trim_level) = horizon_client::freedom_bridge::take_memory_trim_level() {
-            let aggressive = trim_level >= 10; // TRIM_MEMORY_RUNNING_LOW / CRITICAL / COMPLETE
-            let target_rd = if trim_level >= 15 { 3 } else { 4 };
-            if self.settings.render_distance > target_rd {
-                self.settings.render_distance = target_rd;
-            }
-            if self.streaming.radius > target_rd {
-                self.streaming.radius = target_rd;
-            }
+            // Android sends running-low memory callbacks during normal play.
+            // Freeing caches is safe; shrinking the render distance or the
+            // resolution scale here was permanent and cut the world down to
+            // 3-4 chunks with no way back except restarting the game.
+            let aggressive = trim_level >= 15; // TRIM_MEMORY_RUNNING_CRITICAL / COMPLETE
             self.particles.clear();
-            let (cx, cz) = self.streaming.center;
-            let drained: Vec<_> = self
-                .pending_uploads
-                .extract_if(.., |(k, _)| (k.0 - cx).abs() > 2 || (k.2 - cz).abs() > 2)
-                .collect();
-            if !drained.is_empty() {
-                self.streaming.free(drained);
-            }
-            let out_of_range: Vec<(i32, i32)> = self
-                .world
-                .chunks
-                .keys()
-                .copied()
-                .filter(|&(x, z)| (x - cx).abs() > target_rd || (z - cz).abs() > target_rd)
-                .collect();
-            for &(x, z) in &out_of_range {
-                let _ = self.streaming.forget(&mut self.world, x, z);
-            }
-            let target_scale = if trim_level >= 15 { 65 } else { 70 };
-            if self.settings.horizon.resolution_scale > target_scale {
-                self.settings.horizon.resolution_scale = target_scale;
-            }
             if let Some(renderer) = &mut self.renderer {
-                if !out_of_range.is_empty() {
-                    renderer.remove_columns(out_of_range);
-                }
-                freedom_apply_resolution_scale(
-                    self.settings.horizon.resolution_scale,
-                    self.settings.horizon.fxaa,
-                    self.settings.horizon.taa,
-                    self.settings.horizon.upscaling.ratio(),
-                    self.title.is_some(),
-                    renderer,
-                );
                 renderer.trim_gpu_memory(aggressive);
             }
             if aggressive {
                 horizon_client::freedom_bridge::push_toast(
-                    "RAM সুরক্ষায় অব্যবহৃত চাঙ্ক ও ক্যাশ ফ্রি করা হয়েছে",
+                    "RAM সুরক্ষায় অব্যবহৃত ক্যাশ ফ্রি করা হয়েছে",
                 );
             }
         }

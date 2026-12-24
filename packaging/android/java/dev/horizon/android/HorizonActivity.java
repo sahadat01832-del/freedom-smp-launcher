@@ -194,7 +194,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 @Override public void run() {
                     android.widget.Toast.makeText(
                             HorizonActivity.this,
-                            "ক্র্যাশ প্রতিরোধে Safe Ultra-Low মোড চালু করা হয়েছে (৩ চাঙ্ক, ৬৫% স্কেল)",
+                            "ক্র্যাশ প্রতিরোধে Safe Ultra-Low মোড চালু করা হয়েছে (৪ চাঙ্ক, ৭০% স্কেল)",
                             android.widget.Toast.LENGTH_LONG).show();
                 }
             }, 1500L);
