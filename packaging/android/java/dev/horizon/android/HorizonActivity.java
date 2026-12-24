@@ -20,7 +20,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private int freedomTier = 1;
     private int freedomPreset = 1;
     private String freedomUsername = "";
-    private static volatile float sLastFrameRate = 0.0f;
     private boolean insetsListenerAttached;
     private Runnable pendingFullscreenSync;
 
@@ -632,8 +631,15 @@ public final class HorizonActivity extends android.app.NativeActivity {
             freedomMenu.onResume();
         }
         applyImmersiveFullscreen();
-        sLastFrameRate = 0.0f;
         applyHighRefreshRate(this, 0);
+        // Re-pin once the SurfaceView's surface exists and again after boot.
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() { applyHighRefreshRate(HorizonActivity.this, 0); }
+        }, 1500L);
+        h.postDelayed(new Runnable() {
+            @Override public void run() { applyHighRefreshRate(HorizonActivity.this, 0); }
+        }, 4000L);
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -701,13 +707,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         window.setAttributes(lp);
                     }
 
-                    if (android.os.Build.VERSION.SDK_INT >= 30
-                            && targetRate > 0.0f
-                            && Math.abs(sLastFrameRate - targetRate) >= 0.5f) {
+                    if (android.os.Build.VERSION.SDK_INT >= 30 && targetRate > 0.0f) {
                         try {
                             android.view.View decor = window.getDecorView();
-                            boolean applied = applyFrameRateToSurfaceViews(decor, targetRate);
-                            if (applied) sLastFrameRate = targetRate;
+                            applyFrameRateToSurfaceViews(decor, targetRate);
                         } catch (Throwable ignored) {}
                     }
                 } catch (Throwable ignored) {}
