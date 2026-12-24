@@ -340,17 +340,18 @@ public final class HorizonActivity extends android.app.NativeActivity {
                                     .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
                     controller.hide(android.view.WindowInsets.Type.systemBars());
                 }
-            } else {
-                android.view.View decor = window.getDecorView();
-                if (decor != null) {
-                    decor.setSystemUiVisibility(
-                            android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                                    | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                                    | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
-                                    | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-                }
+            }
+            // Layers must fill the whole panel on every API level so a delayed
+            // navigation-bar inset never leaves a 23 px cut at the bottom.
+            android.view.View decor = window.getDecorView();
+            if (decor != null) {
+                decor.setSystemUiVisibility(
+                        android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
             }
         } catch (Throwable ignored) {}
     }
@@ -717,6 +718,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     } else if (preferredHz > 0) {
                         targetRate = (float) preferredHz;
                     }
+                    android.util.Log.i("FreebuffDiag", "applyHz preferred=" + preferredHz
+                            + " lowMem=" + lowMem + " effective=" + effectivePreferredHz
+                            + " current=" + (current != null ? current.getRefreshRate() : -1f)
+                            + " best=" + (best != null ? best.getRefreshRate() : -1f)
+                            + " target=" + targetRate);
                     // Only mutate the window when the target actually differs;
                     // repeated setAttributes fights SurfaceFlinger (120<->60 Hz).
                     boolean modeAlreadySet = current != null && best != null
