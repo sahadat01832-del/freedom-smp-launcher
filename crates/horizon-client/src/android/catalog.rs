@@ -405,7 +405,20 @@ impl Config {
         }
         settings.horizon.cave_culling = true;
         settings.horizon.entity_culling = true;
-        settings.horizon.resolution_scale = self.render_scale.percent().clamp(25, 100);
+        // The launcher's own render-scale setting defaults to 100% and used to
+        // overwrite the budget default, so budget phones drew the full panel
+        // (1600x720) and lost outdoor frame rate. Cap it at the budget default
+        // (70%) unless the player picked something lower.
+        let mut render_scale = self.render_scale.percent().clamp(25, 100);
+        if low_ram || safe_mode {
+            let budget_scale = std::env::var("FREEDOM_DEFAULT_RENDER_SCALE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map(|v| v.clamp(50, 100))
+                .unwrap_or(70);
+            render_scale = render_scale.min(budget_scale);
+        }
+        settings.horizon.resolution_scale = render_scale;
         match self.renderer {
             RendererMode::OpenGl => {
                 settings.horizon.api = horizon_client::graphics::GraphicsApi::OpenGl;
@@ -420,7 +433,7 @@ impl Config {
         let touch_path = game.join("horizon-touch.json");
         let mut touch_cfg = horizon_client::touch::Settings::load_from(&touch_path);
         touch_cfg.disable_game_animations = self.disable_game_animations;
-        touch_cfg.resolution_scale_percent = self.render_scale.percent().clamp(25, 100);
+        touch_cfg.resolution_scale_percent = render_scale;
         touch_cfg.zero_latency_touch = self.zero_latency_touch;
         let _ = touch_cfg.save_to(&touch_path);
     }
