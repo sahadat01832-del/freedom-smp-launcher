@@ -80,11 +80,25 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
         crate::APP.with(|app| {
             if let Some(w) = app.borrow().as_ref().and_then(|a| a.native_window()) {
                 let ptr = w.ptr().as_ptr() as usize;
-                let requested = if active {
+                let mut requested = if active {
                     if hz == 0 { 120 } else { hz }
                 } else {
                     0
                 };
+                // Budget/safe devices cap the panel through FREEDOM_MAX_REFRESH_HZ;
+                // an uncapped 120 request would override the 60 Hz pin and make
+                // SurfaceFlinger flip between 120 and 60.
+                let mut fixed_source = false;
+                if active
+                    && let Some(max_hz) = std::env::var("FREEDOM_MAX_REFRESH_HZ")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u16>().ok())
+                        .filter(|m| *m > 0)
+                    && requested > max_hz
+                {
+                    requested = max_hz;
+                    fixed_source = true;
+                }
                 if r.window != ptr || r.hz != requested {
                     unsafe {
                         let p = r.symbol(c"ANativeWindow_setFrameRate");
@@ -93,7 +107,11 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
                         } else {
                             let f: unsafe extern "C" fn(*mut c_void, f32, i8) -> i32 =
                                 std::mem::transmute(p);
-                            f(ptr as *mut c_void, f32::from(requested), 0)
+                            f(
+                                ptr as *mut c_void,
+                                f32::from(requested),
+                                if fixed_source { 1 } else { 0 },
+                            )
                         };
                     }
                     if active {
