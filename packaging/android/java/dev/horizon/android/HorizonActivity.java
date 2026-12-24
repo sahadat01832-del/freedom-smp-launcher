@@ -91,7 +91,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("HORIZON_GRAPHICS_API", graphicsApi, true);
 
             int maxHz = org.freedomsmp.client.FreedomGraphicsProbe.getMaxRefreshHz(this);
-            android.util.Log.i("FreebuffDiag", "budget=" + isBudget + " safe=" + isSafeMode + " maxHz=" + maxHz + " api=" + backendOverride);
             int effectiveMaxHz = (isBudget || isSafeMode) ? 60 : maxHz;
             android.system.Os.setenv("FREEDOM_MAX_REFRESH_HZ", String.valueOf(effectiveMaxHz), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
@@ -718,11 +717,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     } else if (preferredHz > 0) {
                         targetRate = (float) preferredHz;
                     }
-                    android.util.Log.i("FreebuffDiag", "applyHz preferred=" + preferredHz
-                            + " lowMem=" + lowMem + " effective=" + effectivePreferredHz
-                            + " current=" + (current != null ? current.getRefreshRate() : -1f)
-                            + " best=" + (best != null ? best.getRefreshRate() : -1f)
-                            + " target=" + targetRate);
                     // Only mutate the window when the target actually differs;
                     // repeated setAttributes fights SurfaceFlinger (120<->60 Hz).
                     boolean modeAlreadySet = current != null && best != null
