@@ -493,8 +493,8 @@ pub struct QualityPreset {
     pub biome_blend: i32,
     pub menu_blur: i32,
     pub weather_radius: i32,
-    pub chunk_updates: i32,
-    pub upload_budget_kib: i32,
+    pub chunk_updates: u32,
+    pub upload_budget_kib: u32,
     pub max_fps: u32,
 }
 
