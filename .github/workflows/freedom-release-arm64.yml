@@ -192,9 +192,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow freedom-release-arm64.yml --status success --limit 20 --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | .[0].databaseId // empty" || true)"
-          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
-            echo "::error::skip_rust=true but no previous successful run of freedom-release-arm64.yml was found in $GITHUB_REPOSITORY. Run once without skip_rust first."
+          # Pick the newest successful run that actually uploaded the native
+          # library; a previous skip_rust run has the APK artifact but no .so.
+          run_id=""
+          for candidate in $(gh run list -R "$GITHUB_REPOSITORY" --workflow freedom-release-arm64.yml --status success --limit 30 --json databaseId --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId" || true); do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate/artifacts" --jq '.artifacts[].name' 2>/dev/null | grep -qx 'libhorizon-android-arm64'; then
+              run_id="$candidate"
+              break
+            fi
+          done
+          if [ -z "$run_id" ]; then
+            echo "::error::skip_rust=true but no previous successful run of freedom-release-arm64.yml with the libhorizon-android-arm64 artifact was found in $GITHUB_REPOSITORY. Run once without skip_rust first."
             exit 1
           fi
           echo "Reusing libhorizon_android.so from successful run $run_id"
