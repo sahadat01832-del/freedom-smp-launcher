@@ -1,0 +1,12 @@
+[package]
+name = "pumpkin-voice-jni"
+version = "1.0.0"
+edition = "2021"
+description = "Native Rust JNI audio/network/3D-mixer engine for PumpkinVoice Android APK"
+
+[lib]
+name = "pumpkin_voice"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pumpkin-voice-core = { path = "../pumpkin-voice-core" }

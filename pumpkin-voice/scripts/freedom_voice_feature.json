@@ -1,0 +1,11 @@
+{
+  "id": "freedom_voice",
+  "name": "Freedom SMP Voice (/voice)",
+  "description": "Generates a 4-digit pairing code for Freedom SMP 3D Voice.",
+  "enabled": true,
+  "commands": [
+    "voice"
+  ],
+  "interval_secs": 0,
+  "code": "// Freedom SMP /voice linking script for PumpkinPocket Rhai engine (private + auto-detect)\nfn on_command(ctx) {\n    let p = ctx.player;\n    let now = now_secs();\n    let existing = player_kv_get(p, \"voice_code\");\n    let ts_str = player_kv_get(p, \"voice_code_ts\");\n\n    if existing != \"\" && ts_str != \"\" {\n        let ts = parse_int(ts_str);\n        if now - ts < 300 {\n            let left = 300 - (now - ts);\n            send_chat(\"\u00a7b[Freedom Voice] \u00a7fPrivate code: \u00a7a\u00a7l\" + existing + \" \u00a77(\" + left + \"s left). Enter it in the orb — no name needed!\");\n            return true;\n        }\n    }\n\n    let code = \"\";\n    for i in 0..10 {\n        let cand = \"\" + rand_int(1000, 9999);\n        let owner = kv_get(\"voice_code_owner_\" + cand);\n        let ots_str = kv_get(\"voice_code_ts_\" + cand);\n        let busy = false;\n        if owner != \"\" && owner != p && ots_str != \"\" {\n            let ots = parse_int(ots_str);\n            if now - ots < 300 { busy = true; }\n        }\n        if !busy { code = cand; break; }\n    }\n    if code == \"\" { code = \"\" + rand_int(1000, 9999); }\n\n    player_kv_set(p, \"voice_code\", code);\n    player_kv_set(p, \"voice_code_ts\", \"\" + now);\n    kv_set(\"voice_last_code_\" + p, code);\n    kv_set(\"voice_last_ts_\" + p, \"\" + now);\n    kv_set(\"voice_code_owner_\" + code, p);\n    kv_set(\"voice_code_ts_\" + code, \"\" + now);\n\n    send_chat(\"\u00a7b[Freedom Voice] \u00a7fYour private code: \u00a7a\u00a7l\" + code + \" \u00a77(5m)\");\n    send_chat(\"\u00a77Double-tap the floating mic orb -> Voice -> enter code (no name needed!).\");\n    true\n}\n"
+}

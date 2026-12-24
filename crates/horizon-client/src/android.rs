@@ -1,0 +1,424 @@
+//! Android native library hot-swap entry handoff, crash-recovery notice, and activity helpers.
+#![cfg(target_os = "android")]
+
+use jni::objects::JString;
+use std::{
+    ffi::{CString, c_char, c_int, c_void},
+    os::unix::ffi::OsStringExt,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const RTLD_NOW: c_int = 2;
+
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn ANativeActivity_onCreate(
+        activity: *mut c_void,
+        saved_state: *mut c_void,
+        saved_state_size: usize,
+    );
+}
+
+static FIRST_FRAME_NOTIFIED: AtomicBool = AtomicBool::new(false);
+
+/// `AndroidManifest.xml`'s `android.app.func_name`. When `HorizonActivity.loadGame`
+/// chose a native-mod build before `super.onCreate`, `HORIZON_GAME_LIBRARY` names it and
+/// we hand `ANativeActivity_onCreate` to its entry so `NativeActivity` and JNI share one
+/// library; otherwise `android-activity`'s `ANativeActivity_onCreate` in this library runs.
+pub unsafe fn on_create(activity: *mut c_void, saved: *mut c_void, saved_size: usize) {
+    if let Some(raw_path) = std::env::var_os("HORIZON_GAME_LIBRARY")
+        && let path_ref = std::path::Path::new(&raw_path)
+        && std::fs::symlink_metadata(path_ref).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        && path_ref.to_str().is_some_and(|s| s.contains("/files/native/") && s.ends_with("/libhorizon_android.so") && !s.contains(".."))
+        && let Ok(path) = CString::new(raw_path.into_vec())
+    {
+        let build = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+        if !build.is_null() {
+            let entry = unsafe { dlsym(build, c"ANativeActivity_onCreate".as_ptr()) };
+            if !entry.is_null() && entry as usize != ANativeActivity_onCreate as *const () as usize
+            {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+                    unsafe { std::mem::transmute(entry) };
+                unsafe { f(activity, saved, saved_size) };
+                return;
+            }
+        }
+    }
+    unsafe { ANativeActivity_onCreate(activity, saved, saved_size) };
+}
+
+/// Clears the 2-strike native-mod crash counter (`files/native/starts`) and requests any
+/// runtime permissions declared in the active build's `build.json`.
+pub fn first_frame_shown() {
+    if FIRST_FRAME_NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(activity, "firstFrame", "()V", &[])?;
+        Ok(())
+    });
+}
+
+/// The APK's `versionName` and whether it is signed with the official release certificate.
+pub fn app_version() -> Option<(String, bool)> {
+    crate::platform::with_context(|env, activity| {
+        let name = env
+            .call_method(activity, "versionName", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let name = String::from(env.get_string(&JString::from(name))?);
+        let release = env
+            .call_method(activity, "releaseBuild", "()Z", &[])?
+            .z()?;
+        Ok((name, release))
+    })
+    .filter(|(name, _)| !name.is_empty())
+}
+
+/// Relaunches `HorizonActivity` in a fresh process so a newly chosen or compiled
+/// `libhorizon_android.so` takes effect on `onCreate`.
+pub fn restart_app() {
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(activity, "restart", "()V", &[])?;
+        Ok(())
+    });
+}
+
+/// Freedom SMP JNI exports called from HorizonActivity (floating orb & lifecycle shields).
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeApplyGraphicsPreset")]
+pub extern "system" fn freedom_native_apply_graphics_preset(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    preset_id: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::reset_frame_guard();
+    horizon_client::freedom_bridge::queue_graphics_preset(preset_id);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeApplyShader")]
+pub extern "system" fn freedom_native_apply_shader(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    shader_file: jni::objects::JString<'_>,
+) {
+    let name = env
+        .get_string(&shader_file)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    horizon_client::freedom_bridge::queue_shader_pack(name);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetFpsOverlay")]
+pub extern "system" fn freedom_native_set_fps_overlay(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    horizon_client::freedom_bridge::queue_fps_overlay(enabled != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnLowMemory")]
+pub extern "system" fn freedom_native_on_low_memory(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+) {
+    horizon_client::freedom_bridge::trigger_memory_trim(15);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTrimMemory")]
+pub extern "system" fn freedom_native_trim_memory(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    level: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::trigger_memory_trim(level);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetTargetFps")]
+pub extern "system" fn freedom_native_set_target_fps(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    fps: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::queue_target_fps(fps);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetRenderScale")]
+pub extern "system" fn freedom_native_set_render_scale(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    scale_pct: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::queue_render_scale(scale_pct);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetLiveDiagInfo")]
+pub extern "system" fn freedom_native_get_live_diag_info<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let gpu = horizon_client::gfx::freedom_active_gpu_debug();
+    let fps = horizon_client::freedom_bridge::live_fps();
+    let scale = horizon_client::freedom_bridge::live_render_scale_pct();
+    let summary = format!("{} | Scale {}% | {:.0} FPS", gpu, scale, fps);
+    env.new_string(summary)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetPerformanceBoost")]
+pub extern "system" fn freedom_native_set_performance_boost(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+    flags: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::set_performance_boost(enabled != 0, flags as u32);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetAutoFpsTuner")]
+pub extern "system" fn freedom_native_set_auto_fps_tuner(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    horizon_client::freedom_bridge::set_auto_fps_tuner(enabled != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetGpuDebugInfo")]
+pub extern "system" fn freedom_native_get_gpu_debug_info<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let summary = horizon_client::gfx::freedom_active_gpu_debug();
+    env.new_string(summary)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRequestVoiceCommand")]
+pub extern "system" fn freedom_native_request_voice_command(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+) {
+    horizon_client::freedom_bridge::queue_voice_command();
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSubmitPin")]
+pub extern "system" fn freedom_native_submit_pin(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    pin: jni::objects::JString<'_>,
+) {
+    if let Ok(pin_str) = env.get_string(&pin) {
+        horizon_client::freedom_bridge::queue_pin_command(pin_str.to_string_lossy().as_ref());
+    }
+}
+
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeStartIntegrityProbe")]
+pub extern "system" fn freedom_native_start_integrity_probe(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    game_home: jni::objects::JString<'_>,
+    apk_path: jni::objects::JString<'_>,
+    cert_sha256: jni::objects::JString<'_>,
+) {
+    let home = env
+        .get_string(&game_home)
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.to_string_lossy().as_ref()))
+        .unwrap_or_default();
+    let apk = env
+        .get_string(&apk_path)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let cert = env
+        .get_string(&cert_sha256)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    horizon_client::freedom_integrity::spawn_background_probe(home, apk, cert);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetIntegrityJson")]
+pub extern "system" fn freedom_native_get_integrity_json<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_integrity::cached_integrity_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeComputeHandshakeHmac")]
+pub extern "system" fn freedom_native_compute_handshake_hmac<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    nonce: jni::objects::JString<'local>,
+    username: jni::objects::JString<'local>,
+    version_code: jni::sys::jint,
+    device_hash: jni::objects::JString<'local>,
+    cert_sha256: jni::objects::JString<'local>,
+    dex_sha256: jni::objects::JString<'local>,
+    so_sha256: jni::objects::JString<'local>,
+    tamper_flags: jni::objects::JString<'local>,
+) -> jni::sys::jstring {
+    let get = |env: &mut jni::JNIEnv<'local>, js: &jni::objects::JString<'local>| -> String {
+        env.get_string(js)
+            .ok()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let n = get(&mut env, &nonce);
+    let u = get(&mut env, &username);
+    let d = get(&mut env, &device_hash);
+    let c = get(&mut env, &cert_sha256);
+    let dx = get(&mut env, &dex_sha256);
+    let so = get(&mut env, &so_sha256);
+    let tf = get(&mut env, &tamper_flags);
+    let secret = horizon_client::freedom_integrity::handshake_secret();
+    let mac = horizon_client::freedom_integrity::compute_handshake_hmac(
+        &secret,
+        &n,
+        &u,
+        version_code.max(0) as u32,
+        &d,
+        &c,
+        &dx,
+        &so,
+        &tf,
+    );
+    env.new_string(mac)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Flushes Freedom SMP frame-level callbacks to Java: 10-Frame Boot-Guard,
+/// auto-detect voice pairing, server-join orb activation, and shader fallback toasts.
+pub fn freedom_tick_callbacks() {
+    if let Some(status) = horizon_client::freedom_bridge::take_shader_runtime_status() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let s = env.new_string(&status)?;
+            env.call_method(
+                activity,
+                "onShaderStatusChanged",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&s)],
+            )?;
+            Ok(())
+        });
+    }
+    if horizon_client::freedom_bridge::take_shader_reverted() {
+        let _ = crate::platform::with_context(|env, activity| {
+            env.call_method(activity, "onShaderReverted", "()V", &[])?;
+            Ok(())
+        });
+    }
+    if let Some(frame_num) = horizon_client::freedom_bridge::record_rendered_frame() {
+        let _ = crate::platform::with_context(|env, activity| {
+            env.call_method(
+                activity,
+                "onNativeFrameRendered",
+                "(I)V",
+                &[jni::objects::JValue::Int(frame_num as i32)],
+            )?;
+            Ok(())
+        });
+    }
+    if let Some(auth) = horizon_client::freedom_bridge::take_voice_auth() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let u = env.new_string(&auth.username)?;
+            let c = env.new_string(&auth.code)?;
+            let h = env.new_string(&auth.host)?;
+            env.call_method(
+                activity,
+                "onFreedomVoiceAuth",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                &[
+                    jni::objects::JValue::Object(&u),
+                    jni::objects::JValue::Object(&c),
+                    jni::objects::JValue::Object(&h),
+                    jni::objects::JValue::Int(auth.port as i32),
+                ],
+            )?;
+            Ok(())
+        });
+    }
+    if let Some((user, srv_name, srv_addr)) = horizon_client::freedom_bridge::take_server_activity() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let ju = env.new_string(&user)?;
+            let jn = env.new_string(&srv_name)?;
+            let ja = env.new_string(&srv_addr)?;
+            env.call_method(
+                activity,
+                "onFreedomServerActivity",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+                &[(&ju).into(), (&jn).into(), (&ja).into()],
+            )?;
+            Ok(())
+        });
+    }
+    if let Some(user) = horizon_client::freedom_bridge::take_server_joined() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let u = env.new_string(&user)?;
+            env.call_method(
+                activity,
+                "onFreedomServerJoined",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&u)],
+            )?;
+            Ok(())
+        });
+    }
+    if let Some(msg) = horizon_client::freedom_bridge::take_toast() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let m = env.new_string(&msg)?;
+            env.call_method(
+                activity,
+                "showFreedomToast",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&m)],
+            )?;
+            Ok(())
+        });
+    }
+}
+
+pub fn freedom_reset_auto_graphics() {
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(activity, "resetAutoGraphics", "()V", &[])?;
+        Ok(())
+    });
+}
+
+pub fn freedom_set_floating_orb_enabled(enabled: bool) {
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(
+            activity,
+            "setFloatingOrbEnabled",
+            "(Z)V",
+            &[jni::objects::JValue::Bool(u8::from(enabled))],
+        )?;
+        Ok(())
+    });
+}
+
+pub fn freedom_set_performance_boost(enabled: bool, flags: u32) {
+    horizon_client::freedom_bridge::set_performance_boost(enabled, flags);
+    let _ = crate::platform::with_context(|env, activity| {
+        env.call_method(
+            activity,
+            "setPerformanceBoostFromRust",
+            "(ZI)V",
+            &[
+                jni::objects::JValue::Bool(u8::from(enabled)),
+                jni::objects::JValue::Int(flags as i32),
+            ],
+        )?;
+        Ok(())
+    });
+}

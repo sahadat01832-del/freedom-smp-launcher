@@ -1,0 +1,2312 @@
+package org.freedomsmp.client;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.provider.Settings;
+import android.content.pm.PackageManager;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.os.IBinder;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.AudioTrack;
+import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.NoiseSuppressor;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.InputType;
+import android.util.DisplayMetrics;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import org.pumpkinvoice.app.NativeVoiceEngine;
+import org.pumpkinvoice.app.VoicePrefs;
+
+/**
+ * In-Game Draggable Freedom SMP Floating Orb + 4-Tab Panel (Voice, Shop, Graphics, Quick).
+ * Mounted in app-owned TYPE_APPLICATION_PANEL sub-windows anchored to HorizonActivity's
+ * window token (renders cleanly ON TOP of NativeActivity's Vulkan surface, requires ZERO
+ * SYSTEM_ALERT_WINDOW permission, and NEVER steals touches outside the 46dp orb).
+ * ALL NativeVoiceEngine JNI & UDP calls run strictly off the Android main/UI thread on
+ * a dedicated single-thread ExecutorService ("freedom-voice-worker").
+ */
+public final class FreedomFloatingMenu {
+    public interface Callbacks {
+        void onApplyGraphicsPreset(int presetId);
+        void onApplyShader(String shaderFile);
+        void onToggleFps(boolean enabled);
+        void onResetAutoGraphics();
+        void onSubmitPinNow(String pin);
+        void onSetPerformanceBoost(boolean enabled, int flags);
+        void onSetAutoFpsTuner(boolean enabled);
+        void onSetTargetFps(int fps);
+        void onSetRenderScale(int scalePct);
+        String getLiveDiagInfo();
+        String getGpuDebugInfo();
+    }
+
+    public static final int REQ_RECORD_AUDIO = 4401;
+    private static final int SAMPLE_RATE = 48000;
+    private static final int FRAME_SAMPLES = 960; // 20ms @ 48kHz
+    private static final long POLL_OPEN_MS = 800L;
+    private static final long POLL_CLOSED_MS = 3000L;
+    private static final String DEFAULT_VOICE_HOST = "stalling-malaria.tun.ply.gg";
+    private static final int DEFAULT_VOICE_PORT = 47740;
+    private static final String UI_PREFS = "freedom_ui_prefs";
+    private static final String KEY_SHOW_ORB = "show_floating_orb";
+    private static final String KEY_PERF_BOOST = "ultra_perf_boost_enabled";
+    private static final String KEY_AUTO_FPS_TUNER = "auto_fps_tuner_enabled";
+    private static final String KEY_TARGET_FPS = "target_fps_cap";
+    private static final String KEY_PERF_FLAGS = "ultra_perf_boost_flags";
+    public static final int PERF_FLAG_CAVE_CULLING = 1;
+    public static final int PERF_FLAG_SMART_LOD = 2;
+    public static final int PERF_FLAG_DYNAMIC_FPS = 4;
+    public static final int PERF_FLAG_LEAF_ENTITY = 8;
+    public static final int PERF_FLAG_UPLOAD_THROTTLE = 16;
+    public static final int PERF_FLAGS_ALL = 31;
+
+    // Exact Freedom SMP Design System Palette
+    private static final int COL_BG = 0xF5070B14;
+    private static final int COL_CARD = 0xFF0F172A;
+    private static final int COL_BORDER = 0xFF1E293B;
+    private static final int COL_GOLD = 0xFFF59E0B;
+    private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
+    private static final int COL_CYAN = 0xFF38BDF8;
+    private static final int COL_EMERALD = 0xFF10B981;
+    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_MUTED = 0xFF94A3B8;
+
+    private final Activity activity;
+    private final Callbacks callbacks;
+    private final VoicePrefs prefs;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService voiceExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "freedom-voice-worker");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
+    private volatile NativeVoiceEngine voice;
+    private volatile NativeVoiceEngine.EngineState lastState = new NativeVoiceEngine.EngineState();
+    private volatile boolean destroyed = false;
+    private volatile boolean audioRunning = false;
+    private volatile boolean paused = false;
+    private volatile boolean micMuted = false;
+    private volatile boolean deafened = false;
+    private volatile boolean megaphone = false;
+    private volatile boolean pttMode = false;
+    private volatile boolean pttHeld = false;
+    private volatile boolean fpsEnabled = false;
+    private volatile boolean selfSpeaking = false;
+    private volatile boolean manualCodeExpanded = false;
+    private volatile boolean orbHiddenUntilResume = false;
+
+    private int activePreset;
+    private int activeTier;
+    private int activeTab = 0; // 0=Voice, 1=Team, 2=Shop, 3=Graphics
+    private volatile boolean micPermRequested = false;
+    private volatile boolean inMultiplayerSession = false;
+    private volatile boolean voiceAuthReceivedThisSession = false;
+    private volatile boolean quietVoiceCmdSentThisSession = false;
+    private volatile String voiceDiagStatus = "Singleplayer";
+    private volatile int micRmsPercent = 0;
+    private View micMeterFill = null;
+    private TextView micMeterLabel = null;
+    private String shopCategory = "All";
+    private String currentUsername = "";
+    private String activeShader = "";
+    private String shaderRuntimeStatus = "OFF (Vanilla 60+ FPS)";
+    private boolean perfBoostEnabled = false;
+    private boolean autoFpsTunerEnabled = false;
+    private int perfBoostFlags = PERF_FLAGS_ALL;
+    private String lastShopResultShown = "";
+    private int currentRange = 48;
+
+    private static final String[][] SHADER_LIST = {
+            {"", "OFF (Vanilla 60+ FPS)", "OFF", "Crisp vanilla rendering — max FPS"},
+            {"freedom_lite_vivid.hshader", "Freedom Lite Vivid (4GB Fast)", "LOW", "Ultra-Lite • Vivid daylight & warm torches (55-60+ FPS)"},
+            {"freedom_lite_warm.hshader", "Freedom Golden Lite (4GB Fast)", "LOW", "Ultra-Lite • Warm sunrise tint & crisp water (55-60+ FPS)"},
+            {"freedom_lite_foliage.hshader", "Freedom Breeze Lite (4GB/6GB)", "LOW", "Ultra-Lite • Gentle waving leaves & bright daylight"},
+            {"crisp_contrast.hshader", "Crisp Contrast (Potato WGSL)", "LOW", "Ultra-Low • Zero-overhead terrain contrast"},
+            {"waving_foliage.hshader", "Waving Foliage (WGSL)", "LOW", "Low • Lively wind animation & warm sunlight"},
+            {"golden_hour.hshader", "Golden Hour (WGSL)", "LOW", "Low • Warm sunrise/sunset glow & gentle grade"},
+            {"crystal_water.hshader", "Crystal Water (WGSL)", "MED", "Balanced • Clear turquoise water & coastal sky"},
+            {"daybreak_medium.hshader", "Daybreak Balanced (WGSL)", "MED", "Balanced • Crisp directional lighting for Mali-G52"},
+            {"cave_ember.hshader", "Cave Ember Glow (WGSL)", "MED", "Balanced • Colored 3D torch, lava & soul-fire light"},
+            {"glow.hshader", "Softlight Glow (WGSL)", "MED", "Balanced • Soft glow & enriched world saturation"},
+            {"freedom_reflections.hshader", "Freedom Water & Shadows (WGSL)", "HIGH", "High • Planar reflections & 1024px shadows"},
+            {"cinema_grade.hshader", "Cinema Grade & Bloom (WGSL)", "HIGH", "High • Two-stage bloom & filmic curve"},
+            {"daybreak_ultra.hshader", "Daybreak Ultra (WGSL)", "ULTRA", "Ultra • Full bloom, rich daylight & reflections"},
+            {"vibrant_pbr.hshader", "Freedom Vibrant PBR (WGSL)", "ULTRA", "Ultra • LabPBR contrast & ACES tonemap"},
+    };
+
+    // App-owned TYPE_APPLICATION_PANEL sub-windows (render above NativeActivity Vulkan surface)
+    private WindowManager wm;
+    private WindowManager.LayoutParams orbParams;
+    private boolean orbAttached = false;
+
+    // Draggable 46dp Orb window
+    private FrameLayout orbContainer;
+    private ImageView orbIconView;
+    private View muteDotView;
+    private GradientDrawable orbBgDrawable;
+
+    // Expandable 4-Tab Panel sub-window (added only while open)
+    private WindowManager.LayoutParams panelParams;
+    private boolean panelAttached = false;
+    private boolean panelFocusable = false;
+    private FrameLayout panelScrim;
+    private LinearLayout panelCard;
+    private LinearLayout contentContainer;
+    private TextView tabVoiceBtn, tabShopBtn, tabGfxBtn, tabQuickBtn;
+    private TextView headerStatusView;
+    private TextView footerStatusView;
+    private TextView footerMicBtn;
+    private TextView voiceStatusLabel;
+    private String lastTabRenderSig = "";
+    private volatile boolean panelOpen = false;
+
+    private Thread micThread;
+    private Thread playThread;
+
+    private final Runnable dimOrbTask = new Runnable() {
+        @Override
+        public void run() {
+            if (orbContainer != null && !panelOpen) {
+                orbContainer.setAlpha(0.65f);
+            }
+        }
+    };
+
+    private final Runnable pollScheduleTask = new Runnable() {
+        @Override
+        public void run() {
+            if (destroyed) return;
+            if (!paused) {
+                pollVoiceAsync();
+            }
+            ui.postDelayed(this, panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS);
+        }
+    };
+
+    public FreedomFloatingMenu(Activity activity, Callbacks callbacks, int initialTier, int initialPreset, String username) {
+        this.activity = activity;
+        this.callbacks = callbacks;
+        this.prefs = new VoicePrefs(activity);
+        this.activeTier = initialTier;
+        this.activePreset = initialPreset;
+        this.currentUsername = username != null ? username : "";
+        if (!this.currentUsername.isEmpty()) {
+            this.prefs.setUsername(this.currentUsername);
+        }
+        this.activeShader = FreedomGraphicsProbe.getActiveShader(activity);
+        this.currentRange = prefs.getRange();
+        this.wm = activity.getWindowManager();
+        this.perfBoostEnabled = isPerfBoostEnabledPref(activity);
+        this.autoFpsTunerEnabled = isAutoFpsTunerEnabledPref(activity);
+        this.perfBoostFlags = getPerfBoostFlagsPref(activity);
+        if (!this.activeShader.isEmpty()) {
+            this.shaderRuntimeStatus = "Active (Native WGSL)";
+        }
+    }
+
+    public static boolean isOrbEnabledPref(Context ctx) {
+        if (ctx == null) return true;
+        return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_SHOW_ORB, true);
+    }
+
+    public static boolean isPerfBoostEnabledPref(Context ctx) {
+        if (ctx == null) return false;
+        return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_PERF_BOOST, false);
+    }
+
+    public static boolean isAutoFpsTunerEnabledPref(Context ctx) {
+        if (ctx == null) return false;
+        boolean defOn = FreedomGraphicsProbe.isBudgetDevice(ctx);
+        return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_FPS_TUNER, defOn);
+    }
+
+    public static int getTargetFpsPref(Context ctx) {
+        if (ctx == null) return 60;
+        int v = ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getInt(KEY_TARGET_FPS, 60);
+        return (v == 30 || v == 45 || v == 60) ? v : 60;
+    }
+
+    public static void saveTargetFpsPref(Context ctx, int fps) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_TARGET_FPS, fps).apply();
+    }
+
+    private static long readLiveRssMb() {
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.FileReader("/proc/self/statm"))) {
+            String line = br.readLine();
+            if (line != null) {
+                String[] parts = line.trim().split("\\s+");
+                if (parts.length >= 2) {
+                    long pages = Long.parseLong(parts[1]);
+                    return (pages * 4L) / 1024L;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0L;
+    }
+
+    public static void saveAutoFpsTunerPref(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_AUTO_FPS_TUNER, enabled)
+                .apply();
+    }
+
+    public static int getPerfBoostFlagsPref(Context ctx) {
+        if (ctx == null) return PERF_FLAGS_ALL;
+        return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getInt(KEY_PERF_FLAGS, PERF_FLAGS_ALL);
+    }
+
+    public static void savePerfBoostPref(Context ctx, boolean enabled, int flags) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_PERF_BOOST, enabled)
+                .putInt(KEY_PERF_FLAGS, flags & PERF_FLAGS_ALL)
+                .apply();
+    }
+
+    public void syncPerfBoostState(boolean enabled, int flags) {
+        this.perfBoostEnabled = enabled;
+        this.perfBoostFlags = flags & PERF_FLAGS_ALL;
+        if (panelOpen && activeTab == 3) {
+            renderGraphicsTab();
+        }
+    }
+
+    public void onShaderStatusChanged(String status) {
+        if (status != null && !status.isEmpty()) {
+            this.shaderRuntimeStatus = status;
+        }
+        if (panelOpen && activeTab == 3) {
+            renderGraphicsTab();
+        }
+    }
+
+    public static void setOrbEnabledPref(Context ctx, boolean enabled) {
+        if (ctx == null) return;
+        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_SHOW_ORB, enabled).apply();
+    }
+
+    public void setOrbEnabled(final boolean enabled) {
+        setOrbEnabledPref(activity, enabled);
+        ui.post(new Runnable() {
+            @Override public void run() {
+                if (destroyed) return;
+                if (enabled) {
+                    orbHiddenUntilResume = false;
+                    ensureAttached();
+                } else {
+                    closePanelImmediate();
+                    detachOrbWindow();
+                }
+            }
+        });
+    }
+
+    public void attach() {
+        runVoiceTask(new Runnable() {
+            @Override public void run() { initVoiceEngineOffUi(); }
+        });
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                ensureAttached();
+                ui.removeCallbacks(pollScheduleTask);
+                ui.postDelayed(pollScheduleTask, POLL_CLOSED_MS);
+            }
+        });
+    }
+
+    private void runVoiceTask(final Runnable task) {
+        if (destroyed || voiceExec.isShutdown()) return;
+        try {
+            voiceExec.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed) return;
+                    try {
+                        task.run();
+                    } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private void pollVoiceAsync() {
+        runVoiceTask(new Runnable() {
+            @Override
+            public void run() {
+                NativeVoiceEngine eng = voice;
+                if (eng == null || paused || destroyed) return;
+                final NativeVoiceEngine.EngineState st;
+                try {
+                    st = eng.pollState();
+                } catch (Throwable t) {
+                    return;
+                }
+                if (st == null) return;
+                final NativeVoiceEngine.EngineState prev = lastState;
+                lastState = st;
+                final boolean hasNewShopToast = st.shopResult != null && !st.shopResult.isEmpty()
+                        && !st.shopResult.equals(lastShopResultShown);
+                final boolean orbChanged = prev == null
+                        || prev.connected != st.connected
+                        || prev.speakers.size() != st.speakers.size();
+                if (!panelOpen && !orbChanged && !hasNewShopToast) {
+                    return;
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (destroyed || activity.isFinishing() || activity.isDestroyed()) return;
+                        if (orbChanged || panelOpen) {
+                            updateOrbStatus(st);
+                        }
+                        if (hasNewShopToast) {
+                            lastShopResultShown = st.shopResult;
+                            Toast.makeText(activity, st.shopResult, Toast.LENGTH_SHORT).show();
+                        }
+                        if (panelOpen && panelCard != null && !isEditTextFocused()) {
+                            updateOpenPanelInPlace(st);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean isEditTextFocused() {
+        if (panelCard == null) return false;
+        View focused = panelCard.findFocus();
+        return focused instanceof EditText;
+    }
+
+    /**
+     * Mounts the draggable 46dp Freedom SMP Orb in an app-owned TYPE_APPLICATION_PANEL
+     * sub-window anchored to HorizonActivity's DecorView window token.
+     * Renders ON TOP of NativeActivity's Vulkan/EGL surface without SYSTEM_ALERT_WINDOW.
+     */
+    public void ensureAttached() {
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        Runnable attachTask = new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || paused || activity.isFinishing() || activity.isDestroyed()) return;
+                if (!isOrbEnabledPref(activity) || orbHiddenUntilResume) {
+                    detachOrbWindow();
+                    return;
+                }
+                View d = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+                IBinder token = d != null ? d.getWindowToken() : null;
+                if (token == null || wm == null) return;
+                if (orbContainer == null) {
+                    buildOrbView();
+                }
+                if (orbParams == null) {
+                    DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                    orbParams = new WindowManager.LayoutParams(
+                            dp(50),
+                            dp(50),
+                            WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                            PixelFormat.TRANSLUCENT);
+                    orbParams.gravity = Gravity.TOP | Gravity.START;
+                    orbParams.x = Math.max(dp(8), dm.widthPixels - dp(58));
+                    orbParams.y = dp(52);
+                }
+                orbParams.token = token;
+                if (!orbAttached) {
+                    try {
+                        wm.addView(orbContainer, orbParams);
+                        orbAttached = true;
+                        orbContainer.setVisibility(View.VISIBLE);
+                        scheduleOrbDim();
+                    } catch (Throwable ignored) {
+                        orbAttached = false;
+                    }
+                } else {
+                    orbContainer.setVisibility(View.VISIBLE);
+                }
+            }
+        };
+        if (decor != null) {
+            decor.post(attachTask);
+        } else {
+            ui.post(attachTask);
+        }
+    }
+
+    private void detachOrbWindow() {
+        if (orbAttached && orbContainer != null && wm != null) {
+            try {
+                wm.removeViewImmediate(orbContainer);
+            } catch (Throwable ignored) {}
+        }
+        orbAttached = false;
+    }
+
+    public void onShaderReverted() {
+        activeShader = "";
+        activePreset = FreedomGraphicsProbe.PRESET_STANDARD;
+        if (panelOpen && activeTab == 3) {
+            renderGraphicsTab();
+        }
+    }
+
+    public void onPause() {
+        paused = true;
+        stopAudioLoops();
+        closePanelImmediate();
+        detachOrbWindow();
+    }
+
+    public void onResume() {
+        paused = false;
+        orbHiddenUntilResume = false;
+        ensureAttached();
+        if (orbContainer != null && isOrbEnabledPref(activity)) {
+            wakeOrb();
+        }
+        if (voice != null && hasMicPermission()) {
+            startAudioLoops();
+        }
+    }
+
+    public void onDestroy() {
+        destroyed = true;
+        paused = true;
+        ui.removeCallbacks(pollScheduleTask);
+        ui.removeCallbacks(dimOrbTask);
+        stopAudioLoops();
+        closePanelImmediate();
+        detachOrbWindow();
+        final NativeVoiceEngine eng = voice;
+        voice = null;
+        if (eng != null) {
+            try {
+                voiceExec.execute(new Runnable() {
+                    @Override public void run() {
+                        try { eng.disconnect(); } catch (Throwable ignored) {}
+                        try { eng.close(); } catch (Throwable ignored) {}
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+        try { voiceExec.shutdown(); } catch (Throwable ignored) {}
+    }
+
+    private String resolveVoiceHost(String overrideHost) {
+        if (overrideHost != null && !overrideHost.trim().isEmpty()) return overrideHost.trim();
+        String saved = prefs.getHost();
+        if (saved != null && !saved.trim().isEmpty()) return saved.trim();
+        return DEFAULT_VOICE_HOST;
+    }
+
+    private int resolveVoicePort(int overridePort) {
+        if (overridePort > 0) return overridePort;
+        int saved = prefs.getPort();
+        if (saved > 0) return saved;
+        return DEFAULT_VOICE_PORT;
+    }
+
+    public void onMicPermissionGranted() {
+        micMuted = false;
+        if (!paused) {
+            runVoiceTask(new Runnable() {
+                @Override public void run() {
+                    if (voice == null) initVoiceEngineOffUi();
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!destroyed && !paused && hasMicPermission()) {
+                                startAudioLoops();
+                                if (panelOpen) refreshActiveTab(lastState);
+                                updateOrbStatus(lastState);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    public void onServerJoined(final String username) {
+        inMultiplayerSession = true;
+        voiceAuthReceivedThisSession = false;
+        quietVoiceCmdSentThisSession = false;
+        voiceDiagStatus = "Connecting UDP (" + resolveVoiceHost(null) + ":" + resolveVoicePort(0) + ")...";
+        if (username != null && !username.isEmpty()) {
+            currentUsername = username;
+            prefs.setUsername(username);
+        }
+        // Automatically request microphone permission on server join if not yet granted
+        if (!hasMicPermission() && !micPermRequested) {
+            micPermRequested = true;
+            ui.post(new Runnable() {
+                @Override public void run() { ensureMicPermission(); }
+            });
+        }
+        final String token = prefs.getTokenHex();
+        final String user = currentUsername;
+        if (!token.isEmpty() && !user.isEmpty()) {
+            final String h = resolveVoiceHost(null);
+            final int p = resolveVoicePort(0);
+            runVoiceTask(new Runnable() {
+                @Override
+                public void run() {
+                    if (voice == null) initVoiceEngineOffUi();
+                    NativeVoiceEngine eng = voice;
+                    if (eng == null) return;
+                    try {
+                        eng.connectToken(h, p, user, token);
+                        eng.requestShopSync();
+                    } catch (Throwable err) {
+                        voiceDiagStatus = "UDP error: " + err.getMessage();
+                    }
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!destroyed && !activity.isFinishing()) {
+                                if (hasMicPermission()) startAudioLoops();
+                                pollVoiceAsync();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        // CRITICAL FALLBACK (Zero-Fail Auto-Pair): If no saved valid token AND no
+        // freedomsmp:voice_auth packet arrives within 2.5s, quietly send /voice ONCE so Rust
+        // intercepts [Freedom Voice] Your private code: XXXX and auto-pairs automatically!
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || activity.isFinishing() || !inMultiplayerSession) return;
+                boolean connectedNow = (lastState != null && lastState.connected);
+                if (!connectedNow && !voiceAuthReceivedThisSession && !quietVoiceCmdSentThisSession) {
+                    quietVoiceCmdSentThisSession = true;
+                    voiceDiagStatus = "Pairing via /voice...";
+                    try {
+                        if (activity instanceof dev.horizon.android.HorizonActivity) {
+                            ((dev.horizon.android.HorizonActivity) activity).nativeRequestVoiceCommand();
+                        }
+                    } catch (Throwable ignored) {}
+                    if (panelOpen && activeTab == 0) refreshActiveTab(lastState);
+                }
+            }
+        }, 2500L);
+        if (FreedomPinStore.isEnabled(activity)) {
+            final String pin = FreedomPinStore.loadPin(activity);
+            if (!pin.isEmpty()) {
+                ui.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        callbacks.onSubmitPinNow(pin);
+                    }
+                }, 1500);
+            }
+        }
+    }
+
+    public void onAutoVoiceAuth(final String username, final String code, final String host, final int port) {
+        inMultiplayerSession = true;
+        voiceAuthReceivedThisSession = true;
+        if (username != null && !username.isEmpty()) {
+            currentUsername = username;
+            prefs.setUsername(username);
+        }
+        if (!hasMicPermission()) {
+            micPermRequested = true;
+            ui.post(new Runnable() {
+                @Override public void run() { ensureMicPermission(); }
+            });
+        }
+        final String user = currentUsername;
+        final String h = resolveVoiceHost(host);
+        final int p = resolveVoicePort(port);
+        voiceDiagStatus = "Pairing with " + h + ":" + p + "...";
+        runVoiceTask(new Runnable() {
+            @Override
+            public void run() {
+                if (voice == null) initVoiceEngineOffUi();
+                NativeVoiceEngine eng = voice;
+                if (eng == null) return;
+                String res = null;
+                try {
+                    res = eng.pair(h, p, user, code);
+                } catch (Throwable err) {
+                    res = "ERR:" + err.getMessage();
+                }
+                if (res != null && res.startsWith("OK:")) {
+                    String tok = res.substring(3).trim();
+                    if (!tok.isEmpty()) prefs.setTokenHex(tok);
+                    voiceDiagStatus = "Connected";
+                    try { eng.requestShopSync(); } catch (Throwable ignored) {}
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (destroyed || activity.isFinishing()) return;
+                            Toast.makeText(activity, "Freedom SMP Voice & Shop connected!", Toast.LENGTH_SHORT).show();
+                            if (hasMicPermission()) startAudioLoops();
+                            pollVoiceAsync();
+                            ui.removeCallbacks(pollScheduleTask);
+                            ui.postDelayed(pollScheduleTask, panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS);
+                        }
+                    });
+                } else {
+                    final String errMsg = (res == null || res.isEmpty()) ? "UDP timeout / no reply" : res;
+                    voiceDiagStatus = "Pair failed (" + errMsg + ")";
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (!destroyed && panelOpen && activeTab == 0) refreshActiveTab(lastState);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void initVoiceEngineOffUi() {
+        if (voice != null || destroyed) return;
+        try {
+            NativeVoiceEngine eng = new NativeVoiceEngine();
+            eng.setRange(prefs.getRange());
+            eng.setNoiseGate(prefs.getNoiseGate());
+            eng.setTeam(prefs.getTeamMode(), prefs.getTeamName());
+            voice = eng;
+        } catch (Throwable t) {
+            voice = null;
+        }
+    }
+
+    private boolean hasMicPermission() {
+        return activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void ensureMicPermission() {
+        if (!hasMicPermission()) {
+            try {
+                activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void requestMicOrOpenSettings() {
+        if (hasMicPermission()) {
+            onMicPermissionGranted();
+            return;
+        }
+        boolean canAsk = true;
+        try {
+            if (micPermRequested && !activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+                canAsk = false;
+            }
+        } catch (Throwable ignored) {}
+        micPermRequested = true;
+        if (canAsk) {
+            ensureMicPermission();
+        } else {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", activity.getPackageName(), null));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                activity.startActivity(i);
+                Toast.makeText(activity, "Enable Microphone permission in App Settings", Toast.LENGTH_LONG).show();
+            } catch (Throwable ignored) {
+                ensureMicPermission();
+            }
+        }
+    }
+
+    private synchronized void startAudioLoops() {
+        if (audioRunning || voice == null || !hasMicPermission()) return;
+        audioRunning = true;
+
+        micThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int minBuf = AudioRecord.getMinBufferSize(
+                        SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioRecord rec = null;
+                AcousticEchoCanceler aec = null;
+                NoiseSuppressor ns = null;
+                try {
+                    rec = new AudioRecord(
+                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            Math.max(minBuf, FRAME_SAMPLES * 4));
+                    int sessId = rec.getAudioSessionId();
+                    try {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            aec = AcousticEchoCanceler.create(sessId);
+                            if (aec != null) aec.setEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessId);
+                            if (ns != null) ns.setEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                    rec.startRecording();
+                    short[] buf = new short[FRAME_SAMPLES];
+                    long lastUiMeterMs = 0L;
+                    while (audioRunning && !Thread.currentThread().isInterrupted()) {
+                        int n = rec.read(buf, 0, FRAME_SAMPLES);
+                        NativeVoiceEngine eng = voice;
+                        if (n == FRAME_SAMPLES && eng != null) {
+                            boolean tx = !micMuted && !deafened && (!pttMode || pttHeld);
+                            double sumSq = 0.0;
+                            if (tx) {
+                                for (int i = 0; i < n; i += 4) {
+                                    double v = buf[i];
+                                    sumSq += v * v;
+                                }
+                            }
+                            double rms = tx ? Math.sqrt(sumSq / (n / 4.0)) : 0.0;
+                            final int pct = tx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
+                            micRmsPercent = pct;
+                            selfSpeaking = tx && (rms > 420.0);
+                            try { eng.pushMicPcm(buf, tx, pttMode && pttHeld); } catch (Throwable ignored) {}
+                            long nowMs = System.currentTimeMillis();
+                            if (panelOpen && activeTab == 0 && (nowMs - lastUiMeterMs) >= 110L) {
+                                lastUiMeterMs = nowMs;
+                                ui.post(new Runnable() {
+                                    @Override public void run() { updateMicMeterUi(pct); }
+                                });
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    selfSpeaking = false;
+                    micRmsPercent = 0;
+                    if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
+                    if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
+                    if (rec != null) {
+                        try { rec.stop(); } catch (Throwable ignored) {}
+                        try { rec.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "freedom-voice-mic");
+        micThread.start();
+
+        playThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int minBuf = AudioTrack.getMinBufferSize(
+                        SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioTrack track = null;
+                try {
+                    track = new AudioTrack.Builder()
+                            .setAudioAttributes(new AudioAttributes.Builder()
+                                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                    .build())
+                            .setAudioFormat(new AudioFormat.Builder()
+                                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                    .setSampleRate(SAMPLE_RATE)
+                                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                                    .build())
+                            .setBufferSizeInBytes(Math.max(minBuf, FRAME_SAMPLES * 8))
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .build();
+                    track.play();
+                    short[] stereo = new short[FRAME_SAMPLES * 2];
+                    while (audioRunning && !Thread.currentThread().isInterrupted()) {
+                        NativeVoiceEngine eng = voice;
+                        if (eng != null && !deafened) {
+                            try { eng.mixStereoPcm(stereo); } catch (Throwable ignored) {}
+                            track.write(stereo, 0, stereo.length);
+                        } else {
+                            Thread.sleep(20);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (track != null) {
+                        try { track.stop(); } catch (Throwable ignored) {}
+                        try { track.release(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "freedom-voice-play");
+        playThread.start();
+    }
+
+    private synchronized void stopAudioLoops() {
+        audioRunning = false;
+        selfSpeaking = false;
+        if (micThread != null) { micThread.interrupt(); micThread = null; }
+        if (playThread != null) { playThread.interrupt(); playThread = null; }
+    }
+
+    private void buildOrbView() {
+        orbContainer = new FrameLayout(activity);
+        orbContainer.setClipChildren(false);
+        orbContainer.setClipToPadding(false);
+
+        orbIconView = new ImageView(activity);
+        int orbRes = activity.getResources().getIdentifier("freedom_emblem", "drawable", activity.getPackageName());
+        if (orbRes == 0) orbRes = activity.getResources().getIdentifier("freedom_orb", "drawable", activity.getPackageName());
+        if (orbRes == 0) orbRes = activity.getResources().getIdentifier("launcher_icon", "drawable", activity.getPackageName());
+        if (orbRes != 0) orbIconView.setImageResource(orbRes);
+        orbIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        orbIconView.setPadding(dp(6), dp(6), dp(6), dp(6));
+
+        orbBgDrawable = new GradientDrawable();
+        orbBgDrawable.setShape(GradientDrawable.OVAL);
+        orbBgDrawable.setColor(0xE8070B14);
+        orbBgDrawable.setStroke(dp(2), COL_GOLD);
+        orbIconView.setBackground(orbBgDrawable);
+        orbIconView.setElevation(dp(8));
+
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(46), dp(46));
+        iconLp.gravity = Gravity.CENTER;
+        orbContainer.addView(orbIconView, iconLp);
+
+        // Red dot badge when muted
+        muteDotView = new View(activity);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(COL_ROSE);
+        dotBg.setStroke(dp(1), 0xFF070B14);
+        muteDotView.setBackground(dotBg);
+        muteDotView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams dotLp = new FrameLayout.LayoutParams(dp(11), dp(11));
+        dotLp.gravity = Gravity.TOP | Gravity.END;
+        dotLp.topMargin = dp(2);
+        dotLp.rightMargin = dp(2);
+        orbContainer.addView(muteDotView, dotLp);
+
+        orbContainer.setOnTouchListener(new View.OnTouchListener() {
+            private float downRawX, downRawY;
+            private int startX, startY;
+            private boolean dragged;
+            private long lastTapTime = 0;
+            private final Runnable singleTapRunnable = new Runnable() {
+                @Override public void run() { togglePanel(); }
+            };
+
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        wakeOrb();
+                        downRawX = ev.getRawX();
+                        downRawY = ev.getRawY();
+                        startX = orbParams != null ? orbParams.x : 0;
+                        startY = orbParams != null ? orbParams.y : dp(52);
+                        dragged = false;
+                        v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = ev.getRawX() - downRawX;
+                        float dy = ev.getRawY() - downRawY;
+                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) {
+                            dragged = true;
+                            ui.removeCallbacks(singleTapRunnable);
+                            if (orbParams != null && orbAttached && wm != null) {
+                                DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                                orbParams.x = Math.max(0, Math.min(dm.widthPixels - dp(50), Math.round(startX + dx)));
+                                orbParams.y = Math.max(dp(8), Math.min(dm.heightPixels - dp(58), Math.round(startY + dy)));
+                                try { wm.updateViewLayout(orbContainer, orbParams); } catch (Throwable ignored) {}
+                            }
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120).start();
+                        if (dragged) {
+                            snapOrbToNearestEdge();
+                        } else {
+                            long now = System.currentTimeMillis();
+                            if (now - lastTapTime < 280) {
+                                // Double-tap shortcut: instant Mic Mute/Unmute!
+                                ui.removeCallbacks(singleTapRunnable);
+                                lastTapTime = 0;
+                                micMuted = !micMuted;
+                                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                                Toast.makeText(activity, micMuted ? "Mic Muted" : "Mic Unmuted", Toast.LENGTH_SHORT).show();
+                                if (muteDotView != null) muteDotView.setVisibility(micMuted ? View.VISIBLE : View.GONE);
+                                updateOrbStatus(lastState);
+                            } else {
+                                lastTapTime = now;
+                                ui.postDelayed(singleTapRunnable, 240);
+                            }
+                        }
+                        scheduleOrbDim();
+                        return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void snapOrbToNearestEdge() {
+        if (orbContainer == null || orbParams == null || !orbAttached || wm == null) return;
+        int parentW = activity.getResources().getDisplayMetrics().widthPixels;
+        int toX = (orbParams.x + dp(25) < parentW / 2) ? dp(8) : (parentW - dp(58));
+        orbParams.x = toX;
+        try { wm.updateViewLayout(orbContainer, orbParams); } catch (Throwable ignored) {}
+    }
+
+    private void wakeOrb() {
+        ui.removeCallbacks(dimOrbTask);
+        if (orbContainer != null) {
+            orbContainer.setAlpha(1.0f);
+        }
+    }
+
+    private void scheduleOrbDim() {
+        ui.removeCallbacks(dimOrbTask);
+        ui.postDelayed(dimOrbTask, 4000);
+    }
+
+    private void buildPanelOverlay() {
+        panelScrim = new FrameLayout(activity);
+        panelScrim.setBackgroundColor(0x66000000);
+        panelScrim.setClickable(true);
+        panelScrim.setFocusable(false);
+        panelScrim.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closePanelAnimated(); }
+        });
+
+        // Wide Landscape 2-Column Frosted Glass Container (78% W x 82% H, capped max 580dp x 340dp)
+        panelCard = new LinearLayout(activity);
+        panelCard.setOrientation(LinearLayout.VERTICAL);
+        panelCard.setClickable(true);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xE60F172A);
+        cardBg.setCornerRadius(dp(16));
+        cardBg.setStroke(dp(1), 0x88F59E0B);
+        panelCard.setBackground(cardBg);
+        panelCard.setElevation(dp(14));
+
+        // Main Split Body: Left Sidebar (4 Tabs) + Right Scrollable Content Area
+        LinearLayout bodyRow = new LinearLayout(activity);
+        bodyRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        // Left Sidebar
+        LinearLayout sidebar = new LinearLayout(activity);
+        sidebar.setOrientation(LinearLayout.VERTICAL);
+        sidebar.setPadding(dp(8), dp(10), dp(8), dp(8));
+        GradientDrawable sideBg = new GradientDrawable();
+        sideBg.setColor(0xCC070B14);
+        sideBg.setCornerRadii(new float[]{dp(16), dp(16), 0, 0, 0, 0, 0, 0});
+        sidebar.setBackground(sideBg);
+
+        LinearLayout brandRow = new LinearLayout(activity);
+        brandRow.setOrientation(LinearLayout.HORIZONTAL);
+        brandRow.setGravity(Gravity.CENTER_VERTICAL);
+        brandRow.setPadding(dp(4), 0, dp(4), dp(8));
+        ImageView miniLogo = new ImageView(activity);
+        int logoRes = activity.getResources().getIdentifier("freedom_emblem", "drawable", activity.getPackageName());
+        if (logoRes != 0) miniLogo.setImageResource(logoRes);
+        LinearLayout.LayoutParams mlLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        mlLp.rightMargin = dp(6);
+        brandRow.addView(miniLogo, mlLp);
+
+        TextView title = new TextView(activity);
+        title.setText("Freedom SMP");
+        title.setTextColor(COL_GOLD_BRIGHT);
+        title.setTextSize(12.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        brandRow.addView(title);
+        sidebar.addView(brandRow);
+
+        tabVoiceBtn = makeTabButton("🎙️ Voice", 0);
+        tabShopBtn = makeTabButton("👥 Team", 1);
+        tabGfxBtn = makeTabButton("🛒 Shop", 2);
+        tabQuickBtn = makeTabButton("⚡ Perf & Shaders", 3);
+        sidebar.addView(tabVoiceBtn, fullLp(4));
+        sidebar.addView(tabShopBtn, fullLp(4));
+        sidebar.addView(tabGfxBtn, fullLp(4));
+        sidebar.addView(tabQuickBtn, fullLp(4));
+
+        bodyRow.addView(sidebar, new LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        View sideDivider = new View(activity);
+        sideDivider.setBackgroundColor(COL_BORDER);
+        bodyRow.addView(sideDivider, new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Right Content Pane
+        ScrollView scroller = new ScrollView(activity);
+        scroller.setFillViewport(true);
+        contentContainer = new LinearLayout(activity);
+        contentContainer.setOrientation(LinearLayout.VERTICAL);
+        contentContainer.setPadding(dp(12), dp(10), dp(12), dp(10));
+        scroller.addView(contentContainer);
+        bodyRow.addView(scroller, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        panelCard.addView(bodyRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Sticky Bottom Status Bar (Freedom SMP • Ping • Mic Quick-Toggle • Close ✕)
+        View bottomDiv = new View(activity);
+        bottomDiv.setBackgroundColor(COL_BORDER);
+        panelCard.addView(bottomDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout bottomBar = new LinearLayout(activity);
+        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
+        bottomBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottomBar.setPadding(dp(12), dp(6), dp(10), dp(6));
+        GradientDrawable botBg = new GradientDrawable();
+        botBg.setColor(0xE6070B14);
+        botBg.setCornerRadii(new float[]{0, 0, 0, 0, dp(16), dp(16), dp(16), dp(16)});
+        bottomBar.setBackground(botBg);
+
+        footerStatusView = new TextView(activity);
+        footerStatusView.setText("Freedom SMP  •  Ready");
+        footerStatusView.setTextColor(COL_CYAN);
+        footerStatusView.setTextSize(11f);
+        footerStatusView.setTypeface(Typeface.MONOSPACE);
+        headerStatusView = footerStatusView;
+        bottomBar.addView(footerStatusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        footerMicBtn = new TextView(activity);
+        footerMicBtn.setTextSize(11f);
+        footerMicBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        footerMicBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        footerMicBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!hasMicPermission()) {
+                    requestMicOrOpenSettings();
+                    return;
+                }
+                micMuted = !micMuted;
+                if (!micMuted && !audioRunning) startAudioLoops();
+                updateOrbStatus(lastState);
+                updateFooterMicBtn();
+                if (panelOpen && activeTab == 0) {
+                    lastTabRenderSig = "";
+                    refreshActiveTab(lastState);
+                }
+            }
+        });
+        LinearLayout.LayoutParams fMicLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fMicLp.rightMargin = dp(8);
+        bottomBar.addView(footerMicBtn, fMicLp);
+        updateFooterMicBtn();
+
+        TextView closeBtn = new TextView(activity);
+        closeBtn.setText("Close ✕");
+        closeBtn.setTextColor(COL_TEXT);
+        closeBtn.setTextSize(11f);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
+        GradientDrawable closeBg = new GradientDrawable();
+        closeBg.setColor(COL_BORDER);
+        closeBg.setCornerRadius(dp(8));
+        closeBtn.setBackground(closeBg);
+        closeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closePanelAnimated(); }
+        });
+        bottomBar.addView(closeBtn);
+
+        panelCard.addView(bottomBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        int screenW = activity.getResources().getDisplayMetrics().widthPixels;
+        int screenH = activity.getResources().getDisplayMetrics().heightPixels;
+        int cardW = Math.min(dp(580), Math.max(dp(340), (int) (screenW * 0.78f)));
+        int cardH = Math.min(dp(340), Math.max(dp(240), (int) (screenH * 0.82f)));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(cardW, cardH);
+        cardLp.gravity = Gravity.CENTER;
+        panelScrim.addView(panelCard, cardLp);
+        styleTabs();
+    }
+
+    private void updateFooterMicBtn() {
+        if (footerMicBtn == null) return;
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(8));
+        if (!hasMicPermission()) {
+            bg.setColor(0xFFEA580C);
+            footerMicBtn.setText("🎙️ Allow Mic");
+            footerMicBtn.setTextColor(0xFFFFFFFF);
+        } else if (micMuted) {
+            bg.setColor(COL_GOLD);
+            footerMicBtn.setText("🎙️ Mic: MUTED");
+            footerMicBtn.setTextColor(0xFF070B14);
+        } else {
+            bg.setColor(COL_EMERALD);
+            footerMicBtn.setText("🎙️ Mic: ON");
+            footerMicBtn.setTextColor(0xFF070B14);
+        }
+        footerMicBtn.setBackground(bg);
+    }
+
+    private TextView makeTabButton(String label, final int idx) {
+        TextView tv = new TextView(activity);
+        tv.setText(label);
+        tv.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(10), dp(9), dp(8), dp(9));
+        tv.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                activeTab = idx;
+                lastTabRenderSig = "";
+                styleTabs();
+                if (idx == 0 && !hasMicPermission() && !micPermRequested) {
+                    micPermRequested = true;
+                    ensureMicPermission();
+                } else if (idx == 2) {
+                    runVoiceTask(new Runnable() {
+                        @Override public void run() {
+                            NativeVoiceEngine eng = voice;
+                            if (eng != null) eng.requestShopSync();
+                        }
+                    });
+                }
+                refreshActiveTab(lastState);
+                pollVoiceAsync();
+            }
+        });
+        return tv;
+    }
+
+    private void styleTabs() {
+        TextView[] arr = {tabVoiceBtn, tabShopBtn, tabGfxBtn, tabQuickBtn};
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i] == null) continue;
+            boolean sel = (i == activeTab);
+            GradientDrawable bg = new GradientDrawable();
+            bg.setCornerRadius(dp(10));
+            bg.setColor(sel ? COL_GOLD : 0xFF0F172A);
+            if (!sel) bg.setStroke(dp(1), COL_BORDER);
+            arr[i].setBackground(bg);
+            arr[i].setTextColor(sel ? 0xFF070B14 : COL_TEXT);
+        }
+    }
+
+    private void togglePanel() {
+        if (panelOpen) {
+            closePanelAnimated();
+        } else {
+            openPanelAnimated();
+        }
+    }
+
+    private void setPanelFocusable(boolean focusable) {
+        if (panelParams == null || !panelAttached || panelScrim == null || wm == null) return;
+        if (panelFocusable == focusable) return;
+        panelFocusable = focusable;
+        if (focusable) {
+            panelParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            panelParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        } else {
+            panelParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        }
+        try { wm.updateViewLayout(panelScrim, panelParams); } catch (Throwable ignored) {}
+    }
+
+    private void openPanelAnimated() {
+        if (panelOpen || destroyed || paused || activity.isFinishing() || activity.isDestroyed()) return;
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        IBinder token = decor != null ? decor.getWindowToken() : null;
+        if (token == null || wm == null) return;
+        if (panelScrim == null) buildPanelOverlay();
+        try {
+            if (panelParams == null) {
+                panelParams = new WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.MATCH_PARENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT);
+                panelParams.gravity = Gravity.CENTER;
+            }
+            panelParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+            panelFocusable = false;
+            panelParams.token = token;
+            if (!panelAttached) {
+                wm.addView(panelScrim, panelParams);
+                panelAttached = true;
+            }
+            panelOpen = true;
+            lastTabRenderSig = "";
+            wakeOrb();
+
+            // Instant zero-lag open: render immediately from cached snapshot
+            panelCard.setScaleX(1f);
+            panelCard.setScaleY(1f);
+            panelCard.setAlpha(1f);
+            updateOrbStatus(lastState);
+            updateFooterMicBtn();
+            refreshActiveTab(lastState);
+
+            if (activeTab == 0 && !hasMicPermission() && !micPermRequested) {
+                micPermRequested = true;
+                ensureMicPermission();
+            }
+            if ((lastState == null || !lastState.connected) && !prefs.getTokenHex().isEmpty() && !currentUsername.isEmpty()) {
+                onServerJoined(currentUsername);
+            }
+            if (activeTab == 2) {
+                runVoiceTask(new Runnable() {
+                    @Override public void run() {
+                        NativeVoiceEngine eng = voice;
+                        if (eng != null) eng.requestShopSync();
+                    }
+                });
+            }
+            pollVoiceAsync();
+
+            ui.removeCallbacks(pollScheduleTask);
+            ui.postDelayed(pollScheduleTask, POLL_OPEN_MS);
+        } catch (Throwable ignored) {}
+    }
+
+    private void closePanelAnimated() {
+        if (!panelOpen) return;
+        closePanelImmediate();
+        scheduleOrbDim();
+    }
+
+    private void closePanelImmediate() {
+        panelOpen = false;
+        panelFocusable = false;
+        if (panelAttached && panelScrim != null && wm != null) {
+            try {
+                wm.removeViewImmediate(panelScrim);
+            } catch (Throwable ignored) {}
+        }
+        panelAttached = false;
+    }
+
+    private void updateOrbStatus(NativeVoiceEngine.EngineState st) {
+        if (orbBgDrawable == null || st == null) return;
+        boolean nearbySpeaking = false;
+        for (NativeVoiceEngine.SpeakerInfo sp : st.speakers) {
+            if (sp.speaking) { nearbySpeaking = true; break; }
+        }
+        // Live status ring: green = voice connected, amber = muted, gray = singleplayer/offline
+        int ringColor = 0xFF64748B;
+        if (micMuted) {
+            ringColor = COL_GOLD;
+        } else if (selfSpeaking || st.connected) {
+            ringColor = nearbySpeaking ? COL_CYAN : COL_EMERALD;
+        } else if (inMultiplayerSession) {
+            ringColor = COL_GOLD;
+        }
+        orbBgDrawable.setStroke(dp(selfSpeaking || nearbySpeaking ? 3 : 2), ringColor);
+        if (muteDotView != null) {
+            muteDotView.setVisibility(micMuted ? View.VISIBLE : View.GONE);
+        }
+        if (footerStatusView != null) {
+            if (st.connected) {
+                footerStatusView.setText("Freedom SMP  •  " + st.rttMs + " ms");
+                footerStatusView.setTextColor(COL_EMERALD);
+            } else if (inMultiplayerSession) {
+                footerStatusView.setText("Freedom SMP  •  " + voiceDiagStatus);
+                footerStatusView.setTextColor(COL_GOLD_BRIGHT);
+            } else {
+                footerStatusView.setText("Freedom SMP  •  Singleplayer");
+                footerStatusView.setTextColor(COL_MUTED);
+            }
+        }
+        updateFooterMicBtn();
+    }
+
+    private String computeTabRenderSig(int tab, NativeVoiceEngine.EngineState st) {
+        if (st == null) return tab + ":null";
+        if (tab == 0) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("0:").append(st.connected).append(':').append(inMultiplayerSession)
+              .append(':').append(hasMicPermission()).append(':').append(micMuted)
+              .append(':').append(deafened).append(':').append(currentRange)
+              .append(':').append(st.onlinePlayers.size());
+            for (NativeVoiceEngine.OnlinePlayer op : st.onlinePlayers) {
+                sb.append('|').append(op.name).append(':').append(op.localMuted)
+                  .append(':').append((op.flags & NativeVoiceEngine.ROSTER_FLAG_SPEAKING) != 0);
+            }
+            return sb.toString();
+        } else if (tab == 1) {
+            return "1:" + st.connected + ":" + st.teamMode + ":" + st.teamName + ":" + st.onlinePlayers.size() + ":" + st.invites.size();
+        } else if (tab == 2) {
+            return "2:" + st.connected + ":" + st.shopBalance + ":" + st.shopBuying + ":" + st.shopItems.size() + ":" + shopCategory;
+        }
+        return "3:" + activePreset + ":" + autoFpsTunerEnabled + ":" + perfBoostEnabled + ":" + perfBoostFlags + ":" + fpsEnabled;
+    }
+
+    private void updateOpenPanelInPlace(NativeVoiceEngine.EngineState st) {
+        if (contentContainer == null) return;
+        NativeVoiceEngine.EngineState safeSt = st != null ? st : new NativeVoiceEngine.EngineState();
+        // Always update status text, ping, and mic meter IN-PLACE with ZERO view rebuilds
+        updateOrbStatus(safeSt);
+        if (activeTab == 0) {
+            updateMicMeterUi(micRmsPercent);
+            if (voiceStatusLabel != null) {
+                String micBadge = hasMicPermission() ? (micMuted ? " • Mic Muted" : " • Mic: LIVE") : " • Mic Blocked";
+                if (safeSt.connected) {
+                    voiceStatusLabel.setText("🟢 Connected (" + safeSt.rttMs + "ms)" + micBadge);
+                    voiceStatusLabel.setTextColor(COL_EMERALD);
+                } else if (!inMultiplayerSession) {
+                    voiceStatusLabel.setText("Singleplayer — Join Freedom SMP for 3D Voice");
+                    voiceStatusLabel.setTextColor(COL_MUTED);
+                } else {
+                    voiceStatusLabel.setText("🟡 " + voiceDiagStatus);
+                    voiceStatusLabel.setTextColor(COL_GOLD_BRIGHT);
+                }
+            }
+        }
+        // Never rebuild Perf & Shaders tab on background voice poll ticks
+        if (activeTab == 3) return;
+        String sig = computeTabRenderSig(activeTab, safeSt);
+        if (!sig.equals(lastTabRenderSig)) {
+            refreshActiveTab(safeSt);
+        }
+    }
+
+    private void refreshActiveTab(NativeVoiceEngine.EngineState st) {
+        if (contentContainer == null) return;
+        NativeVoiceEngine.EngineState safeSt = st != null ? st : new NativeVoiceEngine.EngineState();
+        lastTabRenderSig = computeTabRenderSig(activeTab, safeSt);
+        if (activeTab == 0) renderVoiceTab(safeSt);
+        else if (activeTab == 1) renderTeamTab(safeSt);
+        else if (activeTab == 2) renderShopTab(safeSt);
+        else renderGraphicsTab();
+    }
+
+    // ==================== TAB 1: VOICE (ULTRA-SIMPLE 1-TAP) ====================
+    private void updateMicMeterUi(int pct) {
+        if (micMeterFill == null || micMeterLabel == null) return;
+        View parent = (View) micMeterFill.getParent();
+        int maxW = (parent != null && parent.getWidth() > 0) ? parent.getWidth() : dp(260);
+        int targetW = Math.max(dp(4), (int) (maxW * (Math.min(100, Math.max(0, pct)) / 100.0f)));
+        ViewGroup.LayoutParams lp = micMeterFill.getLayoutParams();
+        if (lp != null && lp.width != targetW) {
+            lp.width = targetW;
+            micMeterFill.setLayoutParams(lp);
+        }
+        if (hasMicPermission()) {
+            micMeterLabel.setText(micMuted
+                    ? "Mic Input: Muted"
+                    : ("Mic Input Level: " + pct + "%" + (selfSpeaking ? "  •  SPEAKING" : "")));
+            micMeterLabel.setTextColor(selfSpeaking ? COL_EMERALD : COL_MUTED);
+        }
+    }
+
+    private void renderVoiceTab(final NativeVoiceEngine.EngineState st) {
+        contentContainer.removeAllViews();
+
+        // Prominent orange Mic permission button if RECORD_AUDIO not granted yet
+        if (!hasMicPermission()) {
+            Button micPermBtn = makePillBtn("🎙️ Allow Microphone Access", 0xFFEA580C, new View.OnClickListener() {
+                @Override public void onClick(View v) { requestMicOrOpenSettings(); }
+            });
+            micPermBtn.setTextColor(0xFFFFFFFF);
+            contentContainer.addView(micPermBtn, fullLp(6));
+        }
+
+        // Top status pill: Singleplayer vs Multiplayer live diagnostics + 1-tap Reconnect
+        LinearLayout statusRow = makeCardRow();
+        String micBadge = hasMicPermission() ? (micMuted ? " • Mic Muted" : " • Mic: LIVE") : " • Mic Blocked";
+        String statusStr;
+        int statusCol;
+        if (st.connected) {
+            statusStr = "🟢 Connected (" + st.rttMs + "ms)" + micBadge;
+            statusCol = COL_EMERALD;
+        } else if (!inMultiplayerSession) {
+            statusStr = "Singleplayer World — Join Freedom SMP to use 3D Voice & Shop";
+            statusCol = COL_MUTED;
+        } else {
+            statusStr = "🟡 " + voiceDiagStatus;
+            statusCol = COL_GOLD_BRIGHT;
+        }
+        TextView stView = makeInfoText(statusStr, statusCol);
+        voiceStatusLabel = stView;
+        statusRow.addView(stView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (inMultiplayerSession || st.connected) {
+            statusRow.addView(makeSmallBtn("↻ Reconnect", COL_CYAN, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    onServerJoined(currentUsername);
+                    Toast.makeText(activity, "Reconnecting Voice & Shop...", Toast.LENGTH_SHORT).show();
+                }
+            }));
+        }
+        contentContainer.addView(statusRow);
+
+        // Real Live Mic Input Level Bar (computed from AudioRecord RMS amplitude)
+        LinearLayout meterCard = makeCardRow();
+        meterCard.setOrientation(LinearLayout.VERTICAL);
+        TextView mLbl = makeInfoText(
+                hasMicPermission()
+                        ? (micMuted ? "Mic Input: Muted" : ("Mic Input Level: " + micRmsPercent + "%" + (selfSpeaking ? "  •  SPEAKING" : "")))
+                        : "Mic Input: Permission required",
+                selfSpeaking ? COL_EMERALD : COL_MUTED);
+        mLbl.setTextSize(10.5f);
+        micMeterLabel = mLbl;
+        meterCard.addView(mLbl);
+        FrameLayout track = new FrameLayout(activity);
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(0xFF0A101C);
+        trackBg.setCornerRadius(dp(5));
+        track.setBackground(trackBg);
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
+        trackLp.topMargin = dp(4);
+        View fill = new View(activity);
+        GradientDrawable fillBg = new GradientDrawable();
+        fillBg.setColor(selfSpeaking ? COL_EMERALD : COL_CYAN);
+        fillBg.setCornerRadius(dp(5));
+        fill.setBackground(fillBg);
+        micMeterFill = fill;
+        track.addView(fill, new FrameLayout.LayoutParams(dp(4), ViewGroup.LayoutParams.MATCH_PARENT));
+        meterCard.addView(track, trackLp);
+        contentContainer.addView(meterCard);
+        updateMicMeterUi(micRmsPercent);
+
+        // Two big side-by-side buttons: Mic ON/Muted | Speaker ON/Deafened
+        LinearLayout ctrlRow = makeRow();
+        ctrlRow.addView(makePillBtn(micMuted ? "🎙️ Mic: Muted" : (hasMicPermission() ? "🎙️ Mic: LIVE" : "🎙️ Mic: ON"),
+                micMuted ? COL_ROSE : COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!hasMicPermission()) {
+                    requestMicOrOpenSettings();
+                    return;
+                }
+                micMuted = !micMuted;
+                if (!micMuted && !audioRunning) startAudioLoops();
+                refreshActiveTab(lastState);
+                updateOrbStatus(lastState);
+            }
+        }), weightLp(1f));
+        ctrlRow.addView(makePillBtn(deafened ? "🔇 Deafened" : "🔊 Speaker: ON",
+                deafened ? COL_ROSE : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                final boolean d = !deafened;
+                deafened = d;
+                runVoiceTask(new Runnable() {
+                    @Override public void run() {
+                        NativeVoiceEngine eng = voice;
+                        if (eng != null) eng.setDeafen(d);
+                    }
+                });
+                refreshActiveTab(lastState);
+            }
+        }), weightLp(1f));
+        contentContainer.addView(ctrlRow);
+
+        // Simple Range Pills: Near 24b | Normal 48b | Far 80b
+        contentContainer.addView(makeSectionLabel("VOICE RANGE"));
+        LinearLayout rangeRow = makeRow();
+        int[] ranges = {24, 48, 80};
+        String[] rLabels = {"Near 24b", "Normal 48b", "Far 80b"};
+        for (int i = 0; i < ranges.length; i++) {
+            final int rVal = ranges[i];
+            rangeRow.addView(makePillBtn(rLabels[i], currentRange == rVal ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    currentRange = rVal;
+                    prefs.setRange(rVal);
+                    runVoiceTask(new Runnable() {
+                        @Override public void run() {
+                            NativeVoiceEngine eng = voice;
+                            if (eng != null) eng.setRange(rVal);
+                        }
+                    });
+                    refreshActiveTab(lastState);
+                }
+            }), weightLp(1f));
+        }
+        contentContainer.addView(rangeRow);
+
+        // If disconnected, show clean 1-box 4-digit /voice code connect row
+        if (!st.connected) {
+            contentContainer.addView(makeSectionLabel("CONNECT VOICE (RUN /voice IN-GAME)"));
+            LinearLayout manRow = makeRow();
+            final EditText codeBox = new EditText(activity);
+            codeBox.setHint("4-digit /voice code");
+            codeBox.setHintTextColor(COL_MUTED);
+            codeBox.setTextColor(COL_TEXT);
+            codeBox.setTextSize(12);
+            codeBox.setInputType(InputType.TYPE_CLASS_NUMBER);
+            GradientDrawable eb = new GradientDrawable();
+            eb.setColor(COL_CARD);
+            eb.setCornerRadius(dp(8));
+            eb.setStroke(dp(1), COL_BORDER);
+            codeBox.setBackground(eb);
+            codeBox.setPadding(dp(8), dp(6), dp(8), dp(6));
+            codeBox.setOnTouchListener(new View.OnTouchListener() {
+                @Override public boolean onTouch(View v, MotionEvent ev) {
+                    if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) setPanelFocusable(true);
+                    return false;
+                }
+            });
+            manRow.addView(codeBox, weightLp(1.3f));
+            manRow.addView(makePillBtn("Connect Voice", COL_GOLD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    String c = codeBox.getText().toString().trim();
+                    if (c.length() >= 4) {
+                        onAutoVoiceAuth(currentUsername, c, resolveVoiceHost(null), resolveVoicePort(0));
+                    } else {
+                        Toast.makeText(activity, "Run /voice in chat & enter 4-digit code", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }), weightLp(1f));
+            contentContainer.addView(manRow);
+        }
+
+        // Clean Nearby Players Card (filter out local player's own username)
+        String selfName = (currentUsername != null && !currentUsername.isEmpty())
+                ? currentUsername
+                : (prefs != null ? prefs.getUsername() : "");
+        java.util.List<NativeVoiceEngine.OnlinePlayer> otherPlayers = new java.util.ArrayList<NativeVoiceEngine.OnlinePlayer>();
+        for (NativeVoiceEngine.OnlinePlayer op : st.onlinePlayers) {
+            if (op.name != null && !selfName.isEmpty() && op.name.equalsIgnoreCase(selfName)) {
+                continue;
+            }
+            otherPlayers.add(op);
+        }
+        contentContainer.addView(makeSectionLabel("NEARBY PLAYERS (" + otherPlayers.size() + ")"));
+        if (otherPlayers.isEmpty()) {
+            String emptyMsg = st.connected
+                    ? "🟢 Connected! Waiting for other players to join voice..."
+                    : "Join Freedom SMP to see nearby players in 3D voice.";
+            contentContainer.addView(makeInfoText(emptyMsg, st.connected ? COL_EMERALD : COL_MUTED));
+        } else {
+            for (final NativeVoiceEngine.OnlinePlayer op : otherPlayers) {
+                boolean isSpeaking = (op.flags & NativeVoiceEngine.ROSTER_FLAG_SPEAKING) != 0;
+                int distM = -1;
+                for (NativeVoiceEngine.SpeakerInfo sp : st.speakers) {
+                    if (sp.name.equalsIgnoreCase(op.name)) { distM = sp.distance; break; }
+                }
+                LinearLayout pCard = new LinearLayout(activity);
+                pCard.setOrientation(LinearLayout.VERTICAL);
+                pCard.setPadding(dp(8), dp(6), dp(8), dp(6));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(COL_CARD);
+                bg.setCornerRadius(dp(10));
+                bg.setStroke(dp(1), isSpeaking ? COL_EMERALD : COL_BORDER);
+                pCard.setBackground(bg);
+
+                LinearLayout top = makeRow();
+                String label = (isSpeaking ? "🟢 " : "• ") + op.name
+                        + (distM >= 0 ? (" (" + distM + "b)") : "")
+                        + (!op.team.isEmpty() ? (" [" + op.team + "]") : "");
+                TextView pName = makeInfoText(label, isSpeaking ? COL_EMERALD : COL_TEXT);
+                top.addView(pName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                top.addView(makeSmallBtn(op.localMuted ? "Muted" : "Mute", op.localMuted ? COL_ROSE : COL_BORDER, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        final boolean nextMute = !op.localMuted;
+                        final float vol = op.volumePct / 100f;
+                        runVoiceTask(new Runnable() {
+                            @Override public void run() {
+                                NativeVoiceEngine eng = voice;
+                                if (eng != null) eng.setPlayerAudio(op.name, vol, nextMute);
+                            }
+                        });
+                        pollVoiceAsync();
+                    }
+                }));
+                pCard.addView(top);
+
+                SeekBar volBar = new SeekBar(activity);
+                volBar.setMax(200);
+                volBar.setProgress(Math.max(0, Math.min(200, op.volumePct)));
+                volBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    @Override public void onProgressChanged(SeekBar sb, final int prog, boolean fromUser) {
+                        if (fromUser) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.setPlayerAudio(op.name, prog / 100f, op.localMuted);
+                                }
+                            });
+                        }
+                    }
+                    @Override public void onStartTrackingTouch(SeekBar sb) {}
+                    @Override public void onStopTrackingTouch(SeekBar sb) {}
+                });
+                pCard.addView(volBar, fullLp(2));
+                contentContainer.addView(pCard, fullLp(4));
+            }
+        }
+    }
+
+    // ==================== TAB 2: TEAM (SUPER EASY 1-TAP) ====================
+    private void renderTeamTab(final NativeVoiceEngine.EngineState st) {
+        contentContainer.removeAllViews();
+        final boolean inTeam = st.teamName != null && !st.teamName.isEmpty();
+
+        if (!inTeam) {
+            contentContainer.addView(makeSectionLabel("CREATE OR JOIN A TEAM"));
+            LinearLayout createRow = makeRow();
+            final EditText teamBox = new EditText(activity);
+            teamBox.setHint("Team Name");
+            teamBox.setHintTextColor(COL_MUTED);
+            teamBox.setTextColor(COL_TEXT);
+            teamBox.setTextSize(12);
+            GradientDrawable eb = new GradientDrawable();
+            eb.setColor(COL_CARD);
+            eb.setCornerRadius(dp(8));
+            eb.setStroke(dp(1), COL_BORDER);
+            teamBox.setBackground(eb);
+            teamBox.setPadding(dp(8), dp(6), dp(8), dp(6));
+            teamBox.setOnTouchListener(new View.OnTouchListener() {
+                @Override public boolean onTouch(View v, MotionEvent ev) {
+                    if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) setPanelFocusable(true);
+                    return false;
+                }
+            });
+            createRow.addView(teamBox, weightLp(1.3f));
+            createRow.addView(makePillBtn("Create / Join", COL_GOLD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    final String tName = teamBox.getText().toString().trim();
+                    if (tName.isEmpty()) {
+                        Toast.makeText(activity, "Enter a team name", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    prefs.setTeamName(tName);
+                    prefs.setTeamMode(1);
+                    runVoiceTask(new Runnable() {
+                        @Override public void run() {
+                            NativeVoiceEngine eng = voice;
+                            if (eng != null) {
+                                eng.setTeam(1, tName);
+                            }
+                        }
+                    });
+                    pollVoiceAsync();
+                }
+            }), weightLp(1f));
+            contentContainer.addView(createRow);
+
+            // Pending Team Invites
+            if (!st.invites.isEmpty()) {
+                contentContainer.addView(makeSectionLabel("PENDING INVITES"));
+                for (final NativeVoiceEngine.TeamInvite inv : st.invites) {
+                    LinearLayout invRow = makeCardRow();
+                    invRow.addView(makeInfoText(inv.team + " (from " + inv.from + ")", COL_GOLD_BRIGHT),
+                            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    invRow.addView(makeSmallBtn("Accept", COL_EMERALD, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.respondTeamInvite(true, inv.from, inv.team);
+                                }
+                            });
+                            pollVoiceAsync();
+                        }
+                    }));
+                    invRow.addView(makeSmallBtn("Decline", COL_ROSE, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.respondTeamInvite(false, inv.from, inv.team);
+                                }
+                            });
+                            pollVoiceAsync();
+                        }
+                    }));
+                    contentContainer.addView(invRow);
+                }
+            }
+        } else {
+            // Big Team Name header
+            TextView teamHdr = new TextView(activity);
+            teamHdr.setText("👥 Team: " + st.teamName);
+            teamHdr.setTextColor(COL_GOLD_BRIGHT);
+            teamHdr.setTextSize(14);
+            teamHdr.setTypeface(Typeface.DEFAULT_BOLD);
+            teamHdr.setPadding(dp(4), dp(4), dp(4), dp(6));
+            contentContainer.addView(teamHdr);
+
+            // 1-tap toggle: Talk to Team Only vs Everyone
+            final boolean teamOnly = (st.teamMode == 1);
+            contentContainer.addView(makePillBtn(
+                    teamOnly ? "Talk to: 🔒 Team Only (Tap for Everyone)" : "Talk to: 🌍 Everyone (Tap for Team Only)",
+                    teamOnly ? COL_CYAN : COL_EMERALD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    final int nextMode = teamOnly ? 2 : 1;
+                    prefs.setTeamMode(nextMode);
+                    runVoiceTask(new Runnable() {
+                        @Override public void run() {
+                            NativeVoiceEngine eng = voice;
+                            if (eng != null) eng.setTeam(nextMode, st.teamName);
+                        }
+                    });
+                    pollVoiceAsync();
+                }
+            }), fullLp(4));
+
+            // Teammates list + quick Invite from online players
+            contentContainer.addView(makeSectionLabel("TEAMMATES & INVITE"));
+            int members = 0;
+            for (final NativeVoiceEngine.OnlinePlayer op : st.onlinePlayers) {
+                boolean sameTeam = st.teamName.equalsIgnoreCase(op.team);
+                LinearLayout row = makeCardRow();
+                if (sameTeam) {
+                    members++;
+                    row.addView(makeInfoText("🟢 " + op.name + " (Teammate)", COL_EMERALD),
+                            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                } else if (!op.name.equalsIgnoreCase(currentUsername)) {
+                    row.addView(makeInfoText("• " + op.name, COL_TEXT),
+                            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    row.addView(makeSmallBtn("Invite Player", COL_CYAN, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.sendTeamInvite(op.name, st.teamName);
+                                }
+                            });
+                            Toast.makeText(activity, "Invited " + op.name + " to " + st.teamName, Toast.LENGTH_SHORT).show();
+                        }
+                    }));
+                } else {
+                    continue;
+                }
+                contentContainer.addView(row);
+            }
+            if (members == 0 && st.onlinePlayers.isEmpty()) {
+                contentContainer.addView(makeInfoText("No other online players to invite yet.", COL_MUTED));
+            }
+
+            // Red Leave Team button
+            contentContainer.addView(makePillBtn("Leave Team", COL_ROSE, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    prefs.setTeamName("");
+                    prefs.setTeamMode(0);
+                    runVoiceTask(new Runnable() {
+                        @Override public void run() {
+                            NativeVoiceEngine eng = voice;
+                            if (eng != null) eng.teamManage(NativeVoiceEngine.TEAM_ACT_LEAVE, "");
+                        }
+                    });
+                    pollVoiceAsync();
+                }
+            }), fullLp(6));
+        }
+    }
+
+    // ==================== TAB 2: SHOP ====================
+    private void renderShopTab(final NativeVoiceEngine.EngineState st) {
+        contentContainer.removeAllViews();
+
+        // Header: Balance pill + Refresh
+        LinearLayout top = makeRow();
+        TextView balPill = new TextView(activity);
+        balPill.setText("💰 " + st.shopBalance + " Coins");
+        balPill.setTextColor(COL_GOLD_BRIGHT);
+        balPill.setTextSize(13);
+        balPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        balPill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        GradientDrawable bpBg = new GradientDrawable();
+        bpBg.setColor(COL_CARD);
+        bpBg.setCornerRadius(dp(10));
+        bpBg.setStroke(dp(1), 0x66F59E0B);
+        balPill.setBackground(bpBg);
+        top.addView(balPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(makeSmallBtn("↻ Refresh", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                runVoiceTask(new Runnable() {
+                    @Override public void run() {
+                        NativeVoiceEngine eng = voice;
+                        if (eng != null) eng.requestShopSync();
+                    }
+                });
+                Toast.makeText(activity, "Syncing shop...", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        contentContainer.addView(top);
+
+        // Category Filter Chips
+        HorizontalScrollView catScroll = new HorizontalScrollView(activity);
+        catScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout catRow = new LinearLayout(activity);
+        catRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] cats = {"All", "Food", "Minerals", "Combat", "Blocks", "Misc"};
+        for (final String cat : cats) {
+            boolean sel = cat.equalsIgnoreCase(shopCategory);
+            Button chip = makeSmallBtn(cat, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    shopCategory = cat;
+                    renderShopTab(lastState);
+                }
+            });
+            catRow.addView(chip);
+        }
+        catScroll.addView(catRow);
+        contentContainer.addView(catScroll, fullLp(6));
+
+        // Shop Result Banner
+        if (st.shopResult != null && !st.shopResult.isEmpty()) {
+            contentContainer.addView(makeInfoText("✓ " + st.shopResult, COL_EMERALD));
+        }
+
+        // Shop Items
+        if (st.shopItems.isEmpty()) {
+            contentContainer.addView(makeInfoText("Join Freedom SMP & tap Refresh to load Shop items.", COL_MUTED));
+            return;
+        }
+        int shown = 0;
+        for (final NativeVoiceEngine.ShopItem item : st.shopItems) {
+            if (!"All".equalsIgnoreCase(shopCategory)
+                    && (item.category == null || !item.category.equalsIgnoreCase(shopCategory))) {
+                continue;
+            }
+            shown++;
+            LinearLayout row = makeCardRow();
+            LinearLayout info = new LinearLayout(activity);
+            info.setOrientation(LinearLayout.VERTICAL);
+            TextView nameTv = new TextView(activity);
+            nameTv.setText(item.displayName + "  ×" + item.qty);
+            nameTv.setTextColor(COL_TEXT);
+            nameTv.setTextSize(11.5f);
+            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
+            info.addView(nameTv);
+            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (item.price > 0) {
+                Button buyBtn = makeSmallBtn("Buy " + item.price + "c", st.shopBuying ? COL_BORDER : COL_EMERALD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (!st.shopBuying) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.buyShopItem(item.id);
+                                }
+                            });
+                        }
+                    }
+                });
+                buyBtn.setEnabled(!st.shopBuying);
+                row.addView(buyBtn);
+            }
+            if (item.sellPrice > 0) {
+                Button sellBtn = makeSmallBtn("Sell +" + item.sellPrice + "c", st.shopBuying ? COL_BORDER : COL_GOLD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (!st.shopBuying) {
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.sellShopItem(item.id);
+                                }
+                            });
+                        }
+                    }
+                });
+                sellBtn.setEnabled(!st.shopBuying);
+                row.addView(sellBtn);
+            }
+            contentContainer.addView(row);
+        }
+        if (shown == 0) {
+            contentContainer.addView(makeInfoText("No items in " + shopCategory + ".", COL_MUTED));
+        }
+    }
+
+    // ==================== TAB 3: PERF & SHADERS (LANDSCAPE 2-COLUMN) ====================
+    private void renderGraphicsTab() {
+        contentContainer.removeAllViews();
+        contentContainer.addView(makeSectionLabel("PRESETS & BUILT-IN SHADERS (100% NATIVE SURFACE)"));
+
+        final String[][] shaderCards = {
+            {"0", "Smooth 80+ FPS", "4 Chunks • Zero-Bloat"},
+            {"1", "Vanilla 75+ FPS", "Pure Vanilla • Zero-Bloat"},
+            {"2", "Complementary", "Crisp Sun • Glowing Ores"},
+            {"3", "BSL Soft", "Pastel Light • Silky Water"},
+            {"4", "Sildur's", "Vibrant Sky • Warm Torch"}
+        };
+
+        // Clean 2-column grid of compact preset tiles
+        for (int i = 0; i < shaderCards.length; i += 2) {
+            LinearLayout gridRow = makeRow();
+            for (int col = 0; col < 2; col++) {
+                int idx = i + col;
+                if (idx < shaderCards.length) {
+                    final String[] card = shaderCards[idx];
+                    final int pid = Integer.parseInt(card[0]);
+                    final String title = card[1];
+                    final String desc = card[2];
+                    final boolean sel = (activePreset == pid);
+
+                    LinearLayout tile = new LinearLayout(activity);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setPadding(dp(9), dp(7), dp(9), dp(7));
+                    GradientDrawable bg = new GradientDrawable();
+                    bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                    bg.setCornerRadius(dp(10));
+                    bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
+                    tile.setBackground(bg);
+
+                    TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_GOLD_BRIGHT : COL_TEXT);
+                    tTv.setTypeface(Typeface.DEFAULT_BOLD);
+                    tTv.setTextSize(11.5f);
+                    TextView dTv = makeInfoText(desc, COL_MUTED);
+                    dTv.setTextSize(9.5f);
+                    tile.addView(tTv);
+                    tile.addView(dTv);
+                    tile.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            activePreset = pid;
+                            activeShader = "";
+                            FreedomGraphicsProbe.savePreset(activity, pid);
+                            FreedomGraphicsProbe.saveActiveShader(activity, "");
+                            FreedomGraphicsProbe.clearShaderPending(activity);
+                            callbacks.onApplyGraphicsPreset(pid);
+                            shaderRuntimeStatus = title;
+                            lastTabRenderSig = "";
+                            renderGraphicsTab();
+                        }
+                    });
+                    gridRow.addView(tile, weightLp(1f));
+                } else {
+                    View spacer = new View(activity);
+                    gridRow.addView(spacer, weightLp(1f));
+                }
+            }
+            contentContainer.addView(gridRow, fullLp(4));
+        }
+
+        // Single clean toggle row: Occlusion Culling (ON) | Auto FPS Distance (OFF) | Performance Boost (OFF)
+        contentContainer.addView(makeSectionLabel("ENGINE CONTROLS"));
+        LinearLayout toggleRow = makeRow();
+
+        final boolean occOn = (perfBoostFlags & PERF_FLAG_CAVE_CULLING) != 0;
+        toggleRow.addView(makePillBtn(occOn ? "Occlusion: ON" : "Occlusion: OFF",
+                occOn ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (occOn) perfBoostFlags &= ~PERF_FLAG_CAVE_CULLING;
+                else perfBoostFlags |= PERF_FLAG_CAVE_CULLING;
+                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
+                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        toggleRow.addView(makePillBtn(autoFpsTunerEnabled ? "Auto FPS Dist: ON" : "Auto FPS Dist: OFF",
+                autoFpsTunerEnabled ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                autoFpsTunerEnabled = !autoFpsTunerEnabled;
+                saveAutoFpsTunerPref(activity, autoFpsTunerEnabled);
+                callbacks.onSetAutoFpsTuner(autoFpsTunerEnabled);
+                Toast.makeText(activity,
+                        autoFpsTunerEnabled ? "Auto FPS Distance ON (4-6 chunks)" : "Auto FPS Distance OFF",
+                        Toast.LENGTH_SHORT).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        toggleRow.addView(makePillBtn(perfBoostEnabled ? "Perf Boost: ON" : "Perf Boost: OFF",
+                perfBoostEnabled ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                perfBoostEnabled = !perfBoostEnabled;
+                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
+                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
+                Toast.makeText(activity,
+                        perfBoostEnabled ? "Performance Boost ON" : "Performance Boost OFF",
+                        Toast.LENGTH_SHORT).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        contentContainer.addView(toggleRow, fullLp(4));
+
+        // Target FPS Pacing Row (30 / 45 / 60 FPS) + Safe Mode Reset
+        LinearLayout fpsRow = makeRow();
+        final int curCap = getTargetFpsPref(activity);
+        final int nextCap = (curCap == 60) ? 45 : ((curCap == 45) ? 30 : 60);
+        fpsRow.addView(makePillBtn("FPS Cap: " + curCap + " FPS", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                saveTargetFpsPref(activity, nextCap);
+                callbacks.onSetTargetFps(nextCap);
+                Toast.makeText(activity, "Target FPS locked to " + nextCap + " FPS (Fifo)", Toast.LENGTH_SHORT).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+        fpsRow.addView(makePillBtn(fpsEnabled ? "FPS HUD: ON" : "FPS HUD: OFF",
+                fpsEnabled ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fpsEnabled = !fpsEnabled;
+                callbacks.onToggleFps(fpsEnabled);
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+        contentContainer.addView(fpsRow, fullLp(4));
+
+        // Graphics Backend Selector (Auto / Vulkan / OpenGL ES) & Reset to Safe Defaults
+        contentContainer.addView(makeSectionLabel("GRAPHICS BACKEND & RECOVERY"));
+        LinearLayout backendRow = new LinearLayout(activity);
+        backendRow.setOrientation(LinearLayout.HORIZONTAL);
+        final String curBackend = FreedomGraphicsProbe.getBackendOverride(activity);
+        String backendLabel = "vulkan".equals(curBackend) ? "API: Vulkan"
+                : ("gles".equals(curBackend) ? "API: OpenGL ES" : "API: Auto");
+        backendRow.addView(makePillBtn(backendLabel, COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String next = "auto".equals(curBackend) ? "vulkan"
+                        : ("vulkan".equals(curBackend) ? "gles" : "auto");
+                FreedomGraphicsProbe.setBackendOverride(activity, next);
+                String lbl = "vulkan".equals(next) ? "Vulkan" : ("gles".equals(next) ? "OpenGL ES" : "Auto");
+                Toast.makeText(activity, "Graphics API set to " + lbl + " (applies on next launch)", Toast.LENGTH_LONG).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+        backendRow.addView(makePillBtn("Reset Safe Defaults", COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                FreedomGraphicsProbe.resetToSafeDefaults(activity);
+                saveTargetFpsPref(activity, 60);
+                callbacks.onApplyShader("");
+                callbacks.onApplyGraphicsPreset(FreedomGraphicsProbe.PRESET_SMOOTH);
+                callbacks.onSetTargetFps(60);
+                callbacks.onSetRenderScale(70);
+                Toast.makeText(activity, "Reset to Safe Defaults (Vanilla, 70% scale, 60 FPS)", Toast.LENGTH_LONG).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+        contentContainer.addView(backendRow, fullLp(4));
+
+        // Compatibility Diagnostics Card (Live RSS MB, GPU Backend, Render Scale %, FPS)
+        contentContainer.addView(makeSectionLabel("COMPATIBILITY DIAGNOSTICS"));
+        LinearLayout diagRow = makeCardRow();
+        long rssMb = readLiveRssMb();
+        String liveDiag = callbacks.getLiveDiagInfo();
+        String safeTag = FreedomGraphicsProbe.isSafeUltraLowMode(activity)
+                ? " • SAFE MODE"
+                : (FreedomGraphicsProbe.isBudgetDevice(activity) ? " • <=6GB RAM CAP" : "");
+        TextView diagTv = makeInfoText(
+                "RSS: " + rssMb + " MB • " + liveDiag + safeTag,
+                rssMb > 520 ? COL_GOLD : COL_CYAN);
+        diagTv.setTextSize(10f);
+        diagRow.addView(diagTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        diagRow.addView(makeSmallBtn("↻", COL_BORDER, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }));
+        contentContainer.addView(diagRow);
+    }
+
+    private void renderQuickTab(final NativeVoiceEngine.EngineState st) {
+        contentContainer.removeAllViews();
+        contentContainer.addView(makeSectionLabel("QUICK ACTIONS"));
+
+        contentContainer.addView(makePillBtn("Reconnect Voice & Shop Relay", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                onServerJoined(currentUsername);
+                Toast.makeText(activity, "Reconnecting Voice & Shop...", Toast.LENGTH_SHORT).show();
+            }
+        }), fullLp(5));
+
+        contentContainer.addView(makePillBtn("Copy Freedom SMP Server IP", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String addr = prefs.getHost();
+                try {
+                    String envAddr = android.system.Os.getenv("FREEDOM_REMOTE_SERVER_ADDR");
+                    if (envAddr != null && !envAddr.isEmpty()) addr = envAddr;
+                    else addr = "stalling-indication.tun.ply.gg:39519";
+                } catch (Throwable ignored) { addr = "stalling-indication.tun.ply.gg:39519"; }
+                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Freedom SMP", addr));
+                Toast.makeText(activity, "Copied: " + addr, Toast.LENGTH_SHORT).show();
+            }
+        }), fullLp(5));
+
+        contentContainer.addView(makePillBtn("Reset Auto-Graphics Tier", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                callbacks.onResetAutoGraphics();
+                Toast.makeText(activity, "Auto-Graphics reset for next launch.", Toast.LENGTH_SHORT).show();
+            }
+        }), fullLp(5));
+
+        final boolean orbOn = isOrbEnabledPref(activity);
+        LinearLayout orbPrefRow = makeCardRow();
+        orbPrefRow.addView(makeInfoText("Show In-Game Floating Orb", COL_TEXT),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        orbPrefRow.addView(makeSmallBtn(orbOn ? "ON" : "OFF", orbOn ? COL_EMERALD : COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean next = !isOrbEnabledPref(activity);
+                setOrbEnabled(next);
+                Toast.makeText(activity,
+                        next ? "Floating Orb enabled" : "Floating Orb disabled (re-enable in Settings)",
+                        Toast.LENGTH_LONG).show();
+            }
+        }));
+        contentContainer.addView(orbPrefRow);
+
+        contentContainer.addView(makePillBtn("Hide Orb Until Next Pause/Resume", COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                closePanelAnimated();
+                orbHiddenUntilResume = true;
+                detachOrbWindow();
+                Toast.makeText(activity, "Orb hidden until you pause/resume.", Toast.LENGTH_SHORT).show();
+            }
+        }), fullLp(5));
+    }
+
+    private void promptTeamName() {
+        final EditText input = new EditText(activity);
+        input.setHint("Team name (e.g. Dragons)");
+        new AlertDialog.Builder(activity)
+                .setTitle("Create / Join Voice Team")
+                .setView(input)
+                .setPositiveButton("Join", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        final String tn = input.getText().toString().trim();
+                        if (!tn.isEmpty()) {
+                            prefs.setTeamName(tn);
+                            prefs.setTeamMode(2);
+                            runVoiceTask(new Runnable() {
+                                @Override public void run() {
+                                    NativeVoiceEngine eng = voice;
+                                    if (eng != null) eng.setTeam(2, tn);
+                                }
+                            });
+                            pollVoiceAsync();
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ==================== UI HELPERS ====================
+    private LinearLayout makeRow() {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lp = fullLp(4);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private LinearLayout makeCardRow() {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COL_CARD);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), COL_BORDER);
+        row.setBackground(bg);
+        LinearLayout.LayoutParams lp = fullLp(4);
+        row.setLayoutParams(lp);
+        return row;
+    }
+
+    private TextView makeSectionLabel(String text) {
+        TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextColor(COL_MUTED);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(2), dp(6), dp(2), dp(2));
+        return tv;
+    }
+
+    private TextView makeInfoText(String text, int color) {
+        TextView tv = new TextView(activity);
+        tv.setText(text);
+        tv.setTextColor(color);
+        tv.setTextSize(11);
+        tv.setPadding(dp(2), dp(2), dp(2), dp(2));
+        return tv;
+    }
+
+    private Button makePillBtn(String text, int bgColor, View.OnClickListener click) {
+        Button b = new Button(activity);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(10.5f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
+        b.setTextColor(darkText ? 0xFF070B14 : COL_TEXT);
+        b.setMinimumHeight(0);
+        b.setMinHeight(0);
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(9));
+        if (bgColor == COL_CARD) bg.setStroke(dp(1), COL_BORDER);
+        b.setBackground(bg);
+        if (click != null) b.setOnClickListener(click);
+        return b;
+    }
+
+    private Button makeSmallBtn(String text, int bgColor, View.OnClickListener click) {
+        Button b = makePillBtn(text, bgColor, click);
+        b.setTextSize(10f);
+        b.setPadding(dp(8), dp(4), dp(8), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(4);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams weightLp(float w) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w);
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams fullLp(int topMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topMarginDp);
+        return lp;
+    }
+
+    private int dp(int v) {
+        return Math.round(v * activity.getResources().getDisplayMetrics().density);
+    }
+}

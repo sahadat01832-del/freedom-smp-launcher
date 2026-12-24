@@ -1,0 +1,366 @@
+name: Freedom SMP Release (arm64-v8a)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_rust:
+        description: Reuse latest successful libhorizon_android.so artifact (skip Rust test/build)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: freedom-release-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build signed arm64-v8a release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.14
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+
+      - name: Resolve Android SDK and NDK paths
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            for cand in "$HOME/Android/Sdk" /usr/local/lib/android/sdk "$HOME/android-sdk"; do
+              if [ -d "$cand" ]; then
+                sdk="$cand"
+                break
+              fi
+            done
+          fi
+          if [ -z "$sdk" ] || [ ! -d "$sdk" ]; then
+            echo "::error::Android SDK not found (ANDROID_HOME='${ANDROID_HOME:-}' ANDROID_SDK_ROOT='${ANDROID_SDK_ROOT:-}')"
+            exit 1
+          fi
+          # Fall back to sdkmanager if setup-android did not install everything.
+          # "yes |" is guarded with "|| true" because yes dies with SIGPIPE once
+          # sdkmanager stops reading; the explicit checks below catch real failures.
+          if [ ! -d "$sdk/platforms/android-35" ] || [ ! -d "$sdk/build-tools/35.0.0" ] || [ ! -d "$sdk/ndk/28.2.13676358" ]; then
+            sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$sdkmanager" ]; then
+              sdkmanager="$(find "$sdk/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1 || true)"
+            fi
+            if [ -z "$sdkmanager" ] || [ ! -x "$sdkmanager" ]; then
+              echo "::error::sdkmanager not found under $sdk/cmdline-tools"
+              exit 1
+            fi
+            echo "Installing missing Android packages with sdkmanager..."
+            yes 2>/dev/null | "$sdkmanager" --sdk_root="$sdk" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358' > /dev/null || true
+          fi
+          ndk="$sdk/ndk/28.2.13676358"
+          if [ ! -f "$sdk/platforms/android-35/android.jar" ]; then
+            echo "::error::Required package missing: platforms;android-35 (no android.jar under $sdk/platforms/android-35)"
+            exit 1
+          fi
+          if [ ! -x "$sdk/build-tools/35.0.0/apksigner" ]; then
+            echo "::error::Required package missing: build-tools;35.0.0 (no apksigner under $sdk/build-tools/35.0.0)"
+            exit 1
+          fi
+          if [ ! -x "$sdk/build-tools/35.0.0/aapt2" ]; then
+            echo "::error::Required package missing: build-tools;35.0.0 (no aapt2 under $sdk/build-tools/35.0.0)"
+            exit 1
+          fi
+          if [ ! -d "$ndk" ]; then
+            echo "::error::Required package missing: ndk;28.2.13676358 (not found at $ndk)"
+            ls -la "$sdk/ndk" 2>/dev/null || true
+            exit 1
+          fi
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" ]; then
+            echo "::error::llvm-readelf not found under NDK at $ndk"
+            exit 1
+          fi
+          if [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang" ]; then
+            echo "::error::aarch64-linux-android28-clang not found under NDK at $ndk"
+            exit 1
+          fi
+          {
+            echo "ANDROID_HOME=$sdk"
+            echo "ANDROID_SDK_ROOT=$sdk"
+            echo "ANDROID_NDK_HOME=$ndk"
+          } >> "$GITHUB_ENV"
+          mkdir -p .local/android/gradle-jni/arm64-v8a .local/android/gradle-assets
+          echo "Android SDK: $sdk"
+          echo "Android NDK: $ndk"
+
+      - name: Cache Rust dependencies and build outputs
+        if: ${{ !inputs.skip_rust }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-aarch64-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/freedom-release-arm64.yml') }}
+          restore-keys: |
+            cargo-aarch64-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/freedom-release-arm64.yml') }}-
+            cargo-aarch64-${{ runner.os }}-
+
+      - name: Set up Rust toolchain
+        if: ${{ !inputs.skip_rust }}
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1 || true)"
+          if [ -z "$channel" ]; then
+            channel="1.95.0"
+          fi
+          echo "Rust channel from rust-toolchain.toml: $channel"
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup not found; installing minimal profile..."
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$channel"
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install "$channel" --profile minimal --target aarch64-linux-android
+          rustup default "$channel"
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Run shader compatibility tests
+        if: ${{ !inputs.skip_rust }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: cargo test -p horizon-client-render --lib shader_compat_tests -- --nocapture
+
+      - name: Build libhorizon_android.so (aarch64-linux-android release)
+        if: ${{ !inputs.skip_rust }}
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          set -euo pipefail
+          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ ! -x "$ndk_bin/aarch64-linux-android28-clang" ]; then
+            echo "::error::NDK clang not found at $ndk_bin/aarch64-linux-android28-clang"
+            exit 1
+          fi
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android28-clang"
+          export CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android28-clang++"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android28-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C relocation-model=pic -C link-arg=-Wl,-z,max-page-size=16384"
+          export CARGO_BUILD_JOBS=2
+          cargo build --target aarch64-linux-android -p horizon-android --release
+          mkdir -p .local/android/gradle-jni/arm64-v8a
+          cp -f target/aarch64-linux-android/release/libhorizon_android.so .local/android/gradle-jni/arm64-v8a/libhorizon_android.so
+          ls -lh .local/android/gradle-jni/arm64-v8a/libhorizon_android.so
+
+      - name: Upload reusable libhorizon_android.so artifact
+        if: ${{ !inputs.skip_rust }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: libhorizon-android-arm64
+          path: .local/android/gradle-jni/arm64-v8a/libhorizon_android.so
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Download latest successful libhorizon_android.so
+        if: ${{ inputs.skip_rust }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow freedom-release-arm64.yml --status success --limit 20 --json databaseId --jq "[.[] | select(.databaseId != $GITHUB_RUN_ID)] | .[0].databaseId // empty" || true)"
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::skip_rust=true but no previous successful run of freedom-release-arm64.yml was found in $GITHUB_REPOSITORY. Run once without skip_rust first."
+            exit 1
+          fi
+          echo "Reusing libhorizon_android.so from successful run $run_id"
+          rm -rf .lib-download
+          mkdir -p .lib-download .local/android/gradle-jni/arm64-v8a
+          gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n libhorizon-android-arm64 -D .lib-download
+          src="$(find .lib-download -type f -name 'libhorizon_android.so' | head -n 1 || true)"
+          if [ -z "$src" ]; then
+            echo "::error::Artifact libhorizon-android-arm64 from run $run_id did not contain libhorizon_android.so"
+            exit 1
+          fi
+          cp -f "$src" .local/android/gradle-jni/arm64-v8a/libhorizon_android.so
+          ls -lh .local/android/gradle-jni/arm64-v8a/libhorizon_android.so
+
+      - name: Verify Android 15 ELF gates
+        run: |
+          set -euo pipefail
+          so=".local/android/gradle-jni/arm64-v8a/libhorizon_android.so"
+          if [ ! -s "$so" ]; then
+            echo "::error::libhorizon_android.so missing or empty at $so"
+            exit 1
+          fi
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf" ]; then
+            echo "::error::llvm-readelf not found at $readelf"
+            exit 1
+          fi
+          dynamic_out="$("$readelf" -d "$so")"
+          reloc_out="$("$readelf" -r "$so")"
+          headers_out="$("$readelf" -l "$so")"
+          echo "### Android 15 ELF gates" >> "$GITHUB_STEP_SUMMARY"
+          fail=0
+          check_gate() {
+            label="$1"
+            pattern="$2"
+            output="$3"
+            count="$(printf '%s\n' "$output" | grep -c "$pattern" || true)"
+            echo "$label count = $count"
+            echo "- $label: $count" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$count" -ne 0 ]; then
+              echo "::error::ELF gate failed: $label count=$count (expected 0)" >&2
+              fail=1
+            fi
+          }
+          check_gate "STATIC_TLS (-d)" "STATIC_TLS" "$dynamic_out"
+          check_gate "TPREL (-r)" "TPREL" "$reloc_out"
+          check_gate "PT_TLS (-l)" "TLS " "$headers_out"
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All Android 15 ELF gates passed (all counts are 0)."
+
+      - name: Build signed release APK (Gradle)
+        working-directory: packaging/android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required secret: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          keystore="$(mktemp "${RUNNER_TEMP:-/tmp}/freedom-release.XXXXXX.jks")"
+          chmod 600 "$keystore"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          chmod 600 "$keystore"
+          if [ ! -s "$keystore" ]; then
+            echo "::error::Decoded keystore is empty (check ANDROID_KEYSTORE_BASE64)"
+            exit 1
+          fi
+          export HORIZON_ANDROID_KEYSTORE="$keystore"
+          export HORIZON_ANDROID_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
+          export HORIZON_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          export HORIZON_ANDROID_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
+          gradle assembleRelease -Pabi=arm64-v8a --no-daemon
+
+      - name: Collect release APK
+        run: |
+          set -euo pipefail
+          out_dir=".local/android/gradle-build/outputs/apk/release"
+          apk_name="Freedom-SMP-Launcher-v1.2.0-arm64-v8a-release.apk"
+          if [ -f "$out_dir/FreedomSMP-release.apk" ]; then
+            src="$out_dir/FreedomSMP-release.apk"
+          else
+            src="$(find "$out_dir" -maxdepth 1 -type f -name '*.apk' | sort | head -n 1 || true)"
+          fi
+          if [ -z "$src" ] || [ ! -s "$src" ]; then
+            echo "::error::Release APK not found in $out_dir"
+            find .local/android/gradle-build -type f -name '*.apk' 2>/dev/null || true
+            exit 1
+          fi
+          mkdir -p dist
+          cp -f "$src" "dist/$apk_name"
+          cp -f ".local/android/gradle-jni/arm64-v8a/libhorizon_android.so" "dist/libhorizon_android.so"
+          ls -lh "dist/$apk_name" "dist/libhorizon_android.so"
+
+      - name: Verify APK signature and version
+        run: |
+          set -euo pipefail
+          apk="dist/Freedom-SMP-Launcher-v1.2.0-arm64-v8a-release.apk"
+          apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          aapt2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          if [ ! -x "$apksigner" ]; then
+            echo "::error::apksigner not found at $apksigner"
+            exit 1
+          fi
+          if [ ! -x "$aapt2" ]; then
+            echo "::error::aapt2 not found at $aapt2"
+            exit 1
+          fi
+          cert_output="$("$apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$cert_output"
+          actual="$(printf '%s\n' "$cert_output" | grep -i 'SHA-256 digest' | head -n 1 | awk '{print $NF}' | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+          expected="df50dc3a5b35058394e544848b78589dfe5a436d508125ca0e76ed452c7db76d"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Signer certificate SHA-256 mismatch: got '$actual', expected '$expected'"
+            exit 1
+          fi
+          echo "Signer SHA-256 OK: $actual"
+          badging="$("$aapt2" dump badging "$apk")"
+          printf '%s\n' "$badging" | grep '^package:' || true
+          case "$badging" in
+            *"versionCode='18'"*) echo "versionCode 18 OK" ;;
+            *) echo "::error::Expected versionCode='18' in aapt2 badging"; exit 1 ;;
+          esac
+          case "$badging" in
+            *"versionName='1.2.0'"*) echo "versionName 1.2.0 OK" ;;
+            *) echo "::error::Expected versionName='1.2.0' in aapt2 badging"; exit 1 ;;
+          esac
+
+      - name: Compute SHA-256 checksums
+        run: |
+          set -euo pipefail
+          apk="dist/Freedom-SMP-Launcher-v1.2.0-arm64-v8a-release.apk"
+          apk_sha="$(sha256sum "$apk" | awk '{print $1}')"
+          dex_sha="$(unzip -p "$apk" classes.dex | sha256sum | awk '{print $1}')"
+          so_sha="$(unzip -p "$apk" lib/arm64-v8a/libhorizon_android.so | sha256sum | awk '{print $1}')"
+          so_file_sha="$(sha256sum "dist/libhorizon_android.so" | awk '{print $1}')"
+          {
+            printf '%s  %s\n' "$apk_sha" "Freedom-SMP-Launcher-v1.2.0-arm64-v8a-release.apk"
+            printf '%s  %s\n' "$dex_sha" "classes.dex"
+            printf '%s  %s\n' "$so_sha" "lib/arm64-v8a/libhorizon_android.so"
+          } > dist/checksums.txt
+          echo "APK SHA-256: $apk_sha"
+          echo "classes.dex SHA-256: $dex_sha"
+          echo "lib/arm64-v8a/libhorizon_android.so (in APK) SHA-256: $so_sha"
+          echo "libhorizon_android.so (standalone) SHA-256: $so_file_sha"
+          cat dist/checksums.txt
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freedom-smp-launcher-v1.2.0-arm64-v8a
+          path: |
+            dist/Freedom-SMP-Launcher-v1.2.0-arm64-v8a-release.apk
+            dist/libhorizon_android.so
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 90

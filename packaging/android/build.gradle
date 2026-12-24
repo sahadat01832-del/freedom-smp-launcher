@@ -1,0 +1,98 @@
+plugins { id 'com.android.application' version '8.11.1' }
+
+// Signing credentials are read only from the environment (CI) or from the
+// untracked local fallback .local/android/signing.properties. CI decodes
+// ANDROID_KEYSTORE_BASE64 to a temp keystore and passes its absolute path
+// plus credentials via HORIZON_ANDROID_*; locally the same four values come
+// from signing.properties (keys storeFile/storePassword/keyAlias/keyPassword).
+// No secret is ever hardcoded in this file. If any env var is set, env wins
+// as a whole (no mixing with local values); the local file is only a fallback.
+def repoRoot = file("${projectDir}/../..").canonicalFile
+def localSigningPropsFile = new File(repoRoot, '.local/android/signing.properties')
+def localSigningProps = new Properties()
+if (localSigningPropsFile.isFile()) {
+    localSigningPropsFile.withInputStream { localSigningProps.load(it) }
+}
+def envStoreFile = System.getenv('HORIZON_ANDROID_KEYSTORE')
+def envStorePassword = System.getenv('HORIZON_ANDROID_KEYSTORE_PASSWORD')
+def envKeyAlias = System.getenv('HORIZON_ANDROID_KEY_ALIAS')
+def envKeyPassword = System.getenv('HORIZON_ANDROID_KEY_PASSWORD')
+def hasEnvSigning = envStoreFile || envStorePassword || envKeyAlias || envKeyPassword
+def signingStoreFile = hasEnvSigning ? envStoreFile : localSigningProps.getProperty('storeFile')
+def signingStorePassword = hasEnvSigning ? envStorePassword : localSigningProps.getProperty('storePassword')
+def signingKeyAlias = hasEnvSigning ? envKeyAlias : localSigningProps.getProperty('keyAlias')
+def signingKeyPassword = hasEnvSigning ? envKeyPassword : localSigningProps.getProperty('keyPassword')
+def hasSigningCredentials = signingStoreFile && signingStorePassword && signingKeyAlias && signingKeyPassword
+// A relative storeFile from signing.properties is resolved from the repo
+// root; an env path is used as given (CI passes an absolute path, and
+// file() keeps its historical packaging/android-relative behaviour).
+def resolvedSigningStoreFile = null
+if (signingStoreFile) {
+    def candidate = new File(signingStoreFile.toString())
+    resolvedSigningStoreFile = candidate.isAbsolute() ? candidate :
+        (hasEnvSigning ? file(signingStoreFile.toString()) : new File(repoRoot, signingStoreFile.toString()))
+}
+if (!hasSigningCredentials) {
+    logger.warn('Android signing credentials unavailable (set HORIZON_ANDROID_* env vars or create .local/android/signing.properties); debug builds will use the default debug key and release builds will be unsigned.')
+}
+
+android {
+    namespace 'dev.horizon.android'
+    compileSdk 35
+    buildFeatures {
+        buildConfig true
+    }
+    defaultConfig {
+        applicationId providers.gradleProperty('appId').getOrElse('org.freedomsmp.client')
+        minSdk providers.gradleProperty('minSdk').getOrElse('28').toInteger()
+        targetSdk 35
+        versionCode providers.gradleProperty('devVersionCode').getOrElse('18').toInteger()
+        versionName '1.2.0' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
+        buildConfigField "String", "PRIMARY_CONFIG_URL", '"' + providers.gradleProperty('primaryConfigUrl').getOrElse('http://stalling-indication.tun.ply.gg:8088/config.json') + '"'
+        buildConfigField "String", "BACKUP_GITHUB_CONFIG_URL", '"https://sahadat01832-del.github.io/freedom-smp-config/config.json"'
+        buildConfigField "String", "GITHUB_UPDATE_REPO", '"sahadat01832-del/freedom-smp-config"'
+        ndk { abiFilters providers.gradleProperty('abi').get() }
+    }
+    signingConfigs {
+        // Created only when complete credentials are available, so builds
+        // without signing never crash on a missing/null signing config.
+        if (hasSigningCredentials) {
+            releaseKey {
+                storeFile resolvedSigningStoreFile
+                storePassword signingStorePassword
+                keyAlias signingKeyAlias
+                keyPassword signingKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            // With credentials (CI env or local signing.properties) debug uses
+            // the same key as release, as before; without them AGP's default
+            // debug signing applies.
+            if (hasSigningCredentials) { signingConfig signingConfigs.releaseKey }
+            versionNameSuffix '-dev.' + providers.gradleProperty('devBuild').getOrElse('local')
+            if (providers.gradleProperty('useDevSuffix').isPresent()) { applicationIdSuffix '.dev' }
+        }
+        release {
+            debuggable false
+            jniDebuggable false
+            minifyEnabled false
+            // The permanent key lets one APK update the previous install in place
+            // (Android needs the same certificate and a higher versionCode).
+            // Only the public certificate enters the APK; the key never does.
+            // Without credentials the release is left unsigned (with the
+            // warning above) instead of signing with any fallback key.
+            if (hasSigningCredentials) { signingConfig signingConfigs.releaseKey }
+        }
+    }
+    sourceSets.main {
+        java.srcDirs = ['java']
+        manifest.srcFile 'AndroidManifest.xml'
+        jniLibs.srcDirs = ['../../.local/android/gradle-jni']
+        assets.srcDirs = ['../../.local/android/gradle-assets']
+        res.srcDirs = ['res']
+    }
+    packaging { jniLibs { useLegacyPackaging = true } }
+}
+layout.buildDirectory = file('../../.local/android/gradle-build')

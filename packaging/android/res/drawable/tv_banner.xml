@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Freedom SMP TV launcher banner -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#0A101D" android:pathData="M0,0h320v180h-320z" />
+    <path android:fillColor="#121C2E" android:pathData="M110,24 L160,12 L210,24 L204,116 L160,148 L116,116 Z" />
+    <path android:fillColor="#F5B82E" android:pathData="M134,42h52v16h-34v18h28v16h-28v30h-18z" />
+    <path android:fillColor="#38BDF8" android:pathData="M0,162h320v18h-320z" />
+</vector>

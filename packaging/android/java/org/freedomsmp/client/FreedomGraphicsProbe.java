@@ -1,0 +1,544 @@
+package org.freedomsmp.client;
+
+import android.app.ActivityManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.FeatureInfo;
+import android.content.pm.PackageManager;
+import android.opengl.EGL14;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.GLES20;
+import android.os.Build;
+import android.view.Display;
+import android.view.WindowManager;
+import java.util.Locale;
+
+/**
+ * Universal Android Auto-GPU Probe + 60-Frame Boot-Guard Sentinel.
+ * Inspects GL_RENDERER, GL_VENDOR, FEATURE_VULKAN_HARDWARE_VERSION, total RAM,
+ * Android SDK level, and display max refresh rate (60 / 90 / 120 Hz) to select
+ * Vulkan Fast (1.1+), OpenGL ES 3.2 Safe, or OpenGL ES 3.0 Ultra-Low before native init.
+ * <p>
+ * Boot-guard contract: {@link #markBootPending} stores the launched tier before
+ * HorizonActivity starts; {@link #markBootSucceeded} is the single healthy mark and
+ * must be called only once the session has proven healthy (60 rendered frames).
+ * Until then a crash leaves the pending tier (and the unclean-session flag) in place,
+ * so the next {@link #resolve} blacklists the failed tier. A Vulkan (Tier 1/2) boot
+ * crash blacklists BOTH Vulkan tiers and sticks Safe Ultra-Low on (Tier 3/GLES).
+ */
+public final class FreedomGraphicsProbe {
+    private static final String PREFS = "freedom_boot_guard";
+    private static final String KEY_BOOT_PENDING = "boot_pending_tier";
+    private static final String KEY_BLACKLIST_MASK = "tier_blacklist_mask";
+    private static final String KEY_LAST_GPU = "last_gpu";
+    private static final String KEY_LAST_VENDOR = "last_vendor";
+    private static final String KEY_LAST_RAM_MB = "last_ram_mb";
+    private static final String KEY_LAST_VULKAN_VER = "last_vulkan_ver";
+    private static final String KEY_LAST_REFRESH_HZ = "last_refresh_hz";
+    private static final String KEY_ACTIVE_PRESET = "active_graphics_preset";
+    private static final String KEY_SHADER_PENDING = "shader_pending";
+    private static final String KEY_ACTIVE_SHADER = "active_shader_file";
+    private static final String KEY_SHADER_BLACKLIST = "shader_blacklist_csv";
+    private static final String KEY_LAST_SESSION_CLEAN_EXIT = "last_session_clean_exit";
+    private static final String KEY_STARTUP_CRASH_COUNT = "startup_crash_count";
+    private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
+    private static final String KEY_JUST_ENTERED_SAFE_MODE = "just_entered_safe_mode";
+    private static final String KEY_BACKEND_OVERRIDE = "graphics_backend_override";
+
+    public static final int VULKAN_1_1 = 0x401000;
+
+    public static final int TIER_1_VULKAN_FAST = 1;
+    public static final int TIER_2_VULKAN_COMPAT = 2;
+    public static final int TIER_3_GLES_STANDARD = 3;
+    public static final int TIER_4_GLES_POTATO = 4;
+    public static final int TIER_5_UNSUPPORTED = 5;
+
+    public static final int PRESET_SMOOTH = 0;
+    public static final int PRESET_STANDARD = 1;
+    public static final int PRESET_COMPLEMENTARY = 2;
+    public static final int PRESET_BSL = 3;
+    public static final int PRESET_SILDURS = 4;
+    public static final int PRESET_ULTRA = PRESET_COMPLEMENTARY;
+    public static final int PRESET_MAX_ULTRA = PRESET_SILDURS;
+
+    public static final class ProbeResult {
+        public final int tier;
+        public final int defaultPreset;
+        public final String gpuRenderer;
+        public final String gpuVendor;
+        public final long totalRamMb;
+        public final String primaryAbi;
+        public final boolean justDowngraded;
+        public final int failedTier;
+        public final int vulkanHardwareVersion;
+        public final int maxRefreshHz;
+
+        public ProbeResult(int tier, int defaultPreset, String gpuRenderer, String gpuVendor,
+                           long totalRamMb, String primaryAbi, boolean justDowngraded, int failedTier,
+                           int vulkanHardwareVersion, int maxRefreshHz) {
+            this.tier = tier;
+            this.defaultPreset = defaultPreset;
+            this.gpuRenderer = gpuRenderer;
+            this.gpuVendor = gpuVendor;
+            this.totalRamMb = totalRamMb;
+            this.primaryAbi = primaryAbi;
+            this.justDowngraded = justDowngraded;
+            this.failedTier = failedTier;
+            this.vulkanHardwareVersion = vulkanHardwareVersion;
+            this.maxRefreshHz = maxRefreshHz;
+        }
+    }
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static ProbeResult resolve(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        int pending = sp.getInt(KEY_BOOT_PENDING, 0);
+        int blacklist = sp.getInt(KEY_BLACKLIST_MASK, 0);
+        boolean justDowngraded = false;
+        int failedTier = 0;
+
+        // Progressive Crash-Fallback State Machine:
+        // Crash #1 on Vulkan (Tier 1 or Tier 2) blacklists BOTH Vulkan tiers and immediately
+        // downgrades next launch to OpenGL ES 3.2 (Tier 3) + Safe Ultra-Low Mode.
+        if (pending >= TIER_1_VULKAN_FAST && pending <= TIER_4_GLES_POTATO) {
+            if (pending == TIER_1_VULKAN_FAST || pending == TIER_2_VULKAN_COMPAT) {
+                blacklist |= (1 << TIER_1_VULKAN_FAST) | (1 << TIER_2_VULKAN_COMPAT);
+                sp.edit()
+                        .putInt(KEY_BLACKLIST_MASK, blacklist)
+                        .putInt(KEY_BOOT_PENDING, 0)
+                        .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
+                        .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true)
+                        .apply();
+            } else {
+                blacklist |= (1 << pending);
+                sp.edit()
+                        .putInt(KEY_BLACKLIST_MASK, blacklist)
+                        .putInt(KEY_BOOT_PENDING, 0)
+                        .apply();
+            }
+            justDowngraded = true;
+            failedTier = pending;
+        }
+
+        // 30-Second Crash-Safe Boot Sentinel: if last session died before 30s (OOM / GPU crash),
+        // automatically downgrade next launch to Safe Ultra-Low Mode.
+        boolean lastClean = sp.getBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true);
+        if (!lastClean) {
+            int crashes = sp.getInt(KEY_STARTUP_CRASH_COUNT, 0) + 1;
+            sp.edit()
+                    .putInt(KEY_STARTUP_CRASH_COUNT, crashes)
+                    .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
+                    .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true)
+                    .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                    .apply();
+            justDowngraded = true;
+        }
+
+        String[] gpuInfo = probeGpuEgl();
+        String renderer = gpuInfo[0];
+        String vendor = gpuInfo[1];
+        long ramMb = getTotalRamMb(ctx);
+        int vulkanVer = getVulkanHardwareVersion(ctx);
+        int maxHz = getMaxRefreshHz(ctx);
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0] : "unknown";
+
+        sp.edit()
+                .putString(KEY_LAST_GPU, renderer)
+                .putString(KEY_LAST_VENDOR, vendor)
+                .putLong(KEY_LAST_RAM_MB, ramMb)
+                .putInt(KEY_LAST_VULKAN_VER, vulkanVer)
+                .putInt(KEY_LAST_REFRESH_HZ, maxHz)
+                .apply();
+
+        int idealTier = computeIdealTier(renderer, vendor, vulkanVer, ramMb, Build.VERSION.SDK_INT, abi);
+        int chosenTier = idealTier;
+        while (chosenTier <= TIER_4_GLES_POTATO && ((blacklist & (1 << chosenTier)) != 0)) {
+            chosenTier++;
+        }
+        if (chosenTier > TIER_4_GLES_POTATO) {
+            chosenTier = TIER_5_UNSUPPORTED;
+        }
+
+        boolean safeMode = sp.getBoolean(KEY_SAFE_ULTRA_LOW_MODE, false);
+        boolean budgetDev = isBudgetDeviceInternal(ctx, renderer, vendor, ramMb);
+        if (safeMode && chosenTier < TIER_3_GLES_STANDARD) {
+            chosenTier = TIER_3_GLES_STANDARD;
+        }
+        String backendOverride = getBackendOverride(ctx);
+        if ("gles".equals(backendOverride)) {
+            if (chosenTier < TIER_3_GLES_STANDARD) chosenTier = TIER_3_GLES_STANDARD;
+        } else if ("vulkan".equals(backendOverride)) {
+            if (chosenTier > TIER_2_VULKAN_COMPAT) chosenTier = TIER_2_VULKAN_COMPAT;
+        }
+
+        // Budget devices (<= 6 GB RAM, isLowRamDevice, or Mali-G52/G57/G31/PowerVR/Adreno 610)
+        // default on first run to PRESET_SMOOTH (Vanilla OFF, Shadows OFF, 4 chunks, 72% scale).
+        int defaultPreset;
+        if (safeMode || budgetDev || chosenTier >= TIER_4_GLES_POTATO) {
+            defaultPreset = PRESET_SMOOTH;
+        } else {
+            defaultPreset = PRESET_STANDARD;
+        }
+        int savedPreset = sp.getInt(KEY_ACTIVE_PRESET, -1);
+        int finalPreset = (savedPreset >= PRESET_SMOOTH && savedPreset <= PRESET_SILDURS)
+                ? savedPreset : defaultPreset;
+        if (safeMode || chosenTier == TIER_4_GLES_POTATO) {
+            finalPreset = PRESET_SMOOTH;
+        }
+
+        return new ProbeResult(
+                chosenTier, finalPreset, renderer, vendor, ramMb, abi,
+                justDowngraded, failedTier, vulkanVer, maxHz
+        );
+    }
+
+    private static int computeIdealTier(
+            String renderer, String vendor, int vulkanVersion, long ramMb, int sdkInt, String abi) {
+        String r = renderer.toLowerCase(Locale.ROOT);
+        String v = vendor.toLowerCase(Locale.ROOT);
+        boolean is32Bit = abi.startsWith("armeabi");
+
+        // OpenGL ES 3.0 Ultra-Low: <= 3.5 GB RAM or legacy GPUs (75% scale, 4 chunks, Vanilla OFF)
+        if ((ramMb > 0 && ramMb <= 3500)
+                || r.contains("mali-400")
+                || r.contains("adreno (tm) 3") || r.contains("adreno 3")
+                || r.contains("adreno (tm) 4") || r.contains("adreno 4")) {
+            return TIER_4_GLES_POTATO;
+        }
+
+        // OpenGL ES 3.2 Safe: PowerVR, Imagination, Unisoc/Spreadtrum, Mali-T, Mali-G31,
+        // Vulkan 1.0-only phones (< 0x401000), 32-bit, or Adreno 5xx/610 on Android <= 11
+        boolean adrenoOld = (r.contains("adreno") && (r.contains("50") || r.contains("51")
+                || r.contains("53") || r.contains("54") || r.contains("610")));
+        if (is32Bit
+                || vulkanVersion < VULKAN_1_1
+                || r.contains("powervr") || v.contains("imagination")
+                || r.contains("spreadtrum") || r.contains("unisoc")
+                || r.contains("mali-t") || r.contains("mali-g31")
+                || (adrenoOld && sdkInt <= 30)) {
+            return TIER_3_GLES_STANDARD;
+        }
+
+        // Budget GPUs (Mali-G52/G57, Adreno 610/612/616/618/619, Xclipse 5xx, <= 6 GB RAM)
+        // NEVER get placed in Tier 1 (Vulkan Fast); route to Tier 2 (Vulkan Compat) with
+        // Vanilla OFF, 4 chunks, 70% scale, and 60 Hz cap.
+        if (isLowTierGpu(renderer, vendor) || (ramMb > 0 && ramMb <= 6500L)) {
+            return vulkanVersion >= VULKAN_1_1 ? TIER_2_VULKAN_COMPAT : TIER_3_GLES_STANDARD;
+        }
+
+        // High-end Vulkan Fast (Vulkan 1.1+): Adreno 620+/7xx/8xx, Mali-G68/G7x, Immortalis, Xclipse 9xx
+        boolean highMali = (r.contains("mali-g68") || r.contains("mali-g7")
+                || r.contains("mali-g8") || r.contains("immortalis")) && sdkInt >= 30;
+        boolean highAdreno = r.contains("adreno") && !adrenoOld;
+        boolean highXclipse = r.contains("xclipse") && !r.contains("xclipse 5");
+        if (highMali || highAdreno || highXclipse || vulkanVersion >= VULKAN_1_1) {
+            return TIER_1_VULKAN_FAST;
+        }
+        return TIER_3_GLES_STANDARD;
+    }
+
+    public static int getVulkanHardwareVersion(Context ctx) {
+        try {
+            PackageManager pm = ctx.getApplicationContext().getPackageManager();
+            if (pm != null) {
+                FeatureInfo[] features = pm.getSystemAvailableFeatures();
+                if (features != null) {
+                    for (FeatureInfo fi : features) {
+                        if (fi != null && PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(fi.name)) {
+                            return fi.version;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    public static String formatVulkanVersion(int ver) {
+        if (ver <= 0) return "None";
+        int major = (ver >> 22) & 0x3FF;
+        int minor = (ver >> 12) & 0x3FF;
+        int patch = ver & 0xFFF;
+        return major + "." + minor + "." + patch + " (0x" + Integer.toHexString(ver) + ")";
+    }
+
+    @SuppressWarnings("deprecation")
+    public static int getMaxRefreshHz(Context ctx) {
+        int best = 60;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                Display d = wm.getDefaultDisplay();
+                if (d != null) {
+                    best = Math.max(best, Math.round(d.getRefreshRate()));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        Display.Mode[] modes = d.getSupportedModes();
+                        if (modes != null) {
+                            for (Display.Mode m : modes) {
+                                best = Math.max(best, Math.round(m.getRefreshRate()));
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return best;
+    }
+
+    public static void markBootPending(Context ctx, int tier) {
+        prefs(ctx).edit().putInt(KEY_BOOT_PENDING, tier).commit();
+    }
+
+    public static void markBootSucceeded(Context ctx) {
+        prefs(ctx).edit().putInt(KEY_BOOT_PENDING, 0).apply();
+    }
+
+    public static void savePreset(Context ctx, int preset) {
+        prefs(ctx).edit().putInt(KEY_ACTIVE_PRESET, preset).apply();
+    }
+
+    public static int getSavedPreset(Context ctx, int fallback) {
+        return prefs(ctx).getInt(KEY_ACTIVE_PRESET, fallback);
+    }
+
+    public static void markShaderPending(Context ctx, String shaderFile) {
+        if (shaderFile == null || shaderFile.trim().isEmpty()) {
+            prefs(ctx).edit().remove(KEY_SHADER_PENDING).putString(KEY_ACTIVE_SHADER, "").commit();
+        } else {
+            prefs(ctx).edit()
+                    .putString(KEY_SHADER_PENDING, shaderFile.trim())
+                    .putString(KEY_ACTIVE_SHADER, shaderFile.trim())
+                    .commit();
+        }
+    }
+
+    public static void clearShaderPending(Context ctx) {
+        prefs(ctx).edit().remove(KEY_SHADER_PENDING).apply();
+    }
+
+    public static String getShaderPending(Context ctx) {
+        return prefs(ctx).getString(KEY_SHADER_PENDING, "");
+    }
+
+    public static String getActiveShader(Context ctx) {
+        return prefs(ctx).getString(KEY_ACTIVE_SHADER, "");
+    }
+
+    public static void saveActiveShader(Context ctx, String shaderFile) {
+        prefs(ctx).edit().putString(KEY_ACTIVE_SHADER, shaderFile == null ? "" : shaderFile.trim()).apply();
+    }
+
+    public static String consumeCrashedShader(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        String pending = sp.getString(KEY_SHADER_PENDING, "");
+        if (pending == null || pending.trim().isEmpty()) {
+            return null;
+        }
+        String bl = sp.getString(KEY_SHADER_BLACKLIST, "");
+        if (!bl.contains(pending)) {
+            bl = bl.isEmpty() ? pending : (bl + "," + pending);
+        }
+        sp.edit()
+                .remove(KEY_SHADER_PENDING)
+                .putString(KEY_ACTIVE_SHADER, "")
+                .putInt(KEY_ACTIVE_PRESET, PRESET_STANDARD)
+                .putString(KEY_SHADER_BLACKLIST, bl)
+                .commit();
+        return pending;
+    }
+
+    public static void resetAutoGraphics(Context ctx) {
+        prefs(ctx).edit()
+                .remove(KEY_BOOT_PENDING)
+                .remove(KEY_BLACKLIST_MASK)
+                .remove(KEY_ACTIVE_PRESET)
+                .remove(KEY_SHADER_PENDING)
+                .remove(KEY_ACTIVE_SHADER)
+                .remove(KEY_SHADER_BLACKLIST)
+                .commit();
+    }
+
+    public static String tierLabel(int tier) {
+        switch (tier) {
+            case TIER_1_VULKAN_FAST: return "Tier 1 • Vulkan Fast (1.1+)";
+            case TIER_2_VULKAN_COMPAT: return "Tier 2 • Vulkan Compat";
+            case TIER_3_GLES_STANDARD: return "Tier 3 • OpenGL ES 3.2 Safe";
+            case TIER_4_GLES_POTATO: return "Tier 4 • OpenGL ES 3.0 Ultra-Low";
+            default: return "Tier 5 • Hardware Notice";
+        }
+    }
+
+    public static String buildDebugLog(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        int vk = sp.getInt(KEY_LAST_VULKAN_VER, getVulkanHardwareVersion(ctx));
+        int hz = sp.getInt(KEY_LAST_REFRESH_HZ, getMaxRefreshHz(ctx));
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== Freedom SMP Graphics Debug Log ===\n");
+        sb.append("Device: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
+        sb.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+        sb.append("ABI: ").append(Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown").append("\n");
+        sb.append("Total RAM: ").append(sp.getLong(KEY_LAST_RAM_MB, getTotalRamMb(ctx))).append(" MB\n");
+        sb.append("Display Max Refresh: ").append(hz).append(" Hz\n");
+        sb.append("Vulkan Hardware: ").append(formatVulkanVersion(vk)).append("\n");
+        sb.append("GPU Vendor: ").append(sp.getString(KEY_LAST_VENDOR, "unknown")).append("\n");
+        sb.append("GPU Renderer: ").append(sp.getString(KEY_LAST_GPU, "unknown")).append("\n");
+        sb.append("Blacklisted Tiers Mask: 0x").append(Integer.toHexString(sp.getInt(KEY_BLACKLIST_MASK, 0))).append("\n");
+        return sb.toString();
+    }
+
+    private static long getTotalRamMb(Context ctx) {
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                return mi.totalMem / (1024L * 1024L);
+            }
+        } catch (Throwable ignored) {}
+        return 4096L;
+    }
+
+    private static String[] probeGpuEgl() {
+        String renderer = "Unknown GPU";
+        String vendor = "Unknown Vendor";
+        EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
+        EGLContext ctx = EGL14.EGL_NO_CONTEXT;
+        EGLSurface surf = EGL14.EGL_NO_SURFACE;
+        try {
+            dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+            int[] vers = new int[2];
+            if (dpy != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(dpy, vers, 0, vers, 1)) {
+                int[] cfgAttr = {
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                        EGL14.EGL_NONE
+                };
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] num = new int[1];
+                if (EGL14.eglChooseConfig(dpy, cfgAttr, 0, configs, 0, 1, num, 0) && num[0] > 0) {
+                    int[] ctxAttr = { EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE };
+                    ctx = EGL14.eglCreateContext(dpy, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttr, 0);
+                    int[] surfAttr = { EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE };
+                    surf = EGL14.eglCreatePbufferSurface(dpy, configs[0], surfAttr, 0);
+                    if (ctx != EGL14.EGL_NO_CONTEXT && surf != EGL14.EGL_NO_SURFACE
+                            && EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) {
+                        String r = GLES20.glGetString(GLES20.GL_RENDERER);
+                        String v = GLES20.glGetString(GLES20.GL_VENDOR);
+                        if (r != null && !r.isEmpty()) renderer = r;
+                        if (v != null && !v.isEmpty()) vendor = v;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try {
+                if (dpy != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
+                    if (surf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(dpy, surf);
+                    if (ctx != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(dpy, ctx);
+                    EGL14.eglTerminate(dpy);
+                }
+            } catch (Throwable ignored) {}
+        }
+        return new String[]{renderer, vendor};
+    }
+
+    public static boolean isLowTierGpu(String renderer, String vendor) {
+        String r = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
+        String v = vendor != null ? vendor.toLowerCase(Locale.ROOT) : "";
+        return r.contains("mali-g52") || r.contains("mali-g57") || r.contains("mali-g31")
+                || r.contains("mali-g51") || r.contains("mali-t") || r.contains("mali-400")
+                || r.contains("powervr") || v.contains("imagination") || r.contains("img bxm")
+                || r.contains("xclipse 5")
+                || r.contains("adreno 610") || r.contains("adreno (tm) 610")
+                || r.contains("adreno 612") || r.contains("adreno (tm) 612")
+                || r.contains("adreno 616") || r.contains("adreno (tm) 616")
+                || r.contains("adreno 618") || r.contains("adreno (tm) 618")
+                || r.contains("adreno 619") || r.contains("adreno (tm) 619")
+                || r.contains("adreno 5") || r.contains("adreno (tm) 5")
+                || r.contains("adreno 4") || r.contains("adreno 3")
+                || r.contains("unisoc") || r.contains("spreadtrum");
+    }
+
+    public static String getBackendOverride(Context ctx) {
+        String v = prefs(ctx).getString(KEY_BACKEND_OVERRIDE, "auto");
+        if ("vulkan".equals(v) || "gles".equals(v)) return v;
+        return "auto";
+    }
+
+    public static void setBackendOverride(Context ctx, String mode) {
+        String clean = ("vulkan".equals(mode) || "gles".equals(mode)) ? mode : "auto";
+        prefs(ctx).edit().putString(KEY_BACKEND_OVERRIDE, clean).apply();
+    }
+
+    public static void resetToSafeDefaults(Context ctx) {
+        prefs(ctx).edit()
+                .remove(KEY_BOOT_PENDING)
+                .remove(KEY_BLACKLIST_MASK)
+                .remove(KEY_SHADER_PENDING)
+                .putString(KEY_ACTIVE_SHADER, "")
+                .putInt(KEY_ACTIVE_PRESET, PRESET_SMOOTH)
+                .putString(KEY_BACKEND_OVERRIDE, "auto")
+                .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
+                .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
+                .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                .commit();
+    }
+
+    private static boolean isBudgetDeviceInternal(Context ctx, String renderer, String vendor, long ramMb) {
+        boolean lowRamFlag = false;
+        try {
+            ActivityManager am = (ActivityManager) ctx.getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) lowRamFlag = am.isLowRamDevice();
+        } catch (Throwable ignored) {}
+        return lowRamFlag || (ramMb > 0 && ramMb <= 6500L) || isLowTierGpu(renderer, vendor);
+    }
+
+    public static boolean isBudgetDevice(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        String renderer = sp.getString(KEY_LAST_GPU, "");
+        String vendor = sp.getString(KEY_LAST_VENDOR, "");
+        long ramMb = sp.getLong(KEY_LAST_RAM_MB, 0L);
+        if (ramMb <= 0L) ramMb = getTotalRamMb(ctx);
+        return isBudgetDeviceInternal(ctx, renderer, vendor, ramMb);
+    }
+
+    public static boolean isSafeUltraLowMode(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SAFE_ULTRA_LOW_MODE, false);
+    }
+
+    public static boolean consumeJustEnteredSafeMode(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        boolean v = sp.getBoolean(KEY_JUST_ENTERED_SAFE_MODE, false);
+        if (v) sp.edit().putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false).apply();
+        return v;
+    }
+
+    public static void markSessionStarted(Context ctx) {
+        prefs(ctx).edit().putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, false).commit();
+    }
+
+    public static void markSessionHealthy(Context ctx) {
+        prefs(ctx).edit()
+                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                .apply();
+    }
+
+    public static void clearSafeUltraLowMode(Context ctx) {
+        prefs(ctx).edit()
+                .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
+                .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
+                .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                .apply();
+    }
+}

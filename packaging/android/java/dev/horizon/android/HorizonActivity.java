@@ -1,0 +1,1051 @@
+package dev.horizon.android;
+
+/** SAF result callback only. The native activity, UI and file operations stay Rust. */
+public final class HorizonActivity extends android.app.NativeActivity {
+    private static final int REQUEST_MOD_PERMISSIONS = 3;
+    private static final String RELEASE_SIGNER =
+            "df50dc3a5b35058394e544848b78589dfe5a436d508125ca0e76ed452c7db76d";
+    private static final java.util.regex.Pattern VALID_OFFLINE_USER =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9_]{3,16}$");
+
+    private boolean loaded;
+    private java.io.File nativeLibrary;
+
+    private static volatile boolean sCancelFolderCopy = false;
+    private static volatile int sCopyFilesDone = 0;
+    private static volatile int sCopyFilesTotal = 0;
+    private static volatile String sCopyCurrentFile = "";
+
+    private org.freedomsmp.client.FreedomFloatingMenu freedomMenu;
+    private int freedomTier = 1;
+    private int freedomPreset = 1;
+    private String freedomUsername = "";
+    private static volatile float sLastFrameRate = 0.0f;
+    private boolean insetsListenerAttached;
+    private Runnable pendingFullscreenSync;
+
+
+    private native void nativeDocumentResult(int request, int result, String uri);
+    private native void nativeApplyGraphicsPreset(int presetId);
+    private native void nativeApplyShader(String shaderFile);
+    private native void nativeSetFpsOverlay(boolean enabled);
+    private native void nativeOnLowMemory();
+    private native void nativeTrimMemory(int level);
+    private native void nativeSetTargetFps(int fps);
+    private native void nativeSetRenderScale(int scalePct);
+    private native String nativeGetLiveDiagInfo();
+    private native void nativeSubmitPin(String pin);
+    public native void nativeRequestVoiceCommand();
+    private native void nativeSetPerformanceBoost(boolean enabled, int flags);
+    private native void nativeSetAutoFpsTuner(boolean enabled);
+    private native String nativeGetGpuDebugInfo();
+    private native void nativeStartIntegrityProbe(String gameHome, String apkPath, String certSha256);
+    private native String nativeGetIntegrityJson();
+    private native String nativeComputeHandshakeHmac(
+            String nonce, String username, int versionCode, String deviceHash,
+            String certSha256, String dexSha256, String soSha256, String tamperFlags);
+
+    public static void cancelFolderCopy() {
+        sCancelFolderCopy = true;
+    }
+
+    public static String getFolderCopyProgress() {
+        return sCopyFilesDone + "|" + sCopyFilesTotal + "|" + (sCopyCurrentFile != null ? sCopyCurrentFile : "");
+    }
+
+    @Override protected void onCreate(android.os.Bundle savedInstanceState) {
+        org.freedomsmp.client.FreedomCrashReporter.install(this);
+        org.freedomsmp.client.FreedomCrashReporter.markLaunchStarted(this);
+        android.content.Intent it = getIntent();
+        if (it != null) {
+            freedomTier = it.getIntExtra("freedom_tier", 1);
+            freedomPreset = it.getIntExtra("freedom_preset", 1);
+            String u = it.getStringExtra("freedom_username");
+            if (u != null) freedomUsername = u.trim();
+        }
+        if (freedomUsername.isEmpty()) {
+            try {
+                String saved = getSharedPreferences("freedom_account_prefs", MODE_PRIVATE)
+                        .getString("offline_username", "");
+                if (saved != null) freedomUsername = saved.trim();
+            } catch (Throwable ignored) {}
+        }
+        try {
+            boolean isBudget = org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(this);
+            boolean isSafeMode = org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(this);
+            String backendOverride = org.freedomsmp.client.FreedomGraphicsProbe.getBackendOverride(this);
+
+            android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
+            // Always disable fake HDR10 (PQ) on Android SDR surfaces.
+            android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
+            // Cap background worker threads on mobile CPUs (2 on budget/safe, 3 on mid/high-end).
+            android.system.Os.setenv("HORIZON_WORKER_THREADS", (isBudget || isSafeMode) ? "2" : "3", true);
+            // Wire explicit graphics backend API to Rust.
+            String graphicsApi = "auto";
+            if ("gles".equals(backendOverride)) {
+                graphicsApi = "gles";
+            } else if ("vulkan".equals(backendOverride)) {
+                graphicsApi = "vulkan";
+            } else if (isSafeMode || freedomTier >= org.freedomsmp.client.FreedomGraphicsProbe.TIER_3_GLES_STANDARD) {
+                graphicsApi = "gles";
+            }
+            android.system.Os.setenv("HORIZON_GRAPHICS_API", graphicsApi, true);
+
+            int maxHz = org.freedomsmp.client.FreedomGraphicsProbe.getMaxRefreshHz(this);
+            int effectiveMaxHz = (isBudget || isSafeMode) ? 60 : maxHz;
+            android.system.Os.setenv("FREEDOM_MAX_REFRESH_HZ", String.valueOf(effectiveMaxHz), true);
+            android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
+            android.system.Os.setenv("FREEDOM_GITHUB_UPDATE_REPO", BuildConfig.GITHUB_UPDATE_REPO, true);
+            boolean initPbOn = org.freedomsmp.client.FreedomFloatingMenu.isPerfBoostEnabledPref(this);
+            int initPbFlags = org.freedomsmp.client.FreedomFloatingMenu.getPerfBoostFlagsPref(this);
+            android.system.Os.setenv("FREEDOM_PERF_BOOST", (initPbOn ? "1:" : "0:") + initPbFlags, true);
+
+            int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
+            if (isBudget || isSafeMode) {
+                android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
+                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : "4", true);
+                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", isSafeMode ? "65" : "70", true);
+                android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
+            }
+            if (isSafeMode) {
+                android.system.Os.setenv("FREEDOM_SAFE_MODE", "1", true);
+                freedomPreset = org.freedomsmp.client.FreedomGraphicsProbe.PRESET_SMOOTH;
+                android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
+            } else {
+                android.system.Os.setenv("FREEDOM_SAFE_MODE", "0", true);
+            }
+            if (!freedomUsername.isEmpty() && VALID_OFFLINE_USER.matcher(freedomUsername).matches()) {
+                android.system.Os.setenv("FREEDOM_USERNAME", freedomUsername, true);
+                new org.pumpkinvoice.app.VoicePrefs(this).setUsername(freedomUsername);
+                syncHorizonAccountsJson(freedomUsername);
+            }
+            if (it != null) {
+                String rName = it.getStringExtra("freedom_remote_server_name");
+                String rAddr = it.getStringExtra("freedom_remote_server_addr");
+                String rJson = it.getStringExtra("freedom_remote_servers_json");
+                boolean mOffline = it.getBooleanExtra("freedom_maintenance_offline", false);
+                if (rName != null && !rName.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVER_NAME", rName, true);
+                if (rAddr != null && !rAddr.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVER_ADDR", rAddr, true);
+                if (rJson != null && !rJson.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVERS_JSON", rJson, true);
+                if (mOffline) android.system.Os.setenv("FREEDOM_MAINTENANCE_OFFLINE", "1", true);
+            }
+        } catch (Throwable ignored) {}
+        configureFullscreenWindowBeforeCreate();
+        loadGame();
+        super.onCreate(savedInstanceState);
+        attachFullscreenInsetsListener();
+        applyImmersiveFullscreen();
+        applyHighRefreshRate(this, 0);
+        freedomMenu = new org.freedomsmp.client.FreedomFloatingMenu(
+                this,
+                new org.freedomsmp.client.FreedomFloatingMenu.Callbacks() {
+                    @Override public void onApplyGraphicsPreset(int presetId) {
+                        try { nativeApplyGraphicsPreset(presetId); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onApplyShader(String shaderFile) {
+                        try { nativeApplyShader(shaderFile != null ? shaderFile : ""); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onToggleFps(boolean enabled) {
+                        try { nativeSetFpsOverlay(enabled); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onResetAutoGraphics() {
+                        resetAutoGraphics();
+                    }
+                    @Override public void onSubmitPinNow(String pin) {
+                        try { nativeSubmitPin(pin); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetPerformanceBoost(boolean enabled, int flags) {
+                        try { nativeSetPerformanceBoost(enabled, flags); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetAutoFpsTuner(boolean enabled) {
+                        try { nativeSetAutoFpsTuner(enabled); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetTargetFps(int fps) {
+                        try { nativeSetTargetFps(fps); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetRenderScale(int scalePct) {
+                        try { nativeSetRenderScale(scalePct); } catch (Throwable ignored) {}
+                    }
+                    @Override public String getLiveDiagInfo() {
+                        try {
+                            String info = nativeGetLiveDiagInfo();
+                            if (info != null && !info.isEmpty()) return info;
+                        } catch (Throwable ignored) {}
+                        return getGpuDebugInfo();
+                    }
+                    @Override public String getGpuDebugInfo() {
+                        try {
+                            String info = nativeGetGpuDebugInfo();
+                            if (info != null && !info.isEmpty()) return info;
+                        } catch (Throwable ignored) {}
+                        return org.freedomsmp.client.FreedomGraphicsProbe.tierLabel(freedomTier);
+                    }
+                },
+                freedomTier,
+                freedomPreset,
+                freedomUsername);
+        freedomMenu.attach();
+        // 30-second Crash-Safe Boot tracking
+        org.freedomsmp.client.FreedomGraphicsProbe.markSessionStarted(this);
+        if (org.freedomsmp.client.FreedomGraphicsProbe.consumeJustEnteredSafeMode(this)) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    android.widget.Toast.makeText(
+                            HorizonActivity.this,
+                            "ক্র্যাশ প্রতিরোধে Safe Ultra-Low মোড চালু করা হয়েছে (৩ চাঙ্ক, ৬৫% স্কেল)",
+                            android.widget.Toast.LENGTH_LONG).show();
+                }
+            }, 1500L);
+        }
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing() && !isDestroyed()) {
+                    org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(HorizonActivity.this);
+                }
+            }
+        }, 20000L);
+        try {
+            String certSha = org.freedomsmp.client.FreedomSecurityManager.computeCertSha256(this);
+            String apkPath = getApplicationInfo() != null ? getApplicationInfo().sourceDir : "";
+            nativeStartIntegrityProbe(getFilesDir().getAbsolutePath(), apkPath != null ? apkPath : "", certSha);
+            org.freedomsmp.client.FreedomSecurityManager.startPeriodicCheckin(this, freedomUsername);
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Writes/updates the first-launch offline username into Horizon's exact accounts.json
+     * schema (`accounts`, `selected`, `offline`, `offline_selected`) before Rust starts.
+     */
+    private void syncHorizonAccountsJson(String username) {
+        if (username == null || !VALID_OFFLINE_USER.matcher(username).matches()) return;
+        try {
+            java.io.File filesDir = getFilesDir();
+            if (filesDir != null && !filesDir.exists()) filesDir.mkdirs();
+            java.io.File accFile = new java.io.File(filesDir, "accounts.json");
+            org.json.JSONObject root;
+            if (accFile.exists() && accFile.length() > 0) {
+                byte[] data = new byte[(int) accFile.length()];
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(accFile)) {
+                    int off = 0, n;
+                    while (off < data.length && (n = fis.read(data, off, data.length - off)) > 0) {
+                        off += n;
+                    }
+                }
+                String raw = new String(data, java.nio.charset.StandardCharsets.UTF_8);
+                root = new org.json.JSONObject(raw);
+            } else {
+                root = new org.json.JSONObject();
+                root.put("accounts", new org.json.JSONArray());
+                root.put("selected", org.json.JSONObject.NULL);
+            }
+            if (!root.has("accounts")) {
+                root.put("accounts", new org.json.JSONArray());
+            }
+            org.json.JSONArray offline = root.optJSONArray("offline");
+            if (offline == null) {
+                offline = new org.json.JSONArray();
+            }
+            boolean exists = false;
+            for (int i = 0; i < offline.length(); i++) {
+                String item = offline.optString(i, "");
+                if (item.equalsIgnoreCase(username)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                offline.put(username);
+            }
+            root.put("offline", offline);
+            if (root.isNull("selected") || root.optString("selected", "").isEmpty()) {
+                root.put("selected", org.json.JSONObject.NULL);
+                root.put("offline_selected", username);
+            }
+            java.io.File tmp = new java.io.File(filesDir, "accounts.json.tmp");
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp)) {
+                fos.write(root.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            if (!tmp.renameTo(accFile)) {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(accFile)) {
+                    fos.write(root.toString(2).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fos.flush();
+                }
+                tmp.delete();
+            }
+        } catch (Throwable err) {
+            android.util.Log.w("HorizonActivity", "syncHorizonAccountsJson failed", err);
+        }
+    }
+
+    @Override protected void onPause() {
+        if (freedomMenu != null) freedomMenu.onPause();
+        super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
+        if (freedomMenu != null) freedomMenu.onDestroy();
+        super.onDestroy();
+        // A genuine exit kills the process so every launch starts with fresh
+        // native memory, no leaked Vulkan swapchain and no stale worker threads.
+        // Rotation/config changes and recents-backgrounding keep the process.
+        if (isFinishing() && !isChangingConfigurations()) {
+            final int pid = android.os.Process.myPid();
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override public void run() {
+                    android.os.Process.killProcess(pid);
+                    Runtime.getRuntime().exit(0);
+                }
+            }, 150L);
+        }
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyImmersiveFullscreen();
+        scheduleFullscreenSync();
+    }
+
+    /** Sets edge-to-edge fullscreen before the native window and surface exist. */
+    private void configureFullscreenWindowBeforeCreate() {
+        try {
+            android.view.Window window = getWindow();
+            if (window == null) return;
+            android.view.WindowManager.LayoutParams lp = window.getAttributes();
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                lp.layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                window.setDecorFitsSystemWindows(false);
+            } else if (android.os.Build.VERSION.SDK_INT >= 28) {
+                lp.layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+            window.setAttributes(lp);
+        } catch (Throwable ignored) {}
+    }
+
+    /** Hides status and navigation bars with swipe-to-reveal transient bars. */
+    @SuppressWarnings("deprecation")
+    private void applyImmersiveFullscreen() {
+        try {
+            android.view.Window window = getWindow();
+            if (window == null) return;
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                android.view.WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsBehavior(
+                            android.view.WindowInsetsController
+                                    .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(android.view.WindowInsets.Type.systemBars());
+                }
+            } else {
+                android.view.View decor = window.getDecorView();
+                if (decor != null) {
+                    decor.setSystemUiVisibility(
+                            android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                                    | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                                    | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                    | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                                    | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /** Re-syncs bars and layout once rotation/inset animations settle. */
+    private void attachFullscreenInsetsListener() {
+        if (insetsListenerAttached) return;
+        try {
+            android.view.Window window = getWindow();
+            if (window == null) return;
+            android.view.View decor = window.getDecorView();
+            if (decor == null) return;
+            decor.setOnApplyWindowInsetsListener(new android.view.View.OnApplyWindowInsetsListener() {
+                @Override public android.view.WindowInsets onApplyWindowInsets(
+                        android.view.View v, android.view.WindowInsets insets) {
+                    scheduleFullscreenSync();
+                    return v.onApplyWindowInsets(insets);
+                }
+            });
+            insetsListenerAttached = true;
+        } catch (Throwable ignored) {}
+    }
+
+    /** Debounced (250 ms) re-apply after rotation/insets; never resizes the surface. */
+    private void scheduleFullscreenSync() {
+        android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        if (pendingFullscreenSync != null) handler.removeCallbacks(pendingFullscreenSync);
+        pendingFullscreenSync = new Runnable() {
+            @Override public void run() {
+                pendingFullscreenSync = null;
+                if (isFinishing() || isDestroyed()) return;
+                applyImmersiveFullscreen();
+                try {
+                    android.view.Window window = getWindow();
+                    if (window != null) {
+                        android.view.View decor = window.getDecorView();
+                        if (decor != null) decor.requestLayout();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        };
+        handler.postDelayed(pendingFullscreenSync, 250L);
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+            try {
+                nativeTrimMemory(level);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == org.freedomsmp.client.FreedomFloatingMenu.REQ_RECORD_AUDIO
+                && grantResults != null && grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (freedomMenu != null) freedomMenu.onMicPermissionGranted();
+        }
+    }
+
+    public void onNativeFrameRendered(int frameNum) {
+        if (frameNum >= 10) {
+            org.freedomsmp.client.FreedomGraphicsProbe.markBootSucceeded(this);
+            org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
+        }
+        if (frameNum >= 60) {
+            org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
+        }
+    }
+
+    public void onShaderStatusChanged(final String status) {
+        org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (freedomMenu != null) freedomMenu.onShaderStatusChanged(status);
+            }
+        });
+    }
+
+    public void setPerformanceBoostFromRust(final boolean enabled, final int flags) {
+        org.freedomsmp.client.FreedomFloatingMenu.savePerfBoostPref(this, enabled, flags);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (freedomMenu != null) freedomMenu.syncPerfBoostState(enabled, flags);
+            }
+        });
+    }
+
+    public void onShaderReverted() {
+        org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (freedomMenu != null) freedomMenu.onShaderStatusChanged("OFF (Vanilla 75+ FPS)");
+            }
+        });
+    }
+
+    public void onFreedomVoiceAuth(String username, String code, String host, int port) {
+        if (freedomMenu != null) {
+            freedomMenu.onAutoVoiceAuth(username, code, host, port);
+        }
+    }
+
+    public void onFreedomServerJoined(String username) {
+        if (freedomMenu != null) {
+            freedomMenu.onServerJoined(username);
+        }
+    }
+
+    public void onFreedomServerActivity(String username, String serverName, String serverAddress) {
+        org.freedomsmp.client.FreedomSecurityManager.reportServerActivityAsync(
+                this, username, serverName, serverAddress);
+    }
+
+    public void showFreedomToast(final String msg) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                android.widget.Toast.makeText(HorizonActivity.this, msg, android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    public void setFloatingOrbEnabled(final boolean enabled) {
+        org.freedomsmp.client.FreedomFloatingMenu.setOrbEnabledPref(this, enabled);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (freedomMenu != null) {
+                    freedomMenu.setOrbEnabled(enabled);
+                }
+            }
+        });
+    }
+
+    public void resetAutoGraphics() {
+        org.freedomsmp.client.FreedomGraphicsProbe.resetAutoGraphics(this);
+    }
+
+    private void loadGame() {
+        if (loaded) {
+            return;
+        }
+        loaded = true;
+        java.io.File build = NativeMods.chosen(this, versionName());
+        if (build != null) {
+            try {
+                android.system.Os.setenv("HORIZON_GAME_LIBRARY", build.getPath(), true);
+                System.load(build.getPath());
+                nativeLibrary = build;
+                return;
+            } catch (Throwable e) {
+                NativeMods.setAside(
+                        this,
+                        "The native-mod build could not be loaded ("
+                                + e.getClass().getSimpleName()
+                                + "); starting without native mods.");
+            }
+        }
+        try {
+            android.system.Os.unsetenv("HORIZON_GAME_LIBRARY");
+        } catch (android.system.ErrnoException ignored) {
+        }
+        System.loadLibrary("horizon_android");
+    }
+
+    public String versionName() {
+        try {
+            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return v != null ? v : "";
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+            return "";
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public boolean releaseBuild() {
+        try {
+            android.content.pm.Signature[] sigs =
+                    getPackageManager()
+                            .getPackageInfo(
+                                    getPackageName(),
+                                    android.content.pm.PackageManager.GET_SIGNATURES)
+                            .signatures;
+            if (sigs == null || sigs.length == 0) {
+                return false;
+            }
+            byte[] digest =
+                    java.security.MessageDigest.getInstance("SHA-256")
+                            .digest(sigs[0].toByteArray());
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b & 0xff));
+            }
+            return RELEASE_SIGNER.equals(hex.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void firstFrame() {
+        org.freedomsmp.client.FreedomCrashReporter.markFirstFrameReached(this);
+        NativeMods.started(this);
+        askModPermissions();
+        try {
+            boolean pbOn = org.freedomsmp.client.FreedomFloatingMenu.isPerfBoostEnabledPref(this);
+            int pbFlags = org.freedomsmp.client.FreedomFloatingMenu.getPerfBoostFlagsPref(this);
+            nativeSetPerformanceBoost(pbOn, pbFlags);
+            boolean tunerOn = org.freedomsmp.client.FreedomFloatingMenu.isAutoFpsTunerEnabledPref(this);
+            nativeSetAutoFpsTuner(tunerOn);
+        } catch (Throwable ignored) {}
+    }
+
+    private void askModPermissions() {
+        if (nativeLibrary == null) {
+            return;
+        }
+        final java.util.Map<String, java.util.List<String>> wanted = NativeMods.permissions(nativeLibrary);
+        if (wanted == null || wanted.isEmpty() || NativeMods.permissionsDeclined(nativeLibrary)) {
+            return;
+        }
+        java.util.ArrayList<String> permList = new java.util.ArrayList<>();
+        for (String key : wanted.keySet()) {
+            if ("microphone".equalsIgnoreCase(key)) {
+                permList.add(android.Manifest.permission.RECORD_AUDIO);
+            }
+        }
+        if (permList.isEmpty()) {
+            return;
+        }
+        final String[] permissions = permList.toArray(new String[0]);
+        runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        java.util.ArrayList<String> missing = new java.util.ArrayList<>();
+                        for (String p : permissions) {
+                            if (checkSelfPermission(p)
+                                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                missing.add(p);
+                            }
+                        }
+                        if (!missing.isEmpty()) {
+                            requestPermissions(
+                                    missing.toArray(new String[0]), REQUEST_MOD_PERMISSIONS);
+                        }
+                    }
+                });
+    }
+
+    public void restart() {
+        runOnUiThread(
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        android.content.Intent launch =
+                                getPackageManager().getLaunchIntentForPackage(getPackageName());
+                        if (launch == null) {
+                            launch =
+                                    new android.content.Intent(
+                                            HorizonActivity.this, HorizonActivity.class);
+                        }
+                        launch.addFlags(
+                                android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                        startActivity(launch);
+                        Runtime.getRuntime().exit(0);
+                    }
+                });
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (freedomMenu != null) {
+            freedomMenu.onResume();
+        }
+        applyImmersiveFullscreen();
+        applyHighRefreshRate(this, 0);
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && freedomMenu != null) {
+            freedomMenu.ensureAttached();
+        }
+        if (hasFocus) {
+            applyImmersiveFullscreen();
+            applyHighRefreshRate(this, 0);
+            scheduleFullscreenSync();
+        }
+    }
+
+    public static void applyHighRefreshRate(final android.app.Activity activity, final int preferredHz) {
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    android.view.Window window = activity.getWindow();
+                    if (window == null) return;
+                    android.view.Display display = window.getWindowManager().getDefaultDisplay();
+                    if (display == null) return;
+                    int effectivePreferredHz = preferredHz;
+                    if (effectivePreferredHz <= 0
+                            && (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
+                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity))) {
+                        effectivePreferredHz = 60;
+                    }
+                    android.view.Display.Mode current = display.getMode();
+                    android.view.Display.Mode[] modes = display.getSupportedModes();
+                    android.view.Display.Mode best = current;
+                    for (android.view.Display.Mode m : modes) {
+                        if (current != null && (m.getPhysicalWidth() != current.getPhysicalWidth()
+                                || m.getPhysicalHeight() != current.getPhysicalHeight())) {
+                            continue;
+                        }
+                        if (effectivePreferredHz > 0 && Math.abs(m.getRefreshRate() - effectivePreferredHz) < 1.5f) {
+                            best = m;
+                            break;
+                        }
+                        if (effectivePreferredHz <= 0 && (best == null || m.getRefreshRate() > best.getRefreshRate())) {
+                            best = m;
+                        }
+                    }
+                    android.view.WindowManager.LayoutParams lp = window.getAttributes();
+                    float targetRate = 0.0f;
+                    int targetModeId = -1;
+                    if (best != null) {
+                        targetModeId = best.getModeId();
+                        targetRate = best.getRefreshRate();
+                    } else if (preferredHz > 0) {
+                        targetRate = (float) preferredHz;
+                    }
+                    // Only mutate the window when the target actually differs;
+                    // repeated setAttributes fights SurfaceFlinger (120<->60 Hz).
+                    boolean modeAlreadySet = current != null && best != null
+                            && current.getModeId() == best.getModeId()
+                            && Math.abs(current.getRefreshRate() - targetRate) < 0.5f
+                            && lp.preferredDisplayModeId == targetModeId
+                            && Math.abs(lp.preferredRefreshRate - targetRate) < 0.5f;
+                    if (!modeAlreadySet && targetRate > 0.0f) {
+                        if (targetModeId >= 0) lp.preferredDisplayModeId = targetModeId;
+                        lp.preferredRefreshRate = targetRate;
+                        window.setAttributes(lp);
+                    }
+
+                    if (android.os.Build.VERSION.SDK_INT >= 30
+                            && targetRate > 0.0f
+                            && Math.abs(sLastFrameRate - targetRate) >= 0.5f) {
+                        sLastFrameRate = targetRate;
+                        try {
+                            android.view.View decor = window.getDecorView();
+                            if (decor instanceof android.view.ViewGroup) {
+                                android.view.ViewGroup vg = (android.view.ViewGroup) decor;
+                                for (int i = 0; i < vg.getChildCount(); i++) {
+                                    android.view.View child = vg.getChildAt(i);
+                                    if (child instanceof android.view.SurfaceView) {
+                                        android.view.Surface s = ((android.view.SurfaceView) child).getHolder().getSurface();
+                                        if (s != null && s.isValid()) {
+                                            s.setFrameRate(targetRate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != 4101 && request != 4102 && request != 4103) return;
+        try {
+            android.net.Uri uri = (data == null) ? null : data.getData();
+            if (result == -1 && uri != null && request == 4102) {
+                try {
+                    final int takeFlags = data.getFlags()
+                            & (android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                             | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    getContentResolver().takePersistableUriPermission(
+                            uri,
+                            takeFlags != 0 ? takeFlags : android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored) {}
+            }
+            nativeDocumentResult(request, result, uri == null ? null : uri.toString());
+        } catch (Throwable err) {
+            android.util.Log.e("HorizonActivity", "onActivityResult failed", err);
+            try {
+                nativeDocumentResult(request, 0, null);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    public static String copyFolderTree(android.content.Context context, String treeUriString, String destDirPath) {
+        sCancelFolderCopy = false;
+        sCopyFilesDone = 0;
+        sCopyFilesTotal = 0;
+        sCopyCurrentFile = "Scanning folder...";
+        try {
+            if (context == null || treeUriString == null || destDirPath == null) {
+                return "ERROR: Invalid folder import arguments";
+            }
+            android.net.Uri treeUri = android.net.Uri.parse(treeUriString);
+            String treeDocId;
+            try {
+                treeDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
+            } catch (Throwable e) {
+                treeDocId = android.provider.DocumentsContract.getDocumentId(treeUri);
+            }
+            if (treeDocId == null || treeDocId.isEmpty()) {
+                return "ERROR: Could not resolve selected folder ID";
+            }
+
+            String folderName = null;
+            try {
+                android.net.Uri docUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
+                try (android.database.Cursor c = context.getContentResolver().query(
+                        docUri,
+                        new String[]{android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                        null, null, null)) {
+                    if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                        String name = c.getString(0);
+                        if (name != null && !name.trim().isEmpty()) {
+                            folderName = name.trim();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            if (folderName == null || folderName.isEmpty()) {
+                String fallback = treeDocId;
+                int slash = Math.max(fallback.lastIndexOf('/'), fallback.lastIndexOf(':'));
+                if (slash >= 0 && slash + 1 < fallback.length()) {
+                    fallback = fallback.substring(slash + 1).trim();
+                }
+                folderName = fallback.isEmpty() ? "imported_world" : fallback;
+            }
+
+            folderName = folderName.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", "_").trim();
+            if (folderName.isEmpty() || ".".equals(folderName) || "..".equals(folderName)) {
+                folderName = "imported_world";
+            }
+
+            java.io.File baseDir = new java.io.File(destDirPath);
+            if (!baseDir.exists()) {
+                baseDir.mkdirs();
+            }
+            java.io.File destFolder = new java.io.File(baseDir, folderName);
+            int suffix = 1;
+            while (destFolder.exists()) {
+                destFolder = new java.io.File(baseDir, folderName + " (" + suffix + ")");
+                suffix++;
+            }
+            if (!destFolder.mkdirs() && !destFolder.exists()) {
+                return "ERROR: Failed to create destination folder " + destFolder.getName();
+            }
+
+            int[] totalCounter = new int[]{0};
+            countFolderFiles(context.getContentResolver(), treeUri, treeDocId, 0, totalCounter);
+            sCopyFilesTotal = Math.max(totalCounter[0], 1);
+
+            int[] fileCount = new int[]{0};
+            copyFolderChildren(context.getContentResolver(), treeUri, treeDocId, destFolder, 0, fileCount);
+            if (sCancelFolderCopy) {
+                deleteRecursive(destFolder);
+                return "ERROR: Import cancelled";
+            }
+            if (fileCount[0] == 0) {
+                deleteRecursive(destFolder);
+                return "ERROR: Selected folder was empty or required direct SAF stream";
+            }
+            return destFolder.getName();
+        } catch (Throwable err) {
+            android.util.Log.e("HorizonActivity", "copyFolderTree failed", err);
+            String msg = err.getMessage();
+            return "ERROR: " + (msg != null && !msg.isEmpty() ? msg : err.getClass().getSimpleName());
+        }
+    }
+
+    private static void deleteRecursive(java.io.File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            java.io.File[] children = f.listFiles();
+            if (children != null) {
+                for (java.io.File c : children) {
+                    deleteRecursive(c);
+                }
+            }
+        }
+        try { f.delete(); } catch (Throwable ignored) {}
+    }
+
+    private static void countFolderFiles(android.content.ContentResolver resolver,
+            android.net.Uri treeUri, String parentDocId, int depth, int[] count) {
+        if (sCancelFolderCopy || resolver == null || treeUri == null || parentDocId == null) return;
+        if (depth > 20 || count[0] > 20000) return;
+        android.net.Uri childrenUri;
+        try {
+            childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        } catch (Throwable e) {
+            return;
+        }
+        String[] projection = new String[] {
+            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        java.util.ArrayList<String> subDirs = new java.util.ArrayList<>();
+        try (android.database.Cursor c = resolver.query(childrenUri, projection, null, null, null)) {
+            if (c != null) {
+                while (!sCancelFolderCopy && c.moveToNext()) {
+                    String childId = c.isNull(0) ? null : c.getString(0);
+                    String mime = c.isNull(1) ? "" : c.getString(1);
+                    if (childId == null) continue;
+                    if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                        subDirs.add(childId);
+                    } else {
+                        count[0]++;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        for (String subId : subDirs) {
+            if (sCancelFolderCopy) return;
+            countFolderFiles(resolver, treeUri, subId, depth + 1, count);
+        }
+    }
+
+    private static void copyFolderChildren(android.content.ContentResolver resolver,
+            android.net.Uri treeUri, String parentDocId, java.io.File destDir) {
+        copyFolderChildren(resolver, treeUri, parentDocId, destDir, 0, new int[]{0});
+    }
+
+    private static void copyFolderChildren(android.content.ContentResolver resolver,
+            android.net.Uri treeUri, String parentDocId, java.io.File destDir, int depth, int[] fileCount) {
+        if (sCancelFolderCopy || resolver == null || treeUri == null || parentDocId == null || destDir == null) return;
+        if (depth > 20 || fileCount[0] > 20000) return;
+        if (!destDir.exists()) {
+            destDir.mkdirs();
+        }
+        android.net.Uri childrenUri;
+        try {
+            childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        } catch (Throwable e) {
+            android.util.Log.w("HorizonActivity", "Failed to build children URI for " + parentDocId, e);
+            return;
+        }
+        String[] projection = new String[] {
+            android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        java.util.ArrayList<String[]> entries = new java.util.ArrayList<>();
+        try (android.database.Cursor c = resolver.query(childrenUri, projection, null, null, null)) {
+            if (c != null) {
+                while (!sCancelFolderCopy && c.moveToNext()) {
+                    try {
+                        String childDocId = c.isNull(0) ? null : c.getString(0);
+                        String childName = c.isNull(1) ? null : c.getString(1);
+                        String mimeType = c.isNull(2) ? null : c.getString(2);
+                        if (childDocId != null && childName != null && !childName.isEmpty()) {
+                            entries.add(new String[]{childDocId, childName, mimeType != null ? mimeType : ""});
+                        }
+                    } catch (Throwable rowErr) {
+                        android.util.Log.w("HorizonActivity", "Skipped malformed cursor row", rowErr);
+                    }
+                }
+            }
+        } catch (Throwable queryErr) {
+            android.util.Log.w("HorizonActivity", "Failed querying children for " + parentDocId, queryErr);
+            return;
+        }
+
+        byte[] buffer = new byte[65536];
+        for (String[] entry : entries) {
+            if (sCancelFolderCopy) return;
+            String childDocId = entry[0];
+            String rawName = entry[1];
+            String mimeType = entry[2];
+            String childName = rawName.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", "_").trim();
+            if (childName.isEmpty() || ".".equals(childName) || "..".equals(childName)) {
+                continue;
+            }
+            boolean isDir = android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mimeType);
+            if (isDir) {
+                try {
+                    java.io.File subDir = new java.io.File(destDir, childName);
+                    if (!subDir.exists()) subDir.mkdirs();
+                    copyFolderChildren(resolver, treeUri, childDocId, subDir, depth + 1, fileCount);
+                } catch (Throwable dirErr) {
+                    android.util.Log.w("HorizonActivity", "Failed copying subfolder " + childName, dirErr);
+                }
+            } else {
+                if (++fileCount[0] > 20000) break;
+                sCopyCurrentFile = childName;
+                java.io.File targetFile = new java.io.File(destDir, childName);
+                try {
+                    android.net.Uri childUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId);
+                    try (java.io.InputStream in = resolver.openInputStream(childUri)) {
+                        if (in != null) {
+                            try (java.io.FileOutputStream out = new java.io.FileOutputStream(targetFile)) {
+                                int read;
+                                while (!sCancelFolderCopy && (read = in.read(buffer)) != -1) {
+                                    out.write(buffer, 0, read);
+                                }
+                                out.flush();
+                            }
+                        } else if ("session.lock".equalsIgnoreCase(childName) && !targetFile.exists()) {
+                            new java.io.FileOutputStream(targetFile).close();
+                        }
+                    }
+                } catch (Throwable fileErr) {
+                    android.util.Log.w("HorizonActivity", "Skipped unreadable file " + childName, fileErr);
+                }
+                sCopyFilesDone = fileCount[0];
+            }
+        }
+    }
+
+    public static void installApk(android.content.Context context, String apkFilePath) {
+        if (context == null || apkFilePath == null || apkFilePath.trim().isEmpty()) return;
+        final java.io.File file = new java.io.File(apkFilePath);
+        if (!file.exists() || !file.isFile() || file.length() <= 0L) return;
+
+        final android.content.Context appCtx = context.getApplicationContext();
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                    && !appCtx.getPackageManager().canRequestPackageInstalls()) {
+                android.content.Intent permIntent = new android.content.Intent(
+                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        android.net.Uri.parse("package:" + appCtx.getPackageName()));
+                permIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                appCtx.startActivity(permIntent);
+                return;
+            }
+        } catch (Throwable permErr) {
+            android.util.Log.w("HorizonActivity", "Unknown sources permission check failed", permErr);
+        }
+
+        final Runnable commitTask = new Runnable() {
+            @Override
+            public void run() {
+                android.content.pm.PackageInstaller.Session session = null;
+                try {
+                    android.content.pm.PackageInstaller installer =
+                            appCtx.getPackageManager().getPackageInstaller();
+                    android.content.pm.PackageInstaller.SessionParams params =
+                            new android.content.pm.PackageInstaller.SessionParams(
+                                    android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                    params.setSize(file.length());
+                    params.setAppPackageName(appCtx.getPackageName());
+                    int sessionId = installer.createSession(params);
+                    session = installer.openSession(sessionId);
+
+                    try (java.io.InputStream in = new java.io.FileInputStream(file);
+                         java.io.OutputStream out = session.openWrite("freedom_update.apk", 0L, file.length())) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                        out.flush();
+                        session.fsync(out);
+                    }
+
+                    android.content.Intent callbackIntent = new android.content.Intent(
+                            appCtx, org.freedomsmp.client.FreedomApkInstallReceiver.class);
+                    int piFlags = android.app.PendingIntent.FLAG_UPDATE_CURRENT;
+                    if (android.os.Build.VERSION.SDK_INT >= 31) {
+                        piFlags |= android.app.PendingIntent.FLAG_MUTABLE;
+                    }
+                    android.app.PendingIntent pendingIntent = android.app.PendingIntent.getBroadcast(
+                            appCtx, sessionId, callbackIntent, piFlags);
+                    session.commit(pendingIntent.getIntentSender());
+                    session.close();
+                    session = null;
+                } catch (Throwable error) {
+                    android.util.Log.e("HorizonActivity", "PackageInstaller session failed", error);
+                    if (session != null) {
+                        try { session.abandon(); } catch (Throwable ignored) {}
+                        try { session.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        };
+
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            Thread t = new Thread(commitTask, "freedom-apk-installer");
+            t.setDaemon(true);
+            t.start();
+        } else {
+            commitTask.run();
+        }
+    }
+}

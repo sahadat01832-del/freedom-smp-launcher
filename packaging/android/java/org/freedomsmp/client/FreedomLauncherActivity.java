@@ -1,0 +1,1009 @@
+package org.freedomsmp.client;
+
+import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.widget.FrameLayout;
+import android.text.InputFilter;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.view.KeyEvent;
+import android.view.inputmethod.EditorInfo;
+import dev.horizon.android.BuildConfig;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.regex.Pattern;
+
+/**
+ * Main-process supervisor & crash-isolated launcher trampoline for Freedom SMP.
+ * Runs outside `:game` so native Vulkan/OpenGL driver crashes never kill the launcher.
+ * Handles:
+ *  - 2-Tier Fallback Remote Config (Primary 3s -> GitHub Pages Backup 5s -> SharedPreferences cache)
+ *  - Remote Controls: forced min_supported_version_code update, maintenance banner, announcements,
+ *    dynamic server IP / auto-add servers, and voice relay host/port overrides
+ *  - 5-Tier Auto-Graphics probing & 10-Frame Boot-Guard Sentinel
+ *  - Tier 5 Hardware Notice with 1-tap "Copy Debug Log"
+ *  - 1-Tap Offline Username setup (3-16 chars, A-Z/0-9/_) on first launch
+ *  - Seeding bundled starter skins into the Skins wardrobe on first launch
+ */
+public final class FreedomLauncherActivity extends Activity {
+    private static final String PREFS = "freedom_account_prefs";
+    private static final String KEY_USERNAME = "offline_username";
+    private static final String KEY_SKINS_SEEDED = "starter_skins_seeded_v1";
+    private static final String KEY_SHADERS_EXTRACTED = "preinstalled_shaders_extracted_v4";
+    private static final Pattern VALID_USER = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
+
+    private FreedomGraphicsProbe.ProbeResult currentProbe;
+    private FreedomRemoteConfig.Config remoteConfig;
+    private boolean bypassMaintenanceOffline = false;
+    private boolean splashAnimDone = false;
+    private boolean configLoaded = false;
+    private View splashRootView;
+    private boolean securityLockedScreen = false;
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (securityLockedScreen) {
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        FreedomCrashReporter.install(this);
+        if (FreedomCrashReporter.hasPendingCrashToShow(this)) {
+            showLastCrashDialogUi(FreedomCrashReporter.readLastCrash(this));
+            return;
+        }
+        continueNormalStartup();
+    }
+
+    private void continueNormalStartup() {
+        seedStarterSkinsOnce();
+        extractPreinstalledShadersOnce();
+        String crashedShader = FreedomGraphicsProbe.consumeCrashedShader(this);
+        if (crashedShader != null) {
+            Toast.makeText(this, "Switched to Universal GPU Mode for smooth graphics", Toast.LENGTH_SHORT).show();
+        }
+
+        currentProbe = FreedomGraphicsProbe.resolve(this);
+        if (currentProbe.tier == FreedomGraphicsProbe.TIER_5_UNSUPPORTED) {
+            showHardwareNoticeUi(currentProbe);
+            return;
+        }
+
+        showLoadingUi("Connecting to Freedom SMP...");
+        fetchRemoteConfigAndProceed();
+    }
+
+    private void showLastCrashDialogUi(final String crashText) {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0B1120);
+        int pad = dp(18);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("Last Crash Details (Copy)");
+        title.setTextColor(0xFFF87171);
+        title.setTextSize(19f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Freedom SMP captured the exact crash report from your previous launch. Copy and share this log so it can be fixed immediately.");
+        sub.setTextColor(0xFFCBD5E1);
+        sub.setTextSize(12.5f);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(4);
+        subLp.bottomMargin = dp(10);
+        root.addView(sub, subLp);
+
+        ScrollView scroll = new ScrollView(this);
+        GradientDrawable boxBg = new GradientDrawable();
+        boxBg.setColor(0xFF111827);
+        boxBg.setCornerRadius(dp(10));
+        boxBg.setStroke(dp(1), 0xFF334155);
+        scroll.setBackground(boxBg);
+        scroll.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        TextView logTv = new TextView(this);
+        logTv.setText(crashText != null && !crashText.isEmpty() ? crashText : "(Empty crash report)");
+        logTv.setTextColor(0xFFE2E8F0);
+        logTv.setTextSize(11f);
+        logTv.setTypeface(Typeface.MONOSPACE);
+        logTv.setTextIsSelectable(true);
+        scroll.addView(logTv);
+
+        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        scrollLp.bottomMargin = dp(12);
+        root.addView(scroll, scrollLp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button copyBtn = new Button(this);
+        copyBtn.setText("Copy Crash Log");
+        copyBtn.setAllCaps(false);
+        copyBtn.setTextColor(Color.WHITE);
+        GradientDrawable copyBg = new GradientDrawable();
+        copyBg.setColor(0xFF2563EB);
+        copyBg.setCornerRadius(dp(10));
+        copyBtn.setBackground(copyBg);
+        copyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Freedom SMP Crash Log", crashText));
+                        Toast.makeText(FreedomLauncherActivity.this, "Crash log copied to clipboard", Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+        LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        copyLp.rightMargin = dp(10);
+        btnRow.addView(copyBtn, copyLp);
+
+        Button contBtn = new Button(this);
+        contBtn.setText("Dismiss & Launch");
+        contBtn.setAllCaps(false);
+        contBtn.setTextColor(Color.WHITE);
+        GradientDrawable contBg = new GradientDrawable();
+        contBg.setColor(0xFF16A34A);
+        contBg.setCornerRadius(dp(10));
+        contBtn.setBackground(contBg);
+        contBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                FreedomCrashReporter.acknowledgeCrash(FreedomLauncherActivity.this);
+                continueNormalStartup();
+            }
+        });
+        LinearLayout.LayoutParams contLp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        btnRow.addView(contBtn, contLp);
+
+        root.addView(btnRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        setContentView(root);
+    }
+
+    private void fetchRemoteConfigAndProceed() {
+        FreedomRemoteConfig.fetchAsync(this, new FreedomRemoteConfig.Callback() {
+            @Override
+            public void onLoaded(FreedomRemoteConfig.Config config) {
+                if (isFinishing() || isDestroyed()) return;
+                remoteConfig = config;
+                configLoaded = true;
+                if (splashAnimDone) {
+                    handleRemoteConfigReady();
+                }
+            }
+        });
+    }
+
+    private void handleRemoteConfigReady() {
+        if (remoteConfig != null && remoteConfig.isForcedUpdateRequired(BuildConfig.VERSION_CODE)) {
+            showForcedUpdateUi(remoteConfig);
+            return;
+        }
+
+        if (remoteConfig != null && remoteConfig.maintenance && !bypassMaintenanceOffline) {
+            showMaintenanceUi(remoteConfig);
+            return;
+        }
+
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String username = sp.getString(KEY_USERNAME, "");
+        if (!VALID_USER.matcher(username).matches()) {
+            showFirstLaunchUsernameUi(currentProbe, remoteConfig);
+            return;
+        }
+
+        verifyLeaseAndLaunch(currentProbe, username, remoteConfig);
+    }
+
+    private void verifyLeaseAndLaunch(
+            final FreedomGraphicsProbe.ProbeResult probe,
+            final String username,
+            final FreedomRemoteConfig.Config cfg) {
+        FreedomSecurityManager.checkInAtLaunchAsync(
+                this,
+                username,
+                cfg,
+                new FreedomSecurityManager.CheckinCallback() {
+                    @Override
+                    public void onDecision(FreedomSecurityManager.LeaseDecision decision) {
+                        if (isFinishing() || isDestroyed()) return;
+                        switch (decision.type) {
+                            case LAUNCHER_DISABLED:
+                                showLauncherDisabledUi(decision.banReason, decision.appealContact);
+                                break;
+                            case FORCE_UPDATE:
+                                if (cfg != null) {
+                                    showForcedUpdateUi(cfg);
+                                } else {
+                                    securityLockedScreen = true;
+                                    showLauncherDisabledUi(
+                                            "Your launcher version is outdated. Please download the latest APK.",
+                                            decision.apkDownloadUrl);
+                                }
+                                break;
+                            case REQUIRE_INTERNET_VERIFY:
+                                showRequireInternetUi(probe, username, cfg);
+                                break;
+                            case UPDATE_BANNER_AVAILABLE:
+                                Toast.makeText(
+                                        FreedomLauncherActivity.this,
+                                        "New Update Available (build " + decision.latestVersionCode + ")! Visit Freedom SMP Releases.",
+                                        Toast.LENGTH_LONG).show();
+                                launchGameProcess(probe, username, cfg);
+                                break;
+                            case ALLOW_SMOOTH_PLAY:
+                            default:
+                                launchGameProcess(probe, username, cfg);
+                                break;
+                        }
+                    }
+                });
+    }
+
+    private void showRequireInternetUi(
+            final FreedomGraphicsProbe.ProbeResult probe,
+            final String username,
+            final FreedomRemoteConfig.Config cfg) {
+        securityLockedScreen = false;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setBackgroundColor(0xFF070B14);
+        int pad = dp(24);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("Verification Needed");
+        title.setTextColor(0xFF38BDF8);
+        title.setTextSize(20f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        TextView msg = new TextView(this);
+        msg.setText("Please connect to the internet to verify your Freedom SMP Launcher");
+        msg.setTextColor(0xFFE2E8F0);
+        msg.setTextSize(14f);
+        msg.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = dp(10);
+        mLp.bottomMargin = dp(20);
+        root.addView(msg, mLp);
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Retry");
+        retryBtn.setAllCaps(false);
+        retryBtn.setTextColor(0xFF070B14);
+        retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF38BDF8);
+        bg.setCornerRadius(dp(12));
+        retryBtn.setBackground(bg);
+        retryBtn.setPadding(dp(28), dp(12), dp(28), dp(12));
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showLoadingUi("Verifying Freedom SMP Launcher...");
+                verifyLeaseAndLaunch(probe, username, cfg);
+            }
+        });
+        root.addView(retryBtn);
+        setContentView(root);
+    }
+
+    private void showLauncherDisabledUi(final String reason, final String appealContact) {
+        securityLockedScreen = true;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setBackgroundColor(0xFF0B0F1A);
+        int pad = dp(24);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("Freedom SMP Launcher Disabled");
+        title.setTextColor(0xFFF87171);
+        title.setTextSize(20f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        root.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("Reason: " + (reason != null && !reason.isEmpty() ? reason : "Disabled by administrator")
+                + "\n\nAppeal Contact: " + (appealContact != null && !appealContact.isEmpty() ? appealContact : "Freedom SMP Discord"));
+        body.setTextColor(0xFFE2E8F0);
+        body.setTextSize(14f);
+        body.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(12);
+        root.addView(body, bLp);
+
+        setContentView(root);
+    }
+
+    private void launchGameProcess(
+            FreedomGraphicsProbe.ProbeResult probe,
+            String username,
+            FreedomRemoteConfig.Config cfg) {
+        if (probe.justDowngraded) {
+            Toast.makeText(this, "Optimizing graphics for your phone...", Toast.LENGTH_LONG).show();
+        } else if (cfg != null && cfg.announcement != null && !cfg.announcement.isEmpty()) {
+            Toast.makeText(this, cfg.announcement, Toast.LENGTH_LONG).show();
+        }
+        FreedomGraphicsProbe.markBootPending(this, probe.tier);
+
+        Intent intent = new Intent();
+        intent.setClassName(this, "dev.horizon.android.HorizonActivity");
+        intent.putExtra("freedom_tier", probe.tier);
+        intent.putExtra("freedom_preset", probe.defaultPreset);
+        intent.putExtra("freedom_username", username);
+        intent.putExtra("freedom_gpu", probe.gpuRenderer);
+        intent.putExtra("freedom_ram_mb", probe.totalRamMb);
+        if (cfg != null) {
+            intent.putExtra("freedom_remote_server_name", cfg.primaryServerName());
+            intent.putExtra("freedom_remote_server_addr", cfg.primaryServerAddress());
+            intent.putExtra("freedom_remote_servers_json", cfg.rawServersJson);
+            intent.putExtra("freedom_voice_host", cfg.voiceHost);
+            intent.putExtra("freedom_voice_port", cfg.voicePort);
+            intent.putExtra("freedom_config_source", cfg.source);
+            intent.putExtra("freedom_maintenance_offline", bypassMaintenanceOffline);
+        }
+        startActivity(intent);
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+        finish();
+    }
+
+    private void showLoadingUi(String statusText) {
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF070B14);
+        splashRootView = root;
+
+        // Subtle radial cyan/gold ambient glow backdrop
+        View glow = new View(this);
+        GradientDrawable glowBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0x3338BDF8, 0x22F59E0B, 0x00070B14});
+        glowBg.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        glowBg.setGradientRadius(dp(260));
+        glow.setBackground(glowBg);
+        root.addView(glow, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+        int pad = dp(24);
+        center.setPadding(pad, pad, pad, pad);
+
+        // Shield Crest Container with diagonal light sweep overlay
+        FrameLayout crestBox = new FrameLayout(this);
+        crestBox.setClipChildren(true);
+        crestBox.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
+        ImageView logo = new ImageView(this);
+        int logoRes = getResources().getIdentifier("freedom_emblem", "drawable", getPackageName());
+        if (logoRes == 0) logoRes = getResources().getIdentifier("launcher_icon", "drawable", getPackageName());
+        if (logoRes != 0) logo.setImageResource(logoRes);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        crestBox.addView(logo, new FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER));
+
+        final View sweep = new View(this);
+        GradientDrawable sweepBg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0x00FBBF24, 0x88FBBF24, 0x6638BDF8, 0x0038BDF8});
+        sweep.setBackground(sweepBg);
+        sweep.setRotation(25f);
+        sweep.setTranslationX(-dp(130));
+        sweep.setAlpha(0f);
+        crestBox.addView(sweep, new FrameLayout.LayoutParams(dp(34), dp(140), Gravity.CENTER));
+
+        LinearLayout.LayoutParams crestLp = new LinearLayout.LayoutParams(dp(104), dp(104));
+        crestLp.bottomMargin = dp(14);
+        center.addView(crestBox, crestLp);
+
+        // Bold FREEDOM SMP Title + v1.0.1 subtitle
+        final TextView title = new TextView(this);
+        title.setText("FREEDOM SMP");
+        title.setTextColor(0xFFFBBF24);
+        title.setTextSize(24);
+        title.setLetterSpacing(0.14f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setAlpha(0f);
+        title.setTranslationY(dp(8));
+        center.addView(title);
+
+        final TextView sub = new TextView(this);
+        sub.setText(statusText + "  •  v" + BuildConfig.VERSION_NAME);
+        sub.setTextColor(0xFF38BDF8);
+        sub.setTextSize(12);
+        sub.setTypeface(Typeface.MONOSPACE);
+        sub.setAlpha(0f);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(4);
+        center.addView(sub, subLp);
+
+        // Animated 3-bar equalizer pulse below emblem
+        LinearLayout eqRow = new LinearLayout(this);
+        eqRow.setOrientation(LinearLayout.HORIZONTAL);
+        eqRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams eqLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(22));
+        eqLp.topMargin = dp(16);
+        int[] barColors = {0xFF38BDF8, 0xFFFBBF24, 0xFF10B981};
+        for (int i = 0; i < 3; i++) {
+            final View bar = new View(this);
+            GradientDrawable bBg = new GradientDrawable();
+            bBg.setColor(barColors[i]);
+            bBg.setCornerRadius(dp(3));
+            bar.setBackground(bBg);
+            LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(5), dp(18));
+            bLp.leftMargin = dp(4);
+            bLp.rightMargin = dp(4);
+            eqRow.addView(bar, bLp);
+
+            ObjectAnimator pulse = ObjectAnimator.ofFloat(bar, "scaleY", 0.35f, 1.0f, 0.35f);
+            pulse.setDuration(560);
+            pulse.setStartDelay(i * 120L);
+            pulse.setRepeatCount(ValueAnimator.INFINITE);
+            pulse.start();
+        }
+        center.addView(eqRow, eqLp);
+
+        root.addView(center, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
+
+        // 1) Shield Crest scales 0.80 -> 1.0 (OvershootInterpolator) + fade-in 0 -> 1 (450ms)
+        crestBox.setScaleX(0.80f);
+        crestBox.setScaleY(0.80f);
+        crestBox.setAlpha(0f);
+        crestBox.animate()
+                .scaleX(1.0f).scaleY(1.0f).alpha(1.0f)
+                .setDuration(450)
+                .setInterpolator(new OvershootInterpolator(1.35f))
+                .start();
+
+        // 2) Diagonal gold/cyan light sweep across emblem (350ms -> 850ms)
+        sweep.animate()
+                .alpha(0.85f)
+                .translationX(dp(130))
+                .setStartDelay(320)
+                .setDuration(520)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(new Runnable() {
+                    @Override public void run() { sweep.setAlpha(0f); }
+                })
+                .start();
+
+        // 3) Bold FREEDOM SMP title + subtitle fade in smoothly
+        title.animate()
+                .alpha(1f).translationY(0f)
+                .setStartDelay(280)
+                .setDuration(380)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+        sub.animate()
+                .alpha(0.92f)
+                .setStartDelay(420)
+                .setDuration(320)
+                .start();
+
+        // 4) Complete 1.2s animation gate then crossfade (250ms) into Launcher Play screen
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || isDestroyed()) return;
+                splashAnimDone = true;
+                if (configLoaded) {
+                    if (splashRootView != null) {
+                        splashRootView.animate().alpha(0f).setDuration(250).withEndAction(new Runnable() {
+                            @Override public void run() { handleRemoteConfigReady(); }
+                        }).start();
+                    } else {
+                        handleRemoteConfigReady();
+                    }
+                }
+            }
+        }, 1200);
+    }
+
+    private void showForcedUpdateUi(final FreedomRemoteConfig.Config cfg) {
+        securityLockedScreen = true;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF070B14);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(24), dp(24), dp(24), dp(24));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFF0F172A);
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), 0xCCF5B82E);
+        card.setBackground(cardBg);
+
+        ImageView logo = new ImageView(this);
+        int logoRes = getResources().getIdentifier("launcher_icon", "drawable", getPackageName());
+        if (logoRes != 0) logo.setImageResource(logoRes);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        logoLp.bottomMargin = dp(12);
+        card.addView(logo, logoLp);
+
+        TextView title = new TextView(this);
+        title.setText("Update Required • Freedom SMP v" + cfg.latestVersionName);
+        title.setTextColor(0xFFF59E0B);
+        title.setTextSize(19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("Your launcher version (v" + BuildConfig.VERSION_NAME
+                + ", build " + BuildConfig.VERSION_CODE + ") is outdated.\n"
+                + "Minimum required build: " + cfg.minSupportedVersionCode + ".\n\n"
+                + cfg.updateChangelog);
+        body.setTextColor(0xFFD6E0F0);
+        body.setTextSize(13);
+        body.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(10);
+        bLp.bottomMargin = dp(18);
+        card.addView(body, bLp);
+
+        Button downloadBtn = new Button(this);
+        downloadBtn.setText("Download Latest APK");
+        downloadBtn.setTextColor(0xFF070B14);
+        downloadBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(0xFFF59E0B);
+        btnBg.setCornerRadius(dp(12));
+        downloadBtn.setBackground(btnBg);
+        downloadBtn.setPadding(dp(24), dp(12), dp(24), dp(12));
+        downloadBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(cfg.apkDownloadUrl)));
+                } catch (Throwable e) {
+                    Toast.makeText(FreedomLauncherActivity.this,
+                            "Open in browser: " + cfg.apkDownloadUrl, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        card.addView(downloadBtn);
+
+        root.addView(card, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        scroll.addView(root);
+        setContentView(scroll);
+    }
+
+    private void showMaintenanceUi(final FreedomRemoteConfig.Config cfg) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF070B14);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(24), dp(24), dp(24), dp(24));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFF0F172A);
+        cardBg.setCornerRadius(dp(18));
+        cardBg.setStroke(dp(1), 0xCC38BDF8);
+        card.setBackground(cardBg);
+
+        TextView badge = new TextView(this);
+        badge.setText("MAINTENANCE NOTICE");
+        badge.setTextColor(0xFF38BDF8);
+        badge.setTextSize(12);
+        badge.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(badge);
+
+        TextView title = new TextView(this);
+        title.setText("Freedom SMP Server Maintenance");
+        title.setTextColor(0xFFF59E0B);
+        title.setTextSize(19);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.topMargin = dp(6);
+        card.addView(title, tLp);
+
+        TextView msg = new TextView(this);
+        msg.setText(cfg.maintenanceMessage);
+        msg.setTextColor(0xFFD6E0F0);
+        msg.setTextSize(14);
+        msg.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
+        mLp.topMargin = dp(10);
+        mLp.bottomMargin = dp(18);
+        card.addView(msg, mLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Check Again");
+        retryBtn.setTextColor(0xFF070B14);
+        retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        GradientDrawable rBg = new GradientDrawable();
+        rBg.setColor(0xFFF59E0B);
+        rBg.setCornerRadius(dp(10));
+        retryBtn.setBackground(rBg);
+        retryBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showLoadingUi("Checking server status...");
+                fetchRemoteConfigAndProceed();
+            }
+        });
+
+        Button offlineBtn = new Button(this);
+        offlineBtn.setText("Play Offline");
+        offlineBtn.setTextColor(Color.WHITE);
+        GradientDrawable oBg = new GradientDrawable();
+        oBg.setColor(0xFF1E2D45);
+        oBg.setCornerRadius(dp(10));
+        offlineBtn.setBackground(oBg);
+        offlineBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        oLp.leftMargin = dp(12);
+        offlineBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                bypassMaintenanceOffline = true;
+                handleRemoteConfigReady();
+            }
+        });
+
+        row.addView(retryBtn);
+        row.addView(offlineBtn, oLp);
+        card.addView(row);
+
+        root.addView(card, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        scroll.addView(root);
+        setContentView(scroll);
+    }
+
+    private void showFirstLaunchUsernameUi(
+            final FreedomGraphicsProbe.ProbeResult probe,
+            final FreedomRemoteConfig.Config cfg) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(0xFF070B14);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER);
+        root.setBackgroundColor(0xFF070B14);
+        int pad = dp(12);
+        root.setPadding(pad, pad, pad, pad);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFF0F172A);
+        cardBg.setCornerRadius(dp(16));
+        cardBg.setStroke(dp(1), 0x66F5B82E);
+        card.setBackground(cardBg);
+
+        ImageView logo = new ImageView(this);
+        int logoRes = getResources().getIdentifier("launcher_icon", "drawable", getPackageName());
+        if (logoRes != 0) logo.setImageResource(logoRes);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        logoLp.bottomMargin = dp(6);
+        card.addView(logo, logoLp);
+
+        TextView title = new TextView(this);
+        title.setText("Welcome to Freedom SMP");
+        title.setTextColor(0xFFF59E0B);
+        title.setTextSize(18);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        if (cfg != null && cfg.announcement != null && !cfg.announcement.isEmpty()) {
+            TextView ann = new TextView(this);
+            ann.setText(cfg.announcement);
+            ann.setTextColor(0xFF38BDF8);
+            ann.setTextSize(11);
+            ann.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = dp(4);
+            card.addView(ann, aLp);
+        }
+
+        TextView sub = new TextView(this);
+        sub.setText("Choose your player name (3–16 chars: A-Z, 0-9, _) • No Microsoft account required.");
+        sub.setTextColor(0xFFB8C4D8);
+        sub.setTextSize(12);
+        sub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(4);
+        subLp.bottomMargin = dp(10);
+        card.addView(sub, subLp);
+
+        // Compact side-by-side horizontal row so EditText + Enter button stay visible with keyboard open
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final EditText input = new EditText(this);
+        input.setHint("e.g. FreedomPlayer");
+        input.setHintTextColor(0xFF6B7C96);
+        input.setTextColor(Color.WHITE);
+        input.setSingleLine(true);
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16)});
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(0xFF070B14);
+        inputBg.setCornerRadius(dp(10));
+        inputBg.setStroke(dp(1), 0x8838BDF8);
+        input.setBackground(inputBg);
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(dp(220), LinearLayout.LayoutParams.WRAP_CONTENT);
+        inLp.rightMargin = dp(10);
+        inputRow.addView(input, inLp);
+
+        final Button playBtn = new Button(this);
+        playBtn.setText("Enter Freedom SMP");
+        playBtn.setTextColor(0xFF070B14);
+        playBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        playBtn.setAllCaps(false);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(0xFFF59E0B);
+        btnBg.setCornerRadius(dp(10));
+        playBtn.setBackground(btnBg);
+        playBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        playBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String name = input.getText().toString().trim();
+                if (!VALID_USER.matcher(name).matches()) {
+                    Toast.makeText(FreedomLauncherActivity.this,
+                            "Use 3–16 characters (letters, numbers, underscore only)", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_USERNAME, name).apply();
+                new org.pumpkinvoice.app.VoicePrefs(FreedomLauncherActivity.this).setUsername(name);
+                launchGameProcess(probe, name, cfg);
+            }
+        });
+        inputRow.addView(playBtn);
+
+        input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                if (actionId == EditorInfo.IME_ACTION_DONE
+                        || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                    playBtn.performClick();
+                    return true;
+                }
+                return false;
+            }
+        });
+
+        card.addView(inputRow);
+        root.addView(card, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
+        setContentView(scroll);
+    }
+
+    private void showHardwareNoticeUi(FreedomGraphicsProbe.ProbeResult probe) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(0xFF070B14);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = dp(24);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("Freedom SMP • Hardware Notice");
+        title.setTextColor(0xFFF59E0B);
+        title.setTextSize(20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        root.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("Your device's graphics driver could not complete startup on safe tiers.\n"
+                + "Freedom SMP stopped auto-relaunch to prevent a crash loop.\n\n"
+                + FreedomGraphicsProbe.buildDebugLog(this));
+        body.setTextColor(0xFFD6E0F0);
+        body.setTextSize(13);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bLp.topMargin = dp(12);
+        bLp.bottomMargin = dp(16);
+        root.addView(body, bLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+
+        Button copyBtn = new Button(this);
+        copyBtn.setText("Copy Debug Log");
+        copyBtn.setTextColor(0xFF070B14);
+        GradientDrawable copyBg = new GradientDrawable();
+        copyBg.setColor(0xFFF59E0B);
+        copyBg.setCornerRadius(dp(10));
+        copyBtn.setBackground(copyBg);
+        copyBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        copyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(
+                            "Freedom SMP Debug Log", FreedomGraphicsProbe.buildDebugLog(FreedomLauncherActivity.this)));
+                    Toast.makeText(FreedomLauncherActivity.this, "Debug log copied!", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+
+        Button retryBtn = new Button(this);
+        retryBtn.setText("Reset Auto-Graphics");
+        retryBtn.setTextColor(Color.WHITE);
+        GradientDrawable retryBg = new GradientDrawable();
+        retryBg.setColor(0xFF1E2D45);
+        retryBg.setCornerRadius(dp(10));
+        retryBtn.setBackground(retryBg);
+        retryBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rLp.leftMargin = dp(12);
+        retryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                FreedomGraphicsProbe.resetAutoGraphics(FreedomLauncherActivity.this);
+                recreate();
+            }
+        });
+
+        row.addView(copyBtn);
+        row.addView(retryBtn, rLp);
+        root.addView(row);
+        scroll.addView(root);
+        setContentView(scroll);
+    }
+
+    private void extractPreinstalledShadersOnce() {
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (sp.getBoolean(KEY_SHADERS_EXTRACTED, false)) return;
+        try {
+            String[] packs = getAssets().list("shaderpacks");
+            if (packs == null || packs.length == 0) return;
+            File outDir = new File(getFilesDir(), "shaderpacks");
+            if (!outDir.exists()) outDir.mkdirs();
+            // Remove obsolete untested classic ZIP packs from older builds
+            String[] obsolete = {"Mellow-v3.5.1.zip", "MakeUp-UltraFast-9.6b.zip", "miniature-shader-2.19.zip"};
+            for (String oldZip : obsolete) {
+                File f = new File(outDir, oldZip);
+                if (f.exists()) f.delete();
+            }
+            byte[] buf = new byte[16384];
+            for (String file : packs) {
+                if (!file.endsWith(".hshader")) continue;
+                File dest = new File(outDir, file);
+                // Always overwrite on upgrade so fixed WGSL packs replace old versions
+                try (InputStream in = getAssets().open("shaderpacks/" + file);
+                     FileOutputStream out = new FileOutputStream(dest)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+            }
+            // Also sync into profiles/*/shaderpacks/ if profile directories exist
+            File profilesDir = new File(getFilesDir(), "profiles");
+            if (profilesDir.isDirectory()) {
+                File[] profs = profilesDir.listFiles();
+                if (profs != null) {
+                    for (File p : profs) {
+                        if (!p.isDirectory()) continue;
+                        File pSh = new File(p, "shaderpacks");
+                        if (!pSh.exists()) pSh.mkdirs();
+                        for (String oldZip : obsolete) {
+                            File f = new File(pSh, oldZip);
+                            if (f.exists()) f.delete();
+                        }
+                        for (String file : packs) {
+                            if (!file.endsWith(".hshader")) continue;
+                            File dest = new File(pSh, file);
+                            try (InputStream in = getAssets().open("shaderpacks/" + file);
+                                 FileOutputStream out = new FileOutputStream(dest)) {
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                }
+            }
+            sp.edit().putBoolean(KEY_SHADERS_EXTRACTED, true).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void seedStarterSkinsOnce() {
+        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+        if (sp.getBoolean(KEY_SKINS_SEEDED, false)) return;
+        try {
+            String[] skins = getAssets().list("starter_skins");
+            if (skins == null || skins.length == 0) return;
+            File outDir = new File(getFilesDir(), "wardrobe/skins");
+            if (!outDir.exists()) outDir.mkdirs();
+            byte[] buf = new byte[8192];
+            for (String file : skins) {
+                File dest = new File(outDir, file);
+                if (dest.exists()) continue;
+                try (InputStream in = getAssets().open("starter_skins/" + file);
+                     FileOutputStream out = new FileOutputStream(dest)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+            }
+            sp.edit().putBoolean(KEY_SKINS_SEEDED, true).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+}

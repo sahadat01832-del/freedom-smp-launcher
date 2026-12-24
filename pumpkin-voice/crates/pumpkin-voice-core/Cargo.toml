@@ -1,0 +1,7 @@
+[package]
+name = "pumpkin-voice-core"
+version = "1.0.0"
+edition = "2021"
+description = "Shared pure-Rust protocol, IMA-ADPCM codec, DSP, jitter buffer, and 3D proximity math for PumpkinVoice"
+
+[dependencies]
