@@ -203,6 +203,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
             @Override public void run() {
                 if (!isFinishing() && !isDestroyed()) {
                     org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(HorizonActivity.this);
+                    // Safe Ultra-Low is a one-crash fallback, not a permanent
+                    // downgrade: a session that stayed healthy for 20 s
+                    // restores the normal budget limits on the next launch.
+                    if (org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(HorizonActivity.this)) {
+                        org.freedomsmp.client.FreedomGraphicsProbe.clearSafeUltraLowMode(HorizonActivity.this);
+                    }
                 }
             }
         }, 20000L);
