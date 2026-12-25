@@ -11,6 +11,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Handler;
 import android.util.Base64;
+import android.util.LruCache;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -100,6 +101,9 @@ public final class FreedomSkinsTab {
     };
 
     private static String activeGroup = "All";
+    private static final LruCache<String, Bitmap> FACE_CACHE = new LruCache<String, Bitmap>(24) {
+        @Override protected int sizeOf(String key, Bitmap value) { return 1; }
+    };
 
     private FreedomSkinsTab() {}
 
@@ -209,8 +213,34 @@ public final class FreedomSkinsTab {
                     card.setBackground(bg);
 
                     ImageView face = new ImageView(activity);
-                    Bitmap bmp = loadFacePreview(activity, skinId);
-                    if (bmp != null) face.setImageBitmap(bmp);
+                    final Context appCtx = activity.getApplicationContext();
+                    Bitmap cachedFace = FACE_CACHE.get(skinId);
+                    if (cachedFace != null) {
+                        face.setImageBitmap(cachedFace);
+                    } else if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+                        // Phase 4: decode off the UI thread (RGB_565 + LRU cache).
+                        face.setTag(skinId);
+                        final ImageView faceView = face;
+                        try {
+                            exec.execute(new Runnable() {
+                                @Override public void run() {
+                                    final Bitmap bmp = loadFacePreview(appCtx, skinId);
+                                    if (bmp != null) {
+                                        ui.post(new Runnable() {
+                                            @Override public void run() {
+                                                if (skinId.equals(faceView.getTag())) {
+                                                    faceView.setImageBitmap(bmp);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        } catch (Throwable ignored) {}
+                    } else {
+                        Bitmap bmp = loadFacePreview(activity, skinId);
+                        if (bmp != null) face.setImageBitmap(bmp);
+                    }
                     face.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     card.addView(face, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
 
@@ -272,15 +302,21 @@ public final class FreedomSkinsTab {
     }
 
     private static Bitmap loadFacePreview(Context ctx, String skinId) {
+        Bitmap cached = FACE_CACHE.get(skinId);
+        if (cached != null) return cached;
         try {
             byte[] bytes = loadSkinBytes(ctx, skinId);
             if (bytes == null) return null;
-            Bitmap full = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            opts.inScaled = false;
+            Bitmap full = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
             if (full == null || full.getWidth() < 16 || full.getHeight() < 16) return null;
             Bitmap head = Bitmap.createBitmap(full, 8, 8, 8, 8);
             Bitmap scaled = Bitmap.createScaledBitmap(head, 64, 64, false);
             head.recycle();
             full.recycle();
+            FACE_CACHE.put(skinId, scaled);
             return scaled;
         } catch (Throwable ignored) {
             return null;
