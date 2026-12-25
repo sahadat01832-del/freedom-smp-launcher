@@ -29,6 +29,7 @@ const TERRAIN_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0=>Float32x3,1=>Uint16x2,2=>Uint16,4=>Uint8x2,3=>Unorm8x4];
 
 mod entity_source;
+mod pipeline_cache;
 mod terrain_source;
 use terrain_source::{terrain_shader, terrain_vanilla_shader};
 
@@ -687,6 +688,8 @@ pub struct Renderer {
     window: Arc<Window>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Phase 4 persistent Vulkan pipeline cache (empty unless enabled).
+    pipeline_cache: pipeline_cache::PipelineCacheStore,
     /// Set by the device's lost callback. wgpu reports nothing else when an
     /// operation fails on a lost device (no error scope sees it).
     device_lost: Arc<std::sync::atomic::AtomicBool>,
@@ -1767,6 +1770,15 @@ async fn open_backend(
                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC));
+    let cache_feature = if crate::memory_governor::flags().pipeline_cache
+        && info.backend == wgpu::Backend::Vulkan
+        && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
+    {
+        wgpu::Features::PIPELINE_CACHE
+    } else {
+        wgpu::Features::empty()
+    };
+    let features = features | cache_feature;
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
@@ -2004,6 +2016,7 @@ impl Renderer {
         #[cfg(target_os = "android")]
         crate::android_runtime::configure_atlas_limit(device.limits().max_texture_dimension_2d);
         let info = adapter.get_info();
+        let pipeline_cache = pipeline_cache::PipelineCacheStore::create(&device, &info);
         crate::graphics::suggest_reduced_far_detail(crate::graphics::lod_capped(&info));
         let size = window.inner_size();
         let max_side = device.limits().max_texture_dimension_2d;
@@ -2279,7 +2292,7 @@ impl Renderer {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.cache(),
             })
         };
                 let specialized_pipeline = |layout: &wgpu::PipelineLayout,
@@ -3214,7 +3227,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.cache(),
             })
         };
         let entity_pipeline = |label, cull_mode, depth_write, compare, bias, blend, clouds| {
@@ -3427,7 +3440,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+                            cache: pipeline_cache.cache(),
         };
         let additive_pipeline = device.create_render_pipeline(&additive_descriptor);
         // HDR output's mark on lightning bolts: fs_hdr_mark over the bolts' own vertex layout,
@@ -3509,7 +3522,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+                            cache: pipeline_cache.cache(),
         };
         let celestial_pipeline = device.create_render_pipeline(&celestial_descriptor);
         let mut late_sky = opaque_terrain.as_ref().and_then(|_| {
@@ -3728,7 +3741,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+                            cache: pipeline_cache.cache(),
         });
         let screen_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon screen effects"),
@@ -3795,7 +3808,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: pipeline_cache.cache(),
             })
         });
         let screen_capacity = 64;
@@ -3961,6 +3974,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 (u64::from(config.width) << 32) | u64::from(config.height)
             }
         };
+        // Phase 4 P4-602: serialize the Vulkan pipeline cache and write it
+        // atomically on a background thread (no-op unless enabled).
+        pipeline_cache.save_async();
         Ok(Self {
             display: DisplayWatch::default(),
             display_fresh: false,
@@ -3986,6 +4002,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             window,
             device,
             queue,
+            pipeline_cache,
             device_lost,
             config,
             solid,

@@ -174,6 +174,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
             // Phase 4 safe Wave 1 defaults (never overwrite an external override).
             android.system.Os.setenv("FREEDOM_UI_ZERO_BLOCK", "1", false);
             android.system.Os.setenv("FREEDOM_TARGET_BUDGET_V2", "1", false);
+            // Phase 4 P4-602: persistent Vulkan pipeline cache directory.
+            try {
+                android.system.Os.setenv("FREEDOM_FILES_DIR", getFilesDir().getAbsolutePath(), false);
+            } catch (Throwable ignored) {}
+
             android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
             // Always disable fake HDR10 (PQ) on Android SDR surfaces.
             android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
