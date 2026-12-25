@@ -22789,6 +22789,13 @@ pub(crate) fn freedom_apply_resolution_scale(
     let clamped_pct = scale_pct.clamp(50, 200);
     horizon_client::freedom_bridge::set_live_render_scale_pct(clamped_pct);
     let raw_scale = (clamped_pct as f32 / 100.0).clamp(0.50, 2.0);
+    // Phase 4 target budget: TAA keeps two Rgba16Float history textures at the
+    // output size (16 B/px). On Android below the High preset it stays off.
+    let taa = taa
+        && !(cfg!(target_os = "android")
+            && horizon_client::freedom_bridge::target_budget_v2()
+            && horizon_client::freedom_bridge::active_preset()
+                < horizon_client::freedom_bridge::PRESET_HIGH);
     // Uses wgpu offscreen WorldPost target scaling — NEVER SurfaceHolder.setFixedSize.
     renderer.set_world_post(raw_scale, fxaa, taa, upscale);
 }

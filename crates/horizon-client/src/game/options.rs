@@ -493,7 +493,15 @@ impl Game<'_> {
         if let Some(r) = self.renderer.as_mut() {
             r.gamma = s.gamma;
             r.fullbright = s.extras.fullbright;
-            r.improved_transparency = s.improved_transparency;
+            // Phase 4 target budget: order-independent transparency targets
+            // cost up to 32 B/pixel at world resolution. On Android it runs
+            // only on High and above; Standard and lower draw transparent
+            // terrain with the sorted path (no OIT textures allocated).
+            let oit_budget_ok = !cfg!(target_os = "android")
+                || !horizon_client::freedom_bridge::target_budget_v2()
+                || horizon_client::freedom_bridge::active_preset()
+                    >= horizon_client::freedom_bridge::PRESET_HIGH;
+            r.improved_transparency = s.improved_transparency && oit_budget_ok;
             let effective_present = if !s.vsync
                 && s.horizon.present_mode == horizon_client::graphics::PresentMode::Fifo
             {
