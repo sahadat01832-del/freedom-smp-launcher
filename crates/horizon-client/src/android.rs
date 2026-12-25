@@ -229,6 +229,17 @@ pub extern "system" fn freedom_native_get_gpu_debug_info<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetInventoryJson")]
+pub extern "system" fn freedom_native_get_inventory_json<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_bridge::inventory_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRequestVoiceCommand")]
 pub extern "system" fn freedom_native_request_voice_command(
     _env: jni::JNIEnv<'_>,

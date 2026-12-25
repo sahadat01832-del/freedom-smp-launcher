@@ -247,7 +247,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(20)
+        .unwrap_or(21)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -747,6 +747,30 @@ pub fn push_playtime_leave() {
 
 pub fn take_playtime_event() -> Option<PlaytimeEvent> {
     PLAYTIME_EVENTS.lock().ok().and_then(|mut q| q.pop_front())
+}
+
+// ===== Live 36-Slot Inventory Snapshot (for Floating Bar P2P Trade) =====
+
+static INVENTORY_JSON: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_inventory_json(json: String) {
+    if let Ok(mut g) = INVENTORY_JSON.lock() {
+        *g = json;
+    }
+}
+
+pub fn inventory_json() -> String {
+    INVENTORY_JSON
+        .lock()
+        .ok()
+        .map(|g| {
+            if g.is_empty() {
+                "[]".to_owned()
+            } else {
+                g.clone()
+            }
+        })
+        .unwrap_or_else(|| "[]".to_owned())
 }
 
 // ==================== QUALITY PRESETS (VERY LOW .. MAX + VANILLA) ====================

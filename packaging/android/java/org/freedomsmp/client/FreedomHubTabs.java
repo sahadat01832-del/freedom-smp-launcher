@@ -1,0 +1,857 @@
+package org.freedomsmp.client;
+
+import android.app.Activity;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.HorizontalScrollView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/**
+ * AAA Dark-Obsidian UI Renderer for Freedom SMP Floating Bar:
+ * - Pro 112-Item Shop (8 categories, Search, Low->High/High->Low, Buy/Sell toggle, x1/x8/x16/x64, Pay)
+ * - Fair P2P Trade (Live 36-slot in-game inventory grid, buyer picker, counter-offer up to 3 rounds, 90s TTL)
+ * - Realtime Online Players + Live Color-Coded Ping & Quick Actions (Mute / Pay / Trade)
+ */
+public final class FreedomHubTabs {
+    private static final int COL_CARD = 0xFF0F172A;
+    private static final int COL_CARD_SEL = 0xFF162238;
+    private static final int COL_BORDER = 0xFF1E293B;
+    private static final int COL_GOLD = 0xFFF59E0B;
+    private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
+    private static final int COL_CYAN = 0xFF38BDF8;
+    private static final int COL_EMERALD = 0xFF10B981;
+    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_MUTED = 0xFF94A3B8;
+
+    public interface Host {
+        void onRequestFocusable(boolean focusable);
+        void onJumpToPay(String targetUser);
+        void onJumpToTrade(String targetUser);
+        void onRefreshActiveTab();
+        void onTradeBadgeChanged(int incomingCount);
+        String getInventoryJson();
+    }
+
+    public static final class InvSlot {
+        public final int slot;
+        public final String key;
+        public final String name;
+        public final int count;
+
+        public InvSlot(int slot, String key, String name, int count) {
+            this.slot = slot;
+            this.key = key;
+            this.name = name;
+            this.count = count;
+        }
+    }
+
+    public static final class State {
+        public String shopCategory = "All";
+        public String shopSearch = "";
+        public boolean shopSortAsc = true;
+        public String shopMode = "buy"; // "buy" | "sell" | "pay"
+        public int shopQtyMult = 1; // 1 | 8 | 16 | 64
+        public long economyBalance = 0L;
+        public String payTarget = "";
+        public String tradeBuyer = "";
+        public String tradeSubTab = "send"; // "send" | "inbox"
+        public final Map<String, InvSlot> selectedTradeItems = new LinkedHashMap<>();
+        public final Map<String, Integer> selectedTradeQty = new LinkedHashMap<>();
+        public List<FreedomEconomyClient.OnlineEntry> onlinePlayers = new ArrayList<>();
+        public List<FreedomEconomyClient.TradeOffer> incomingTrades = new ArrayList<>();
+        public List<FreedomEconomyClient.TradeOffer> outgoingTrades = new ArrayList<>();
+        public boolean busy = false;
+    }
+
+    private FreedomHubTabs() {}
+
+    public static List<InvSlot> parseInventory(String json) {
+        List<InvSlot> out = new ArrayList<>();
+        if (json == null || json.isEmpty()) return out;
+        try {
+            JSONArray arr = new JSONArray(json);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                int count = o.optInt("count", 0);
+                if (count <= 0) continue;
+                String key = o.optString("key", "").trim();
+                if (key.isEmpty()) continue;
+                out.add(new InvSlot(
+                        o.optInt("slot", i),
+                        key,
+                        o.optString("name", key),
+                        count));
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    public static void refreshEconomyDataAsync(
+            final Activity activity,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host,
+            final boolean forceCatalog) {
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    FreedomEconomyClient.fetchCatalog(activity, forceCatalog);
+                    long bal = FreedomEconomyClient.fetchBalance(activity, username);
+                    if (bal >= 0L) st.economyBalance = bal;
+                    List<FreedomEconomyClient.OnlineEntry> online = FreedomEconomyClient.fetchOnlinePlayers(activity);
+                    if (!online.isEmpty()) st.onlinePlayers = online;
+                    FreedomEconomyClient.InboxResult inbox = FreedomEconomyClient.fetchTradeInbox(activity, username);
+                    if (inbox.ok) {
+                        st.incomingTrades = inbox.incoming;
+                        st.outgoingTrades = inbox.outgoing;
+                    }
+                    final int inc = st.incomingTrades.size();
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (activity.isFinishing() || activity.isDestroyed()) return;
+                            host.onTradeBadgeChanged(inc);
+                            host.onRefreshActiveTab();
+                        }
+                    });
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    // ==================== PRO 112-ITEM SHOP (BUY / SELL / PAY) ====================
+    public static void renderShopTab(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host) {
+        container.removeAllViews();
+
+        // Top Balance + Refresh Bar
+        LinearLayout top = makeRow(activity, 2);
+        TextView balPill = new TextView(activity);
+        balPill.setText("💰 " + st.economyBalance + " Coins");
+        balPill.setTextColor(COL_GOLD_BRIGHT);
+        balPill.setTextSize(12.5f);
+        balPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        balPill.setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 10), dp(activity, 6));
+        GradientDrawable bpBg = new GradientDrawable();
+        bpBg.setColor(COL_CARD);
+        bpBg.setCornerRadius(dp(activity, 10));
+        bpBg.setStroke(dp(activity, 1), 0x88F59E0B);
+        balPill.setBackground(bpBg);
+        top.addView(balPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        top.addView(makeSmallBtn(activity, "↻", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                Toast.makeText(activity, "Syncing 112-item Shop...", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        container.addView(top);
+
+        // Mode Switcher: BUY | SELL | PAY
+        LinearLayout modeRow = makeRow(activity, 4);
+        String[] modes = {"buy", "sell", "pay"};
+        String[] mLabels = {"Buy", "Sell", "Pay Player"};
+        int[] mCols = {COL_EMERALD, COL_GOLD, COL_CYAN};
+        for (int i = 0; i < modes.length; i++) {
+            final String m = modes[i];
+            boolean sel = m.equals(st.shopMode);
+            Button b = makePillBtn(activity, mLabels[i], sel ? mCols[i] : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    st.shopMode = m;
+                    renderShopTab(activity, container, username, st, exec, ui, host);
+                }
+            });
+            modeRow.addView(b, weightLp(activity, 1f));
+        }
+        container.addView(modeRow);
+
+        if ("pay".equals(st.shopMode)) {
+            renderPayPanel(activity, container, username, st, exec, ui, host);
+            return;
+        }
+
+        // Instant Search + Sort Toggle
+        LinearLayout searchRow = makeRow(activity, 4);
+        final EditText searchBox = makeInput(activity, "Search 112+ items...", InputType.TYPE_CLASS_TEXT, host);
+        if (!st.shopSearch.isEmpty()) searchBox.setText(st.shopSearch);
+        searchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                String next = s != null ? s.toString().trim() : "";
+                if (!next.equals(st.shopSearch)) {
+                    st.shopSearch = next;
+                }
+            }
+        });
+        searchRow.addView(searchBox, weightLp(activity, 1.5f));
+        searchRow.addView(makeSmallBtn(activity, "Go", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                st.shopSearch = searchBox.getText().toString().trim();
+                renderShopTab(activity, container, username, st, exec, ui, host);
+            }
+        }));
+        searchRow.addView(makeSmallBtn(activity, st.shopSortAsc ? "↑ Low" : "↓ High", COL_BORDER, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                st.shopSortAsc = !st.shopSortAsc;
+                renderShopTab(activity, container, username, st, exec, ui, host);
+            }
+        }));
+        container.addView(searchRow);
+
+        // Quick Quantity Multiplier Pills (x1 | x8 | x16 | x64)
+        LinearLayout qtyRow = makeRow(activity, 3);
+        int[] qtys = {1, 8, 16, 64};
+        for (final int q : qtys) {
+            boolean sel = (st.shopQtyMult == q);
+            Button qb = makePillBtn(activity, "x" + q, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    st.shopQtyMult = q;
+                    renderShopTab(activity, container, username, st, exec, ui, host);
+                }
+            });
+            qb.setTextSize(10f);
+            qb.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
+            qtyRow.addView(qb, weightLp(activity, 1f));
+        }
+        container.addView(qtyRow);
+
+        // 8-Category Filter Chips
+        HorizontalScrollView catScroll = new HorizontalScrollView(activity);
+        catScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout catRow = new LinearLayout(activity);
+        catRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String cat : FreedomEconomyClient.CATEGORIES) {
+            boolean sel = cat.equalsIgnoreCase(st.shopCategory);
+            Button chip = makeSmallBtn(activity, cat, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    st.shopCategory = cat;
+                    renderShopTab(activity, container, username, st, exec, ui, host);
+                }
+            });
+            catRow.addView(chip);
+        }
+        catScroll.addView(catRow);
+        container.addView(catScroll, fullLp(activity, 4));
+
+        // Filter & Sort Catalog
+        List<FreedomEconomyClient.CatalogItem> source = FreedomEconomyClient.getCachedCatalog();
+        if (source.isEmpty()) {
+            container.addView(makeInfo(activity, "Loading 112-item catalog... Tap ↻ to sync.", COL_MUTED));
+            refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
+            return;
+        }
+        boolean selling = "sell".equals(st.shopMode);
+        String qLow = st.shopSearch.toLowerCase(Locale.ROOT);
+        List<FreedomEconomyClient.CatalogItem> filtered = new ArrayList<>();
+        for (FreedomEconomyClient.CatalogItem it : source) {
+            if (!"All".equalsIgnoreCase(st.shopCategory) && !it.category.equalsIgnoreCase(st.shopCategory)) continue;
+            if (selling && it.sellPrice <= 0) continue;
+            if (!selling && it.price <= 0) continue;
+            if (!qLow.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(qLow)
+                    && !it.itemKey.toLowerCase(Locale.ROOT).contains(qLow)) continue;
+            filtered.add(it);
+        }
+        final boolean asc = st.shopSortAsc;
+        final boolean isSellSort = selling;
+        Collections.sort(filtered, new Comparator<FreedomEconomyClient.CatalogItem>() {
+            @Override public int compare(FreedomEconomyClient.CatalogItem a, FreedomEconomyClient.CatalogItem b) {
+                long pa = isSellSort ? a.sellPrice : a.price;
+                long pb = isSellSort ? b.sellPrice : b.price;
+                int cmp = Long.compare(pa, pb);
+                return asc ? cmp : -cmp;
+            }
+        });
+
+        container.addView(makeSection(activity, filtered.size() + " ITEMS • " + (asc ? "LOW → HIGH" : "HIGH → LOW")));
+        int limit = Math.min(filtered.size(), 60); // Keep low-RAM UI silky smooth
+        for (int i = 0; i < limit; i++) {
+            final FreedomEconomyClient.CatalogItem it = filtered.get(i);
+            final int totalQty = Math.min(64, it.qty * st.shopQtyMult);
+            final long unitPrice = selling ? it.sellPrice : it.price;
+            final long totalPrice = Math.max(1L, (unitPrice * totalQty) / Math.max(1, it.qty));
+
+            LinearLayout row = makeCardRow(activity, 3);
+            TextView icon = makeCategoryBadge(activity, it.category);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 28));
+            iconLp.rightMargin = dp(activity, 8);
+            row.addView(icon, iconLp);
+
+            LinearLayout meta = new LinearLayout(activity);
+            meta.setOrientation(LinearLayout.VERTICAL);
+            TextView nm = makeInfo(activity, it.name + "  ×" + totalQty, COL_TEXT);
+            nm.setTypeface(Typeface.DEFAULT_BOLD);
+            nm.setTextSize(11f);
+            TextView sub = makeInfo(activity, it.category + "  •  " + (selling ? ("+" + totalPrice) : totalPrice) + "c",
+                    selling ? COL_GOLD_BRIGHT : COL_MUTED);
+            sub.setTextSize(9.5f);
+            meta.addView(nm);
+            meta.addView(sub);
+            row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            Button act = makeSmallBtn(activity, selling ? ("Sell +" + totalPrice + "c") : ("Buy " + totalPrice + "c"),
+                    st.busy ? COL_BORDER : (selling ? COL_GOLD : COL_EMERALD), new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (st.busy) return;
+                    st.busy = true;
+                    exec.execute(new Runnable() {
+                        @Override public void run() {
+                            final FreedomEconomyClient.ApiResult res = selling
+                                    ? FreedomEconomyClient.sellItem(activity, username, it.id, totalQty)
+                                    : FreedomEconomyClient.buyItem(activity, username, it.id, st.shopQtyMult);
+                            if (res.balance >= 0L) st.economyBalance = res.balance;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    st.busy = false;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                    renderShopTab(activity, container, username, st, exec, ui, host);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            row.addView(act);
+            container.addView(row);
+        }
+        if (filtered.isEmpty()) {
+            container.addView(makeInfo(activity, "No matching items found.", COL_MUTED));
+        } else if (filtered.size() > limit) {
+            container.addView(makeInfo(activity, "Showing top " + limit + " of " + filtered.size() + " — filter by category or search.", COL_MUTED));
+        }
+    }
+
+    private static void renderPayPanel(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host) {
+        container.addView(makeSection(activity, "SEND COINS DIRECTLY (ANTI-DUPE LOCKED)"));
+        final EditText toBox = makeInput(activity, "Recipient username", InputType.TYPE_CLASS_TEXT, host);
+        if (!st.payTarget.isEmpty()) toBox.setText(st.payTarget);
+        container.addView(toBox, fullLp(activity, 4));
+
+        final EditText amtBox = makeInput(activity, "Coin amount", InputType.TYPE_CLASS_NUMBER, host);
+        container.addView(amtBox, fullLp(activity, 4));
+
+        if (!st.onlinePlayers.isEmpty()) {
+            HorizontalScrollView pScroll = new HorizontalScrollView(activity);
+            pScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout pRow = new LinearLayout(activity);
+            pRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (final FreedomEconomyClient.OnlineEntry p : st.onlinePlayers) {
+                if (p.username.equalsIgnoreCase(username)) continue;
+                pRow.addView(makeSmallBtn(activity, p.username, COL_CARD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        st.payTarget = p.username;
+                        toBox.setText(p.username);
+                    }
+                }));
+            }
+            pScroll.addView(pRow);
+            container.addView(pScroll, fullLp(activity, 4));
+        }
+
+        container.addView(makePillBtn(activity, "Send Coins", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                final String to = toBox.getText().toString().trim();
+                long amt = 0L;
+                try { amt = Long.parseLong(amtBox.getText().toString().trim()); } catch (Throwable ignored) {}
+                if (to.isEmpty() || amt <= 0L) {
+                    Toast.makeText(activity, "Enter a player name and valid amount", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (st.busy) return;
+                st.busy = true;
+                final long sendAmt = amt;
+                exec.execute(new Runnable() {
+                    @Override public void run() {
+                        final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.payPlayer(activity, username, to, sendAmt);
+                        if (res.balance >= 0L) st.economyBalance = res.balance;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                st.busy = false;
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                if (res.ok) amtBox.setText("");
+                                renderShopTab(activity, container, username, st, exec, ui, host);
+                            }
+                        });
+                    }
+                });
+            }
+        }), fullLp(activity, 6));
+    }
+
+    // ==================== FAIR P2P TRADE (LIVE 36-SLOT INVENTORY) ====================
+    public static void renderTradeTab(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host) {
+        container.removeAllViews();
+
+        LinearLayout subRow = makeRow(activity, 2);
+        subRow.addView(makePillBtn(activity, "Send Offer",
+                "send".equals(st.tradeSubTab) ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                st.tradeSubTab = "send";
+                renderTradeTab(activity, container, username, st, exec, ui, host);
+            }
+        }), weightLp(activity, 1f));
+        String inboxLbl = "Inbox (" + st.incomingTrades.size() + ")";
+        subRow.addView(makePillBtn(activity, inboxLbl,
+                "inbox".equals(st.tradeSubTab) ? COL_CYAN : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                st.tradeSubTab = "inbox";
+                refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
+                renderTradeTab(activity, container, username, st, exec, ui, host);
+            }
+        }), weightLp(activity, 1f));
+        container.addView(subRow);
+
+        if ("inbox".equals(st.tradeSubTab)) {
+            renderTradeInbox(activity, container, username, st, exec, ui, host);
+            return;
+        }
+
+        // Seller: Pick Buyer
+        container.addView(makeSection(activity, "1. SELECT BUYER"));
+        final EditText buyerBox = makeInput(activity, "Buyer username", InputType.TYPE_CLASS_TEXT, host);
+        if (!st.tradeBuyer.isEmpty()) buyerBox.setText(st.tradeBuyer);
+        container.addView(buyerBox, fullLp(activity, 2));
+
+        if (!st.onlinePlayers.isEmpty()) {
+            HorizontalScrollView bScroll = new HorizontalScrollView(activity);
+            bScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout bRow = new LinearLayout(activity);
+            bRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (final FreedomEconomyClient.OnlineEntry p : st.onlinePlayers) {
+                if (p.username.equalsIgnoreCase(username)) continue;
+                boolean sel = p.username.equalsIgnoreCase(st.tradeBuyer);
+                bRow.addView(makeSmallBtn(activity, p.username, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        st.tradeBuyer = p.username;
+                        buyerBox.setText(p.username);
+                    }
+                }));
+            }
+            bScroll.addView(bRow);
+            container.addView(bScroll, fullLp(activity, 3));
+        }
+
+        // Seller: Live 36-Slot In-Game Inventory Grid
+        container.addView(makeSection(activity, "2. PICK FROM LIVE INVENTORY"));
+        List<InvSlot> inv = parseInventory(host.getInventoryJson());
+        if (inv.isEmpty()) {
+            container.addView(makeInfo(activity, "Join the game with items in your inventory to trade live.", COL_MUTED));
+        } else {
+            for (int i = 0; i < inv.size(); i += 3) {
+                LinearLayout grid = makeRow(activity, 3);
+                for (int col = 0; col < 3; col++) {
+                    if (i + col < inv.size()) {
+                        final InvSlot sl = inv.get(i + col);
+                        final String selKey = sl.key + ":" + sl.slot;
+                        final boolean isSel = st.selectedTradeItems.containsKey(selKey);
+                        LinearLayout cell = new LinearLayout(activity);
+                        cell.setOrientation(LinearLayout.VERTICAL);
+                        cell.setPadding(dp(activity, 6), dp(activity, 5), dp(activity, 6), dp(activity, 5));
+                        GradientDrawable cb = new GradientDrawable();
+                        cb.setColor(isSel ? COL_CARD_SEL : COL_CARD);
+                        cb.setCornerRadius(dp(activity, 8));
+                        cb.setStroke(dp(activity, isSel ? 2 : 1), isSel ? COL_GOLD : COL_BORDER);
+                        cell.setBackground(cb);
+                        TextView nTv = makeInfo(activity, sl.name, isSel ? COL_GOLD_BRIGHT : COL_TEXT);
+                        nTv.setTextSize(9.5f);
+                        nTv.setSingleLine(true);
+                        nTv.setTypeface(Typeface.DEFAULT_BOLD);
+                        TextView cTv = makeInfo(activity, "×" + sl.count + (isSel ? " ✓" : ""), isSel ? COL_EMERALD : COL_MUTED);
+                        cTv.setTextSize(9f);
+                        cell.addView(nTv);
+                        cell.addView(cTv);
+                        cell.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                if (st.selectedTradeItems.containsKey(selKey)) {
+                                    st.selectedTradeItems.remove(selKey);
+                                    st.selectedTradeQty.remove(selKey);
+                                } else {
+                                    st.selectedTradeItems.put(selKey, sl);
+                                    st.selectedTradeQty.put(selKey, sl.count);
+                                }
+                                renderTradeTab(activity, container, username, st, exec, ui, host);
+                            }
+                        });
+                        grid.addView(cell, weightLp(activity, 1f));
+                    } else {
+                        grid.addView(new View(activity), weightLp(activity, 1f));
+                    }
+                }
+                container.addView(grid);
+            }
+        }
+
+        // Seller: Asking Price + Send Button
+        container.addView(makeSection(activity, "3. ASKING PRICE (COINS)"));
+        final EditText priceBox = makeInput(activity, "e.g. 250", InputType.TYPE_CLASS_NUMBER, host);
+        container.addView(priceBox, fullLp(activity, 2));
+
+        container.addView(makePillBtn(activity, "Send Trade Request (" + st.selectedTradeItems.size() + " selected)",
+                COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                final String buyer = buyerBox.getText().toString().trim();
+                long price = 0L;
+                try { price = Long.parseLong(priceBox.getText().toString().trim()); } catch (Throwable ignored) {}
+                if (buyer.isEmpty() || st.selectedTradeItems.isEmpty() || price <= 0L) {
+                    Toast.makeText(activity, "Pick a buyer, item(s), and asking price", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                final JSONArray items = new JSONArray();
+                try {
+                    for (Map.Entry<String, InvSlot> e : st.selectedTradeItems.entrySet()) {
+                        InvSlot sl = e.getValue();
+                        JSONObject o = new JSONObject();
+                        o.put("item_key", sl.key);
+                        o.put("name", sl.name);
+                        o.put("qty", Math.max(1, Math.min(sl.count, st.selectedTradeQty.getOrDefault(e.getKey(), sl.count))));
+                        items.put(o);
+                    }
+                } catch (Throwable ignored) {}
+                final long askPrice = price;
+                exec.execute(new Runnable() {
+                    @Override public void run() {
+                        final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTradeOffer(activity, username, buyer, items, askPrice);
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                if (res.ok) {
+                                    st.selectedTradeItems.clear();
+                                    st.selectedTradeQty.clear();
+                                    st.tradeSubTab = "inbox";
+                                    refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
+                                }
+                                renderTradeTab(activity, container, username, st, exec, ui, host);
+                            }
+                        });
+                    }
+                });
+            }
+        }), fullLp(activity, 6));
+    }
+
+    private static void renderTradeInbox(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host) {
+        long nowSec = System.currentTimeMillis() / 1000L;
+        container.addView(makeSection(activity, "INCOMING OFFERS (" + st.incomingTrades.size() + ")"));
+        if (st.incomingTrades.isEmpty()) {
+            container.addView(makeInfo(activity, "No pending trade requests right now.", COL_MUTED));
+        }
+        for (final FreedomEconomyClient.TradeOffer offer : st.incomingTrades) {
+            LinearLayout card = makeCardRow(activity, 4);
+            card.setOrientation(LinearLayout.VERTICAL);
+            long rem = Math.max(0L, offer.expiresAt - nowSec);
+            boolean myTurn = offer.turnUser.isEmpty() || offer.turnUser.equalsIgnoreCase(username);
+
+            TextView hdr = makeInfo(activity, offer.seller + " → " + offer.buyer + "  •  " + offer.price + "c  (" + rem + "s)", COL_GOLD_BRIGHT);
+            hdr.setTypeface(Typeface.DEFAULT_BOLD);
+            card.addView(hdr);
+            card.addView(makeInfo(activity, offer.summary() + "  •  Round " + offer.round + "/3", COL_TEXT));
+
+            if (myTurn) {
+                final EditText counterBox = makeInput(activity, "Counter price (coins)", InputType.TYPE_CLASS_NUMBER, host);
+                card.addView(counterBox, fullLp(activity, 3));
+                LinearLayout actRow = makeRow(activity, 3);
+                actRow.addView(makePillBtn(activity, "Accept", COL_EMERALD, new View.OnClickListener() {
+                    @Override public void onClick(View v) { sendTradeResponse(activity, container, username, st, exec, ui, host, offer.id, "accept", 0L); }
+                }), weightLp(activity, 1f));
+                actRow.addView(makePillBtn(activity, "Decline", COL_ROSE, new View.OnClickListener() {
+                    @Override public void onClick(View v) { sendTradeResponse(activity, container, username, st, exec, ui, host, offer.id, "decline", 0L); }
+                }), weightLp(activity, 1f));
+                if (offer.round < 3) {
+                    actRow.addView(makePillBtn(activity, "Counter", COL_CYAN, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            long cp = 0L;
+                            try { cp = Long.parseLong(counterBox.getText().toString().trim()); } catch (Throwable ignored) {}
+                            if (cp <= 0L) {
+                                Toast.makeText(activity, "Enter a counter price first", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            sendTradeResponse(activity, container, username, st, exec, ui, host, offer.id, "counter", cp);
+                        }
+                    }), weightLp(activity, 1f));
+                }
+                card.addView(actRow);
+            }
+            container.addView(card);
+        }
+
+        if (!st.outgoingTrades.isEmpty()) {
+            container.addView(makeSection(activity, "OUTGOING OFFERS (" + st.outgoingTrades.size() + ")"));
+            for (FreedomEconomyClient.TradeOffer offer : st.outgoingTrades) {
+                long rem = Math.max(0L, offer.expiresAt - nowSec);
+                container.addView(makeInfo(activity,
+                        "• To " + offer.buyer + ": " + offer.summary() + " for " + offer.price + "c (" + offer.status + ", " + rem + "s)",
+                        COL_MUTED));
+            }
+        }
+    }
+
+    private static void sendTradeResponse(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host,
+            final String tradeId,
+            final String action,
+            final long counterPrice) {
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTrade(activity, tradeId, username, action, counterPrice);
+                if (res.balance >= 0L) st.economyBalance = res.balance;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
+                        Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                        refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
+                        renderTradeTab(activity, container, username, st, exec, ui, host);
+                    }
+                });
+            }
+        });
+    }
+
+    // ==================== REALTIME ONLINE PLAYERS + LIVE PING ====================
+    public static void renderOnlinePlayersSection(
+            final Activity activity,
+            final LinearLayout container,
+            final String selfName,
+            final State st,
+            final Host host) {
+        container.addView(makeSection(activity, "ONLINE PLAYERS & LIVE PING (" + st.onlinePlayers.size() + ")"));
+        if (st.onlinePlayers.isEmpty()) {
+            container.addView(makeInfo(activity, "Syncing live players...", COL_MUTED));
+            return;
+        }
+        for (final FreedomEconomyClient.OnlineEntry p : st.onlinePlayers) {
+            LinearLayout row = makeCardRow(activity, 3);
+            TextView avatar = new TextView(activity);
+            avatar.setText(p.username.substring(0, 1).toUpperCase(Locale.ROOT));
+            avatar.setTextColor(0xFF070B14);
+            avatar.setTextSize(11f);
+            avatar.setTypeface(Typeface.DEFAULT_BOLD);
+            avatar.setGravity(Gravity.CENTER);
+            GradientDrawable abg = new GradientDrawable();
+            abg.setColor(p.username.equalsIgnoreCase(selfName) ? COL_GOLD : COL_CYAN);
+            abg.setShape(GradientDrawable.OVAL);
+            avatar.setBackground(abg);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(dp(activity, 26), dp(activity, 26));
+            alp.rightMargin = dp(activity, 7);
+            row.addView(avatar, alp);
+
+            LinearLayout info = new LinearLayout(activity);
+            info.setOrientation(LinearLayout.VERTICAL);
+            String title = p.username + (p.team != null && !p.team.isEmpty() ? (" [" + p.team + "]") : "");
+            TextView nm = makeInfo(activity, title, COL_TEXT);
+            nm.setTypeface(Typeface.DEFAULT_BOLD);
+            nm.setTextSize(10.5f);
+            int pingCol = p.pingMs < 0 ? COL_MUTED : (p.pingMs <= 80 ? COL_EMERALD : (p.pingMs <= 160 ? COL_GOLD_BRIGHT : COL_ROSE));
+            String pingStr = p.pingMs < 0 ? "— ms" : (p.pingMs + " ms");
+            TextView sub = makeInfo(activity, pingStr + "  •  " + p.dimension, pingCol);
+            sub.setTextSize(9.5f);
+            info.addView(nm);
+            info.addView(sub);
+            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (!p.username.equalsIgnoreCase(selfName)) {
+                row.addView(makeSmallBtn(activity, "Pay", COL_CYAN, new View.OnClickListener() {
+                    @Override public void onClick(View v) { host.onJumpToPay(p.username); }
+                }));
+                row.addView(makeSmallBtn(activity, "Trade", COL_GOLD, new View.OnClickListener() {
+                    @Override public void onClick(View v) { host.onJumpToTrade(p.username); }
+                }));
+            }
+            container.addView(row);
+        }
+    }
+
+    // ==================== COMPACT UI HELPERS ====================
+    private static TextView makeCategoryBadge(Activity a, String cat) {
+        TextView tv = new TextView(a);
+        String c = cat != null ? cat : "U";
+        String emoji = c.startsWith("Blocks") ? "🧱"
+                : c.startsWith("Wood") ? "🌿"
+                : c.startsWith("Food") ? "🍎"
+                : c.startsWith("Minerals") ? "💎"
+                : c.startsWith("Tools") ? "⛏"
+                : c.startsWith("Combat") ? "⚔"
+                : c.startsWith("Redstone") ? "⚡" : "✦";
+        tv.setText(emoji);
+        tv.setTextSize(13f);
+        tv.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF070B14);
+        bg.setCornerRadius(dp(a, 7));
+        bg.setStroke(dp(a, 1), COL_BORDER);
+        tv.setBackground(bg);
+        return tv;
+    }
+
+    private static EditText makeInput(Activity a, String hint, int inputType, final Host host) {
+        EditText et = new EditText(a);
+        et.setHint(hint);
+        et.setHintTextColor(COL_MUTED);
+        et.setTextColor(COL_TEXT);
+        et.setTextSize(11f);
+        et.setInputType(inputType);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COL_CARD);
+        bg.setCornerRadius(dp(a, 8));
+        bg.setStroke(dp(a, 1), COL_BORDER);
+        et.setBackground(bg);
+        et.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
+        et.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent ev) {
+                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) host.onRequestFocusable(true);
+                return false;
+            }
+        });
+        return et;
+    }
+
+    private static LinearLayout makeRow(Activity a, int topDp) {
+        LinearLayout r = new LinearLayout(a);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setLayoutParams(fullLp(a, topDp));
+        return r;
+    }
+
+    private static LinearLayout makeCardRow(Activity a, int topDp) {
+        LinearLayout r = new LinearLayout(a);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COL_CARD);
+        bg.setCornerRadius(dp(a, 10));
+        bg.setStroke(dp(a, 1), COL_BORDER);
+        r.setBackground(bg);
+        r.setLayoutParams(fullLp(a, topDp));
+        return r;
+    }
+
+    private static TextView makeSection(Activity a, String text) {
+        TextView tv = new TextView(a);
+        tv.setText(text);
+        tv.setTextColor(COL_MUTED);
+        tv.setTextSize(9.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(a, 2), dp(a, 6), dp(a, 2), dp(a, 2));
+        return tv;
+    }
+
+    private static TextView makeInfo(Activity a, String text, int col) {
+        TextView tv = new TextView(a);
+        tv.setText(text);
+        tv.setTextColor(col);
+        tv.setTextSize(10.5f);
+        return tv;
+    }
+
+    private static Button makePillBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
+        Button b = new Button(a);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setSingleLine(true);
+        b.setTextSize(10f);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
+        b.setTextColor(darkText ? 0xFF070B14 : COL_TEXT);
+        b.setMinimumHeight(0);
+        b.setMinHeight(0);
+        b.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(dp(a, 9));
+        if (bgColor == COL_CARD) bg.setStroke(dp(a, 1), COL_BORDER);
+        b.setBackground(bg);
+        if (click != null) b.setOnClickListener(click);
+        return b;
+    }
+
+    private static Button makeSmallBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
+        Button b = makePillBtn(a, text, bgColor, click);
+        b.setTextSize(9.5f);
+        b.setPadding(dp(a, 7), dp(a, 4), dp(a, 7), dp(a, 4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(a, 4);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private static LinearLayout.LayoutParams weightLp(Activity a, float w) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, w);
+        lp.leftMargin = dp(a, 2);
+        lp.rightMargin = dp(a, 2);
+        return lp;
+    }
+
+    private static LinearLayout.LayoutParams fullLp(Activity a, int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(a, topDp);
+        return lp;
+    }
+
+    private static int dp(Activity a, int v) {
+        return Math.round(v * a.getResources().getDisplayMetrics().density);
+    }
+}

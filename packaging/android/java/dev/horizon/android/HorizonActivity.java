@@ -43,6 +43,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSetPerformanceBoost(boolean enabled, int flags);
     private native void nativeSetAutoFpsTuner(boolean enabled);
     private native String nativeGetGpuDebugInfo();
+    private native String nativeGetInventoryJson();
     private native void nativeStartIntegrityProbe(String gameHome, String apkPath, String certSha256);
     private native String nativeGetIntegrityJson();
     private native String nativeComputeHandshakeHmac(
@@ -276,6 +277,13 @@ public final class HorizonActivity extends android.app.NativeActivity {
                             if (info != null && !info.isEmpty()) return info;
                         } catch (Throwable ignored) {}
                         return org.freedomsmp.client.FreedomGraphicsProbe.tierLabel(freedomTier);
+                    }
+                    @Override public String getInventoryJson() {
+                        try {
+                            String json = nativeGetInventoryJson();
+                            if (json != null && !json.isEmpty()) return json;
+                        } catch (Throwable ignored) {}
+                        return "[]";
                     }
                 },
                 freedomTier,

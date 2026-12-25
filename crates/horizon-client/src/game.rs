@@ -18349,6 +18349,7 @@ impl Game<'_> {
                                 && !self.singleplayer_paused();
                             if in_3d_gameplay {
                                 horizon_client::freedom_bridge::tick_playtime_heartbeat();
+                                self.sync_freedom_inventory_snapshot();
                             }
                             let tuner_changed = freedom_auto_fps_tuner_tick(
                                 in_3d_gameplay,
@@ -22592,6 +22593,52 @@ impl Game<'_> {
         #[cfg(target_os = "android")]
         crate::android::freedom_tick_callbacks();
     }
+
+    /// Exports the player's live 36-slot inventory (0..9 hotbar, 9..36 main)
+    /// as compact JSON for the Android Floating Bar Trade tab.
+    fn sync_freedom_inventory_snapshot(&self) {
+        let mut items = Vec::with_capacity(36);
+        for (slot, stack_opt) in self.inventory.iter().enumerate().take(36) {
+            if let Some(stack) = stack_opt {
+                if stack.count == 0 {
+                    continue;
+                }
+                let id_full = stack.item.as_ref();
+                let key = id_full.strip_prefix("minecraft:").unwrap_or(id_full);
+                let name = stack
+                    .custom_name()
+                    .unwrap_or_else(|| freedom_humanize_item_key(key));
+                let esc = |s: &str| {
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', " ")
+                        .replace('\r', " ")
+                };
+                items.push(format!(
+                    "{{\"slot\":{slot},\"id\":\"{}\",\"key\":\"{}\",\"name\":\"{}\",\"count\":{}}}",
+                    esc(id_full),
+                    esc(key),
+                    esc(&name),
+                    stack.count,
+                ));
+            }
+        }
+        horizon_client::freedom_bridge::set_inventory_json(format!("[{}]", items.join(",")));
+    }
+}
+
+fn freedom_humanize_item_key(key: &str) -> String {
+    key.split('_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), ch.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct FreedomAutoFpsState {

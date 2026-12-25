@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Fallback when the app version env var is not set (unit tests, desktop).
-pub const CURRENT_VERSION: &str = "1.2.2";
+pub const CURRENT_VERSION: &str = "1.3.0";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
 
 /// The installed app's version name, set from BuildConfig.VERSION_NAME by the

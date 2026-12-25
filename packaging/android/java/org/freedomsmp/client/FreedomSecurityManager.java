@@ -624,6 +624,27 @@ public final class FreedomSecurityManager {
         } catch (Throwable ignored) {}
     }
 
+    public static String getSessionToken(Context ctx) {
+        if (ctx == null) return "";
+        JSONObject lease = loadSavedLease(ctx.getApplicationContext());
+        return lease != null ? lease.optString("session_token", "") : "";
+    }
+
+    /** Maps udp://host:port or http(s)://host:port to the public HTTP Economy/Trade base URL. */
+    public static String getPublicHttpBaseUrl(Context ctx) {
+        String raw = DEFAULT_SECURITY_API_URL;
+        if (ctx != null) {
+            raw = ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getString(KEY_SECURITY_API_URL, DEFAULT_SECURITY_API_URL);
+        }
+        if (raw == null || raw.trim().isEmpty()) raw = DEFAULT_SECURITY_API_URL;
+        raw = stripTrailingSlash(raw.trim());
+        if (raw.startsWith("udp://")) {
+            return "http://" + raw.substring("udp://".length());
+        }
+        return raw;
+    }
+
     private static JSONObject loadSavedLease(Context appCtx) {
         try {
             String raw = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
