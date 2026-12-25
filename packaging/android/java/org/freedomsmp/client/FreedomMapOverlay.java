@@ -267,7 +267,7 @@ public final class FreedomMapOverlay {
 
     private void readLocalPos() {
         try {
-            if (dev.horizon.android.HorizonActivity.readMapSnapshotInto(snapshotBuf)) {
+            if (dev.horizon.android.HorizonActivity.readMapSnapshot(snapshotBuf)) {
                 selfX = snapshotBuf[0] / 1000.0;
                 selfY = snapshotBuf[1] / 1000.0;
                 selfZ = snapshotBuf[2] / 1000.0;
