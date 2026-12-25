@@ -29,6 +29,9 @@ pub(super) struct ExtrasState {
 }
 /// CPU time the minimap's tiles may take per frame.
 const MINIMAP_BUDGET: Duration = Duration::from_micros(300);
+/// Higher budget while the Freedom live satellite map is actively open so
+/// surrounding chunks fill quickly on ARM devices without hitching.
+const FREEDOM_MINIMAP_BUDGET: Duration = Duration::from_micros(1200);
 
 impl Game<'_> {
     fn extras_now(&self) -> f64 {
@@ -56,6 +59,23 @@ impl Game<'_> {
         let playing = self.screen == Screen::Playing && self.title.is_none() && focused;
         if !playing {
             self.extras.mouse = [false; 2];
+        }
+        if self.title.is_none()
+            && self.screen == Screen::Playing
+            && let Some(ref p) = self.player
+        {
+            let dim_str = match self.dim {
+                Dim::Overworld => "Overworld",
+                Dim::Nether => "Nether",
+                Dim::End => "End",
+            };
+            horizon_client::freedom_bridge::set_map_snapshot_fast(
+                p.position.x,
+                p.position.y,
+                p.position.z,
+                self.yaw,
+                dim_str,
+            );
         }
         self.update_minimap();
         // For mods (`render.frame-stats`, `native_frame_rate`).
@@ -202,8 +222,26 @@ impl Game<'_> {
         };
         let head = (p.position.y + f64::from(p.dimensions.eye_height)).floor() as i32;
         let (bx, bz) = (view.x.floor() as i32, view.z.floor() as i32);
-        // Underground, under a roof or in the Nether: the floor around the player.
-        let covered = self.world.light(bx, head, bz) >> 4 == 0;
+        // Underground, under a real solid roof, or in the Nether: the floor
+        // around the player. Check actual sturdy overhead blocks so outdoors
+        // chunks whose skylight hasn't arrived yet (or tree leaves) stay Surface.
+        let facts = self.res.facts();
+        let mut solid_roof_blocks = 0u32;
+        let max_y = (head + 28).min(319);
+        for y in (head + 1)..=max_y {
+            let state_id = self.world.block(bx, y, bz);
+            if let Some(f) = facts.states.get(state_id.0 as usize)
+                && (f.sturdy_full & 0b11) == 0b11
+                && f.fluid == horizon_client::blocks::Fluid::None
+            {
+                solid_roof_blocks += 1;
+                if solid_roof_blocks >= 2 {
+                    break;
+                }
+            }
+        }
+        let sky_light = self.world.light(bx, head, bz) >> 4;
+        let covered = solid_roof_blocks >= 2 || (solid_roof_blocks >= 1 && sky_light <= 3);
         let layer = if self.dim == Dim::Nether || covered {
             Layer::Below(head)
         } else {
@@ -212,13 +250,18 @@ impl Game<'_> {
         // The chunks the image can reach (its corners when it turns).
         let reach = minimap::SIZE as f32 / 2.0 * view.blocks_per_pixel * std::f32::consts::SQRT_2;
         let radius = ((reach / 16.0).ceil() as i32 + 1).min(self.settings.render_distance.max(2));
+        let budget = if freedom_map {
+            FREEDOM_MINIMAP_BUDGET
+        } else {
+            MINIMAP_BUDGET
+        };
         self.extras.minimap.update(
             &self.world,
-            self.res.facts(),
+            facts,
             (bx >> 4, bz >> 4),
             radius,
             layer,
-            MINIMAP_BUDGET,
+            budget,
         );
         if !self.extras.minimap.compose(view) {
             return;

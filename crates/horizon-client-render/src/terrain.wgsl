@@ -491,8 +491,13 @@ fn freedom_aces(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn freedom_apply_aerial_fog(rgb: vec3<f32>, in: TerrainOut, style: u32) -> vec3<f32> {
+    let polish = globals.emissive_count.z;
+    let cyl = select(in.cylindrical, max(length(in.world_pos.xz), abs(in.world_pos.y) * 0.45), (polish & 1u) != 0u);
     let f = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-                linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
+                linear_fog(cyl, globals.fog.z, globals.fog.w));
+    if (polish & 1u) == 0u {
+        return mix(rgb, globals.fog_color.rgb, clamp(f * globals.fog_color.a, 0.0, 1.0));
+    }
     // Smoothstep-shaped aerial perspective (one multiply chain, no pow):
     // near terrain stays clear, distance melts in progressively.
     let fs = f * f * (3.0 - 2.0 * f);
@@ -601,14 +606,16 @@ fn freedom_shade_terrain(in: TerrainOut, texel: vec4<f32>, base_rgb: vec3<f32>, 
     let ore_pop = select(0.0, 0.34, (in.emission > 0u) || ((in.light_uv.x < 0.78) && ((cmax - cmin) > 0.30) && (cmax > 0.44)));
     rgb += texel.rgb * ore_pop * (1.0 + glow2 * 0.8);
 
-    // Style contrast / saturation / ACES tone curve
-    let lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-    let sat = select(select(1.12, 1.06, style == 2u), 1.26, style == 3u);
-    rgb = max(mix(vec3(lum), rgb, sat), vec3(0.0));
-    if style == 2u {
-        rgb = mix(rgb, freedom_aces(rgb * 1.10), 0.55);
-    } else {
-        rgb = rgb / (vec3(1.0) + rgb * 0.12);
+    // Style contrast / saturation / ACES tone curve (modulated by P4-503 grade toggle).
+    if (globals.emissive_count.z & 4u) != 0u {
+        let lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        let sat = select(select(1.12, 1.06, style == 2u), 1.26, style == 3u);
+        rgb = max(mix(vec3(lum), rgb, sat), vec3(0.0));
+        if style == 2u {
+            rgb = mix(rgb, freedom_aces(rgb * 1.10), 0.55);
+        } else {
+            rgb = rgb / (vec3(1.0) + rgb * 0.12);
+        }
     }
     return freedom_apply_aerial_fog(clamp(rgb, vec3(0.0), vec3(1.0)), in, style);
 }
@@ -634,7 +641,11 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
     let wave_b = fract(in.world_pos.z * 0.52 - in.world_pos.x * 0.19 - tick * 0.037);
     let tri_a = 1.0 - abs(wave_a * 2.0 - 1.0);
     let tri_b = 1.0 - abs(wave_b * 2.0 - 1.0);
-    let ripple_amt = select(select(0.055, 0.035, style == 2u), 0.085, style == 3u);
+    let ripple_amt = select(
+        0.0,
+        select(select(0.055, 0.035, style == 2u), 0.085, style == 3u),
+        (globals.emissive_count.z & 2u) != 0u
+    );
     let up_f = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
     n = normalize(n + vec3(tri_a - 0.5, 0.0, tri_b - 0.5) * (ripple_amt * (0.35 + 0.65 * up_f)));
     // Cheap quadratic Fresnel (ZERO pow(), ZERO sin/cos, ZERO sky_gradient)
@@ -655,7 +666,7 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
     let s8 = s4 * s4;
     // Where the two ripple bands cross, the highlight sparkles a little
     // brighter as they travel; kept to a modest swing around the base spec.
-    let shimmer = 0.82 + 0.36 * tri_a * tri_b;
+    let shimmer = select(1.0, 0.82 + 0.36 * tri_a * tri_b, (globals.emissive_count.z & 2u) != 0u);
     let spec = s8 * s8 * in.light_uv.x * shimmer;
 
     let final_rgb = freedom_apply_aerial_fog(

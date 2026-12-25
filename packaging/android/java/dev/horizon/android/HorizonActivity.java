@@ -686,7 +686,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         // An explicit OFF status (including the Vanilla preset) clears the
         // saved active shader; any other status only clears the pending
         // crash-guard marker and leaves the saved active shader intact.
-        if (status != null && status.startsWith("OFF")) {
+        if (status != null && (status.startsWith("OFF") || status.startsWith("Shader Error"))) {
             org.freedomsmp.client.FreedomGraphicsProbe.saveActiveShader(this, "");
         }
         org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);

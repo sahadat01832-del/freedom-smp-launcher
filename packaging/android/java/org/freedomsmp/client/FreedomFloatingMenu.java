@@ -43,9 +43,17 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.pumpkinvoice.app.NativeVoiceEngine;
 import org.pumpkinvoice.app.VoicePrefs;
 
@@ -134,12 +142,10 @@ public final class FreedomFloatingMenu {
     private volatile boolean paused = false;
     private volatile boolean micMuted = false;
     private volatile boolean deafened = false;
-    private volatile boolean megaphone = false;
     private volatile boolean pttMode = false;
     private volatile boolean pttHeld = false;
     private volatile boolean fpsEnabled = false;
     private volatile boolean selfSpeaking = false;
-    private volatile boolean manualCodeExpanded = false;
     private volatile boolean orbHiddenUntilResume = false;
 
     private int activePreset;
@@ -167,7 +173,10 @@ public final class FreedomFloatingMenu {
         }
     });
     private int lastIncomingTradeCount = 0;
-    private final FreedomHubTabs.Host hubHost = new FreedomHubTabs.Host() {
+    private int lastIncomingTpaCount = 0;
+    private long lastBadgeSyncMs = 0L;
+    private abstract static class HubHostAdapter implements FreedomHubTabs.Host, FreedomHubTabs.TpaBadgeHost {}
+    private final HubHostAdapter hubHost = new HubHostAdapter() {
         @Override public void onRequestFocusable(boolean focusable) { setPanelFocusable(focusable); }
         @Override public void onJumpToPay(String targetUser) {
             hubState.payTarget = targetUser;
@@ -208,6 +217,18 @@ public final class FreedomFloatingMenu {
                 tabShopBtn.setText(incomingCount > 0 ? ("🛒 Shop (" + incomingCount + ")") : "🛒 Shop");
             }
         }
+        @Override public void onTpaBadgeChanged(int incomingCount) {
+            if (incomingCount > lastIncomingTpaCount && incomingCount > 0) {
+                Toast.makeText(activity,
+                        "New TPA Request (" + incomingCount + ")! Open Freedom SMP -> Play",
+                        Toast.LENGTH_LONG).show();
+                if (orbBgDrawable != null) orbBgDrawable.setStroke(dp(3), COL_GOLD);
+            }
+            lastIncomingTpaCount = incomingCount;
+            if (tabPlayBtn != null) {
+                tabPlayBtn.setText(incomingCount > 0 ? ("🏠 Play (" + incomingCount + ")") : "🏠 Play");
+            }
+        }
         @Override public String getInventoryJson() {
             try {
                 String j = callbacks.getInventoryJson();
@@ -239,24 +260,39 @@ public final class FreedomFloatingMenu {
     private int perfBoostFlags = PERF_FLAGS_ALL;
     private String lastShopResultShown = "";
     private int currentRange = 48;
+    private List<String[]> bundledShaderPacks = null;
 
-    private static final String[][] SHADER_LIST = {
-            {"", "OFF (Vanilla 60+ FPS)", "OFF", "Crisp vanilla rendering — max FPS"},
-            {"freedom_lite_vivid.hshader", "Freedom Lite Vivid (4GB Fast)", "LOW", "Ultra-Lite • Vivid daylight & warm torches (55-60+ FPS)"},
-            {"freedom_lite_warm.hshader", "Freedom Golden Lite (4GB Fast)", "LOW", "Ultra-Lite • Warm sunrise tint & crisp water (55-60+ FPS)"},
-            {"freedom_lite_foliage.hshader", "Freedom Breeze Lite (4GB/6GB)", "LOW", "Ultra-Lite • Gentle waving leaves & bright daylight"},
-            {"crisp_contrast.hshader", "Crisp Contrast (Potato WGSL)", "LOW", "Ultra-Low • Zero-overhead terrain contrast"},
-            {"waving_foliage.hshader", "Waving Foliage (WGSL)", "LOW", "Low • Lively wind animation & warm sunlight"},
-            {"golden_hour.hshader", "Golden Hour (WGSL)", "LOW", "Low • Warm sunrise/sunset glow & gentle grade"},
-            {"crystal_water.hshader", "Crystal Water (WGSL)", "MED", "Balanced • Clear turquoise water & coastal sky"},
-            {"daybreak_medium.hshader", "Daybreak Balanced (WGSL)", "MED", "Balanced • Crisp directional lighting for Mali-G52"},
-            {"cave_ember.hshader", "Cave Ember Glow (WGSL)", "MED", "Balanced • Colored 3D torch, lava & soul-fire light"},
-            {"glow.hshader", "Softlight Glow (WGSL)", "MED", "Balanced • Soft glow & enriched world saturation"},
-            {"freedom_reflections.hshader", "Freedom Water & Shadows (WGSL)", "HIGH", "High • Planar reflections & 1024px shadows"},
-            {"cinema_grade.hshader", "Cinema Grade & Bloom (WGSL)", "HIGH", "High • Two-stage bloom & filmic curve"},
-            {"daybreak_ultra.hshader", "Daybreak Ultra (WGSL)", "ULTRA", "Ultra • Full bloom, rich daylight & reflections"},
-            {"vibrant_pbr.hshader", "Freedom Vibrant PBR (WGSL)", "ULTRA", "Ultra • LabPBR contrast & ACES tonemap"},
-    };
+    private List<String[]> loadBundledShaderCatalog() {
+        if (bundledShaderPacks != null) return bundledShaderPacks;
+        List<String[]> out = new ArrayList<>();
+        try (InputStream is = activity.getAssets().open("shaderpacks/catalog.json");
+             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+            JSONObject root = new JSONObject(sb.toString());
+            JSONArray arr = root.optJSONArray("packs");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject p = arr.optJSONObject(i);
+                    if (p == null) continue;
+                    String file = p.optString("file", "");
+                    if (!file.endsWith(".hshader")) continue;
+                    String name = p.optString("name", file);
+                    StringBuilder badge = new StringBuilder();
+                    if (p.optBoolean("shadow", false)) badge.append("Shadows");
+                    if (p.optBoolean("reflection", false)) badge.append(badge.length() > 0 ? " • Refl" : "Refl");
+                    if (p.optBoolean("sky", false)) badge.append(badge.length() > 0 ? " • Sky" : "Sky");
+                    if (p.optBoolean("material", false)) badge.append(badge.length() > 0 ? " • Mat" : "Mat");
+                    int post = p.optInt("post_passes", 0);
+                    if (post > 0) badge.append(badge.length() > 0 ? " • " : "").append(post).append(" Post");
+                    out.add(new String[]{file, name, badge.length() > 0 ? badge.toString() : "WGSL Pass"});
+                }
+            }
+        } catch (Throwable ignored) {}
+        bundledShaderPacks = out;
+        return out;
+    }
 
     // App-owned TYPE_APPLICATION_PANEL sub-windows (render above NativeActivity Vulkan surface)
     private WindowManager wm;
@@ -352,7 +388,9 @@ public final class FreedomFloatingMenu {
         try { callbacks.onSetVisualPolish(this.visualPolishFlags); } catch (Throwable ignored) {}
         try { callbacks.onSetNameplateHud(this.nameplateHudEnabled); } catch (Throwable ignored) {}
         if (!this.activeShader.isEmpty()) {
-            this.shaderRuntimeStatus = "Active (Native WGSL)";
+            this.shaderRuntimeStatus = "Pending: " + this.activeShader;
+        } else {
+            this.shaderRuntimeStatus = "OFF (Vanilla)";
         }
         this.mapOverlay = new FreedomMapOverlay(activity, new FreedomMapOverlay.Host() {
             @Override public String getPlayerPosJson() {
@@ -549,6 +587,11 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 if (st == null) return;
+                long nowMs = System.currentTimeMillis();
+                if (inMultiplayerSession && (nowMs - lastBadgeSyncMs) >= 15000L && mapOverlay != null) {
+                    lastBadgeSyncMs = nowMs;
+                    mapOverlay.triggerBadgeSyncAsync();
+                }
                 final NativeVoiceEngine.EngineState prev = lastState;
                 lastState = st;
                 final boolean hasNewShopToast = st.shopResult != null && !st.shopResult.isEmpty()
@@ -1769,7 +1812,7 @@ public final class FreedomFloatingMenu {
         lastTabRenderSig = computeTabRenderSig(activeTab, safeSt);
         if (activeTab == 0) {
             String status = safeSt.connected ? ("Voice " + safeSt.rttMs + "ms") : (inMultiplayerSession ? "Online" : "Singleplayer");
-            FreedomHubTabs.renderPlayAndTpaTab(activity, contentContainer, currentUsername, hubState, hubExec, ui, hubHost, null,
+            FreedomHubTabs.renderPlayAndTpaTab(activity, contentContainer, currentUsername, hubState, hubExec, ui, hubHost,
                     new FreedomHubTabs.QuickCmdSender() {
                         @Override public void send(String cmd) {
                             try { callbacks.onSendQuickCommand(cmd); } catch (Throwable ignored) {}
@@ -2338,124 +2381,7 @@ public final class FreedomFloatingMenu {
         }
     }
 
-    // ==================== TAB 2: SHOP ====================
-    private void renderShopTab(final NativeVoiceEngine.EngineState st) {
-        contentContainer.removeAllViews();
-
-        // Header: Balance pill + Refresh
-        LinearLayout top = makeRow();
-        TextView balPill = new TextView(activity);
-        balPill.setText("💰 " + st.shopBalance + " Coins");
-        balPill.setTextColor(COL_GOLD_BRIGHT);
-        balPill.setTextSize(13);
-        balPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        balPill.setPadding(dp(10), dp(6), dp(10), dp(6));
-        GradientDrawable bpBg = new GradientDrawable();
-        bpBg.setColor(COL_CARD);
-        bpBg.setCornerRadius(dp(10));
-        bpBg.setStroke(dp(1), 0x66F59E0B);
-        balPill.setBackground(bpBg);
-        top.addView(balPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        top.addView(makeSmallBtn("↻ Refresh", COL_CYAN, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                runVoiceTask(new Runnable() {
-                    @Override public void run() {
-                        NativeVoiceEngine eng = voice;
-                        if (eng != null) eng.requestShopSync();
-                    }
-                });
-                Toast.makeText(activity, "Syncing shop...", Toast.LENGTH_SHORT).show();
-            }
-        }));
-        contentContainer.addView(top);
-
-        // Category Filter Chips
-        HorizontalScrollView catScroll = new HorizontalScrollView(activity);
-        catScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout catRow = new LinearLayout(activity);
-        catRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] cats = {"All", "Food", "Minerals", "Combat", "Blocks", "Misc"};
-        for (final String cat : cats) {
-            boolean sel = cat.equalsIgnoreCase(shopCategory);
-            Button chip = makeSmallBtn(cat, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    shopCategory = cat;
-                    renderShopTab(lastState);
-                }
-            });
-            catRow.addView(chip);
-        }
-        catScroll.addView(catRow);
-        contentContainer.addView(catScroll, fullLp(6));
-
-        // Shop Result Banner
-        if (st.shopResult != null && !st.shopResult.isEmpty()) {
-            contentContainer.addView(makeInfoText("✓ " + st.shopResult, COL_EMERALD));
-        }
-
-        // Shop Items
-        if (st.shopItems.isEmpty()) {
-            contentContainer.addView(makeInfoText("Join Freedom SMP & tap Refresh to load Shop items.", COL_MUTED));
-            return;
-        }
-        int shown = 0;
-        for (final NativeVoiceEngine.ShopItem item : st.shopItems) {
-            if (!"All".equalsIgnoreCase(shopCategory)
-                    && (item.category == null || !item.category.equalsIgnoreCase(shopCategory))) {
-                continue;
-            }
-            shown++;
-            LinearLayout row = makeCardRow();
-            LinearLayout info = new LinearLayout(activity);
-            info.setOrientation(LinearLayout.VERTICAL);
-            TextView nameTv = new TextView(activity);
-            nameTv.setText(item.displayName + "  ×" + item.qty);
-            nameTv.setTextColor(COL_TEXT);
-            nameTv.setTextSize(11.5f);
-            nameTv.setTypeface(Typeface.DEFAULT_BOLD);
-            info.addView(nameTv);
-            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            if (item.price > 0) {
-                Button buyBtn = makeSmallBtn("Buy " + item.price + "c", st.shopBuying ? COL_BORDER : COL_EMERALD, new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        if (!st.shopBuying) {
-                            runVoiceTask(new Runnable() {
-                                @Override public void run() {
-                                    NativeVoiceEngine eng = voice;
-                                    if (eng != null) eng.buyShopItem(item.id);
-                                }
-                            });
-                        }
-                    }
-                });
-                buyBtn.setEnabled(!st.shopBuying);
-                row.addView(buyBtn);
-            }
-            if (item.sellPrice > 0) {
-                Button sellBtn = makeSmallBtn("Sell +" + item.sellPrice + "c", st.shopBuying ? COL_BORDER : COL_GOLD, new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        if (!st.shopBuying) {
-                            runVoiceTask(new Runnable() {
-                                @Override public void run() {
-                                    NativeVoiceEngine eng = voice;
-                                    if (eng != null) eng.sellShopItem(item.id);
-                                }
-                            });
-                        }
-                    }
-                });
-                sellBtn.setEnabled(!st.shopBuying);
-                row.addView(sellBtn);
-            }
-            contentContainer.addView(row);
-        }
-        if (shown == 0) {
-            contentContainer.addView(makeInfoText("No items in " + shopCategory + ".", COL_MUTED));
-        }
-    }
-
-    // ==================== TAB 3: PERF & SHADERS (LANDSCAPE 2-COLUMN) ====================
+    // ==================== TAB 4: PERF & SHADERS (LANDSCAPE 2-COLUMN) ====================
     private void renderGraphicsTab() {
         contentContainer.removeAllViews();
         final int savedPreset = FreedomGraphicsProbe.getSavedPreset(activity, activePreset);
@@ -2547,14 +2473,63 @@ public final class FreedomFloatingMenu {
             contentContainer.addView(gridRow, fullLp(4));
         }
 
-        // Shaders are separate from the quality preset: every tier works with
-        // Vanilla OFF or any built-in shader style.
-        contentContainer.addView(makeSectionLabel("SHADER STYLES (LIVE — BUILT-IN)"));
+        // Shaders are separate from the quality preset: show the real engine status,
+        // bundled native multi-pass `.hshader` packs, and honest fast lighting looks.
+        contentContainer.addView(makeSectionLabel("SHADER STATUS: " + shaderRuntimeStatus));
+        List<String[]> realPacks = loadBundledShaderCatalog();
+        if (!realPacks.isEmpty()) {
+            contentContainer.addView(makeSectionLabel("REAL SHADER PACKS (NATIVE WGSL • MULTI-PASS)"));
+            for (int i = 0; i < realPacks.size(); i += 2) {
+                LinearLayout gridRow = makeRow();
+                for (int col = 0; col < 2; col++) {
+                    int idx = i + col;
+                    if (idx < realPacks.size()) {
+                        final String[] pack = realPacks.get(idx);
+                        final String file = pack[0];
+                        final String title = pack[1];
+                        final String badge = pack[2];
+                        final boolean sel = file.equals(activeShader);
+
+                        LinearLayout tile = new LinearLayout(activity);
+                        tile.setOrientation(LinearLayout.VERTICAL);
+                        tile.setPadding(dp(9), dp(7), dp(9), dp(7));
+                        GradientDrawable bg = new GradientDrawable();
+                        bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                        bg.setCornerRadius(dp(10));
+                        bg.setStroke(dp(sel ? 2 : 1), sel ? COL_CYAN : COL_BORDER);
+                        tile.setBackground(bg);
+
+                        TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_CYAN : COL_TEXT);
+                        tTv.setTypeface(Typeface.DEFAULT_BOLD);
+                        tTv.setTextSize(10.5f);
+                        TextView dTv = makeInfoText(badge, COL_MUTED);
+                        dTv.setTextSize(9f);
+                        tile.addView(tTv);
+                        tile.addView(dTv);
+                        tile.setOnClickListener(new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                activeShader = file;
+                                shaderRuntimeStatus = "Loading " + title + "...";
+                                callbacks.onApplyShader(file);
+                                lastTabRenderSig = "";
+                                renderGraphicsTab();
+                            }
+                        });
+                        gridRow.addView(tile, weightLp(1f));
+                    } else {
+                        gridRow.addView(new View(activity), weightLp(1f));
+                    }
+                }
+                contentContainer.addView(gridRow, fullLp(4));
+            }
+        }
+
+        contentContainer.addView(makeSectionLabel("LITE LIGHTING LOOKS (FAST, NO SHADOWS)"));
         final String[][] styleCards = {
-            {"", "OFF (Vanilla)", "No shader • crisp vanilla look"},
-            {"complementary", "Complementary Clean", "Crisp sun • glowing ores"},
-            {"bsl", "BSL Soft", "Pastel light • silky water"},
-            {"sildur", "Sildur's Vibrant", "Vibrant sky • warm torch"}
+            {"", "OFF (Vanilla)", "Crisp vanilla • max FPS"},
+            {"complementary", "Complementary Lite", "Single-pass color & fog"},
+            {"bsl", "BSL Soft Lite", "Soft pastel tone • no shadows"},
+            {"sildur", "Sildur's Lite", "Vibrant saturation • no shadows"}
         };
         for (int i = 0; i < styleCards.length; i += 2) {
             LinearLayout gridRow = makeRow();
@@ -2869,89 +2844,6 @@ public final class FreedomFloatingMenu {
             }
         }));
         contentContainer.addView(diagRow);
-    }
-
-    private void renderQuickTab(final NativeVoiceEngine.EngineState st) {
-        contentContainer.removeAllViews();
-        contentContainer.addView(makeSectionLabel("QUICK ACTIONS"));
-
-        contentContainer.addView(makePillBtn("Reconnect Voice & Shop Relay", COL_CYAN, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                onServerJoined(currentUsername);
-                Toast.makeText(activity, "Reconnecting Voice & Shop...", Toast.LENGTH_SHORT).show();
-            }
-        }), fullLp(5));
-
-        contentContainer.addView(makePillBtn("Copy Freedom SMP Server IP", COL_CARD, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                String addr = prefs.getHost();
-                try {
-                    String envAddr = android.system.Os.getenv("FREEDOM_REMOTE_SERVER_ADDR");
-                    if (envAddr != null && !envAddr.isEmpty()) addr = envAddr;
-                    else addr = "stalling-indication.tun.ply.gg:39519";
-                } catch (Throwable ignored) { addr = "stalling-indication.tun.ply.gg:39519"; }
-                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("Freedom SMP", addr));
-                Toast.makeText(activity, "Copied: " + addr, Toast.LENGTH_SHORT).show();
-            }
-        }), fullLp(5));
-
-        contentContainer.addView(makePillBtn("Reset Auto-Graphics Tier", COL_CARD, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                callbacks.onResetAutoGraphics();
-                Toast.makeText(activity, "Auto-Graphics reset for next launch.", Toast.LENGTH_SHORT).show();
-            }
-        }), fullLp(5));
-
-        final boolean orbOn = isOrbEnabledPref(activity);
-        LinearLayout orbPrefRow = makeCardRow();
-        orbPrefRow.addView(makeInfoText("Show In-Game Floating Orb", COL_TEXT),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        orbPrefRow.addView(makeSmallBtn(orbOn ? "ON" : "OFF", orbOn ? COL_EMERALD : COL_ROSE, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                boolean next = !isOrbEnabledPref(activity);
-                setOrbEnabled(next);
-                Toast.makeText(activity,
-                        next ? "Floating Orb enabled" : "Floating Orb disabled (re-enable in Settings)",
-                        Toast.LENGTH_LONG).show();
-            }
-        }));
-        contentContainer.addView(orbPrefRow);
-
-        contentContainer.addView(makePillBtn("Hide Orb Until Next Pause/Resume", COL_ROSE, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                closePanelAnimated();
-                orbHiddenUntilResume = true;
-                detachOrbWindow();
-                Toast.makeText(activity, "Orb hidden until you pause/resume.", Toast.LENGTH_SHORT).show();
-            }
-        }), fullLp(5));
-    }
-
-    private void promptTeamName() {
-        final EditText input = new EditText(activity);
-        input.setHint("Team name (e.g. Dragons)");
-        new AlertDialog.Builder(activity)
-                .setTitle("Create / Join Voice Team")
-                .setView(input)
-                .setPositiveButton("Join", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        final String tn = input.getText().toString().trim();
-                        if (!tn.isEmpty()) {
-                            prefs.setTeamName(tn);
-                            prefs.setTeamMode(2);
-                            runVoiceTask(new Runnable() {
-                                @Override public void run() {
-                                    NativeVoiceEngine eng = voice;
-                                    if (eng != null) eng.setTeam(2, tn);
-                                }
-                            });
-                            pollVoiceAsync();
-                        }
-                    }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
     }
 
     // ==================== UI HELPERS ====================

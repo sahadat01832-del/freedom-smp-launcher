@@ -264,7 +264,7 @@ pub fn scan_runtime_hooks() -> Vec<String> {
 /// Audits loaded `.hmod` / `.zip` files in `mods/` and `resourcepacks/` under `game_home`.
 pub fn audit_loaded_mods(game_home: &Path) -> Vec<LoadedArtifact> {
     let mut out = Vec::new();
-    for sub in ["mods", "resourcepacks"] {
+    for sub in ["mods", "horizon-mods", "resourcepacks"] {
         let dir = game_home.join(sub);
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;

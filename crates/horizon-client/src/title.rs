@@ -2333,7 +2333,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     .ok()
                     .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
                     .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "1.5.0".to_owned());
+                    .unwrap_or_else(|| "1.6.0".to_owned());
                 #[cfg(target_os = "android")]
                 let version = format!(
                     "Freedom SMP {} · Android v{}",

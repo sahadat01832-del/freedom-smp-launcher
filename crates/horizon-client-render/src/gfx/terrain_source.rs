@@ -226,7 +226,7 @@ mod tests {
                 .iter()
                 .filter(|m| matches!(m.binding, Some(naga::Binding::Location { .. })))
                 .count(),
-            5
+            7
         );
     }
 

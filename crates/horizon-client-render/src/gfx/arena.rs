@@ -254,9 +254,30 @@ impl Arena {
     fn span(vertices: u64) -> u64 {
         vertices.max(1).next_multiple_of(GRAIN)
     }
-    /// Bytes of every page's buffer.
+    /// Bytes of every page's buffer (allocated capacity, including free ranges).
     pub fn bytes(&self) -> u64 {
         self.pages.iter().flatten().map(|p| p.capacity).sum::<u64>() * self.stride
+    }
+    /// Bytes currently occupied by live allocations across all pages.
+    pub fn live_bytes(&self) -> u64 {
+        self.pages
+            .iter()
+            .flatten()
+            .map(|p| p.capacity.saturating_sub(p.free_vertices()))
+            .sum::<u64>()
+            * self.stride
+    }
+    /// True if an existing non-closing page already has a contiguous free range
+    /// large enough for `vertices` without growing or allocating a new page.
+    pub fn can_fit_existing(&self, vertices: u64) -> bool {
+        let len = Self::span(vertices).min(self.page_limit);
+        let closing = self.closing;
+        self.pages.iter().enumerate().any(|(i, page)| {
+            closing != Some(i as u32)
+                && page
+                    .as_ref()
+                    .is_some_and(|p| p.free.0.values().any(|&free| free >= len))
+        })
     }
     /// The most vertices a page holds.
     pub fn page_vertices(&self) -> u64 {

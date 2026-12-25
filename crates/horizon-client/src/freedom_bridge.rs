@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(23)
+        .unwrap_or(24)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -265,13 +265,19 @@ pub fn saved_active_shader_from_env() -> Option<String> {
 pub fn builtin_shader_style_for(name: &str) -> Option<(u32, &'static str)> {
     let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "off" || lower == "vanilla" || lower == "none" {
-        Some((0, "OFF (Vanilla)"))
-    } else if lower.contains("complementary") {
-        Some((1, "Complementary Clean (Single-Pass)"))
+        return Some((0, "OFF (Vanilla)"));
+    }
+    // Real native WGSL `.hshader` packs must never be hijacked by the
+    // single-pass lite lighting look names below.
+    if lower.ends_with(".hshader") {
+        return None;
+    }
+    if lower.contains("complementary") {
+        Some((1, "Lite Look: Complementary (No Shadows)"))
     } else if lower.contains("bsl") {
-        Some((2, "BSL Soft (Single-Pass)"))
+        Some((2, "Lite Look: BSL Soft (No Shadows)"))
     } else if lower.contains("sildur") {
-        Some((3, "Sildur's Vibrant (Single-Pass)"))
+        Some((3, "Lite Look: Sildur Vibrant (No Shadows)"))
     } else {
         None
     }
@@ -330,10 +336,11 @@ pub fn frame_governor_enabled() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", true))
 }
 
-/// `FREEDOM_RENDER_THREAD` (default on in v1.5.0): dedicated render-thread handoff.
+/// `FREEDOM_RENDER_THREAD` (honestly default off until dedicated ANativeWindow
+/// ownership replaces the stub worker).
 pub fn render_thread_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_RENDER_THREAD", true))
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_RENDER_THREAD", false))
 }
 
 /// `FREEDOM_AUTO_LOD` (default on): automatic far-LOD ring when the real render
@@ -350,9 +357,9 @@ pub fn phase4_flags_summary() -> String {
         "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={},ALOD={}",
         flag("FREEDOM_UI_ZERO_BLOCK", true),
         flag("FREEDOM_TARGET_BUDGET_V2", true),
-        flag("FREEDOM_PACKED_TERRAIN", true),
+        flag("FREEDOM_PACKED_TERRAIN", false),
         flag("FREEDOM_GREEDY_MESH", true),
-        flag("FREEDOM_RENDER_THREAD", true),
+        flag("FREEDOM_RENDER_THREAD", false),
         flag("FREEDOM_FRAME_GOVERNOR", true),
         flag("FREEDOM_PIPELINE_CACHE", true),
         flag("FREEDOM_AUTO_LOD", true),
@@ -962,6 +969,16 @@ fn dimension_code(dimension: &str) -> i64 {
     }
 }
 
+pub fn set_map_snapshot_fast(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
+    MAP_X_MILLI.store((x * 1000.0).round() as i64, Ordering::Relaxed);
+    MAP_Y_MILLI.store((y * 1000.0).round() as i64, Ordering::Relaxed);
+    MAP_Z_MILLI.store((z * 1000.0).round() as i64, Ordering::Relaxed);
+    let yaw_tenths = (yaw * 10.0).round() as i32;
+    let packed = (dimension_code(dimension) << 32) | i64::from(yaw_tenths as u32);
+    MAP_YAW_DIM.store(packed, Ordering::Relaxed);
+    MAP_VALID.store(true, Ordering::Release);
+}
+
 pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
     let json = format!(
         "{{\"x\":{x:.2},\"y\":{y:.2},\"z\":{z:.2},\"yaw\":{yaw:.1},\"dimension\":\"{}\"}}",
@@ -970,13 +987,7 @@ pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
     if let Ok(mut g) = PLAYER_POS_JSON.lock() {
         *g = json;
     }
-    MAP_X_MILLI.store((x * 1000.0).round() as i64, Ordering::Relaxed);
-    MAP_Y_MILLI.store((y * 1000.0).round() as i64, Ordering::Relaxed);
-    MAP_Z_MILLI.store((z * 1000.0).round() as i64, Ordering::Relaxed);
-    let yaw_tenths = (yaw * 10.0).round() as i32;
-    let packed = (dimension_code(dimension) << 32) | i64::from(yaw_tenths as u32);
-    MAP_YAW_DIM.store(packed, Ordering::Relaxed);
-    MAP_VALID.store(true, Ordering::Release);
+    set_map_snapshot_fast(x, y, z, yaw, dimension);
 }
 
 /// Lock-free snapshot for `nativeReadMapSnapshot(long[])`: returns `None` until

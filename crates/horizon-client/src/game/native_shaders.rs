@@ -126,18 +126,24 @@ impl Game<'_> {
                 for p in &problems {
                     log::warn!("[FreedomShaders]   detail: {p}");
                 }
-                // Fall back to fast single-pass Complementary Clean inside core terrain/sky shaders
-                // (zero extra render targets, zero post-process overhead).
+                let first_err = problems
+                    .first()
+                    .map(|s| s.chars().take(80).collect::<String>())
+                    .unwrap_or_else(|| "invalid shader pack".to_owned());
+                // Never silently masquerade a failed `.hshader` pack as a
+                // single-pass filter look: revert cleanly to Vanilla OFF and
+                // report the exact shader error.
                 if let Some(renderer) = &mut self.renderer {
                     renderer.drop_shader_packs();
-                    renderer.set_builtin_shader_style(1);
+                    renderer.set_builtin_shader_style(0);
                 }
-                horizon_client::freedom_bridge::set_shader_runtime_status(
-                    "Complementary Clean (Single-Pass)",
-                );
-                self.system_message(Text::literal(
-                    "Switched to Complementary Clean (Single-Pass)".to_owned(),
-                ));
+                self.settings.horizon.shader_pack.clear();
+                self.native_shaders.picked.clear();
+                let status = format!("Shader Error: {first_err}");
+                horizon_client::freedom_bridge::set_shader_runtime_status(&status);
+                self.system_message(Text::literal(format!(
+                    "Shader pack {name} failed: {first_err}"
+                )));
             }
         }
     }

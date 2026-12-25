@@ -5067,7 +5067,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             let dx = f64::from(key.0 * 16 + 8) - camera.x;
             let dy = f64::from(key.1 * 16 + 8) - camera.y;
             let dz = f64::from(key.2 * 16 + 8) - camera.z;
-            let distance = dx * dx + dy * dy + dz * dz;
+            // Weight horizontal distance higher than vertical so ascending
+            // keeps the terrain directly beneath the player loaded.
+            let distance = dx * dx + dz * dz + dy * dy * 0.25;
             if worst.is_none_or(|(best, _)| distance > best) {
                 worst = Some((distance, key));
             }
@@ -5076,23 +5078,17 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             return false;
         };
         self.release_section(key);
+        if self.block_entities.remove(&key).is_some() {
+            self.block_entity_revision = next_block_entity_revision();
+        }
+        if self.light_blocks.remove(&key).is_some() {
+            self.light_revision += 1;
+        }
         self.set_detail(key, false);
         log::debug!("Horizon: arena budget evicted section {key:?}");
         true
     }
     pub fn upload(&mut self, key: SectionKey, mesh: &SectionMesh) {
-        // Phase 4 hard arena cap: when the arena is at its byte budget (so a
-        // new page or grow would be refused), evict the farthest resident
-        // sections first to free range for this mesh.
-        if self.arena.byte_budget() != u64::MAX {
-            let mut evicted = 0;
-            while self.arena.bytes() >= self.arena.byte_budget() && evicted < 8 {
-                if !self.evict_farthest_section(key) {
-                    break;
-                }
-                evicted += 1;
-            }
-        }
         self.occlusion.set(key, mesh.visibility);
         let changed = if mesh.block_entities.is_empty() {
             self.block_entities.remove(&key).is_some()
@@ -5124,7 +5120,33 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 .entry(key)
                 .or_insert_with(std::time::Instant::now);
         }
+        // Release this section's previous range first so updates reuse it
+        // instead of triggering unnecessary budget evictions.
         self.release_section(key);
+        // Phase 4 hard arena cap: only evict resident sections when the new
+        // mesh cannot fit in existing free space AND growing/adding a page
+        // would exceed the budget.
+        if self.arena.byte_budget() != u64::MAX {
+            let incoming = (mesh.solid.len() + mesh.translucent.len()) as u64;
+            if incoming > 0 && !self.arena.can_fit_existing(incoming) {
+                let incoming_bytes = incoming * std::mem::size_of::<TerrainVertex>() as u64;
+                if self.arena.bytes().saturating_add(incoming_bytes) > self.arena.byte_budget() {
+                    self.arena.trim();
+                    let mut evicted = 0;
+                    while !self.arena.can_fit_existing(incoming)
+                        && self.arena.bytes().saturating_add(incoming_bytes)
+                            > self.arena.byte_budget()
+                        && evicted < 8
+                    {
+                        if !self.evict_farthest_section(key) {
+                            break;
+                        }
+                        self.arena.trim();
+                        evicted += 1;
+                    }
+                }
+            }
+        }
         let section = self
             .upload_mesh(mesh)
             .map(|section| SectionGpu { fading, ..section });

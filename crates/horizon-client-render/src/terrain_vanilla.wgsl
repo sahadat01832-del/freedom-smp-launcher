@@ -262,7 +262,10 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     out.emission = 15u - (u32(round(color.a * 255.0)) & 15u);
     out.height = pos.y;
     out.spherical = length(pos);
-    out.cylindrical = max(length(pos.xz), abs(pos.y));
+    // When P4-503 atmospheric horizon fog is active, soften vertical cylindrical
+    // fade so ground beneath the player stays crisp when ascending at low RD.
+    let v_scale = select(1.0, 0.45, (globals.emissive_count.z & 1u) != 0u);
+    out.cylindrical = max(length(pos.xz), abs(pos.y) * v_scale);
     out.fade = fade_code(w);
     const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
     out.visibility = 1.0;
@@ -327,9 +330,11 @@ fn brightness(c: vec3<f32>) -> f32 {
     return solid_finish(in, texel, color);
 }
 fn solid_color(in: TerrainOut) -> vec4<f32> {
-    if faded(in.fade, in.local, in.clip.xy) { discard; }
+    // Sample before the per-pixel Bayer discard so textureSample stays in
+    // uniform control flow on Mali / Adreno drivers.
     // Bit 15 of the layer marks opaque leaves (forceOpaque): no alpha cutout.
     let texel = sprite(in.uv, in.layer & 0x7fffu);
+    if faded(in.fade, in.local, in.clip.xy) { discard; }
     if texel.a * in.color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     var color = texel * in.color;
     // terrain.fsh: the fade-in mixes toward the fog colour.

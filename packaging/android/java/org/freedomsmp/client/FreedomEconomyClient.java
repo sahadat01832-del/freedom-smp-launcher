@@ -161,7 +161,12 @@ public final class FreedomEconomyClient {
         if (username == null || username.trim().isEmpty()) return out;
         try {
             String u = URLEncoder.encode(username.trim(), "UTF-8");
-            String body = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/inbox?username=" + u);
+            String d = URLEncoder.encode(FreedomSecurityManager.computeDeviceHash(ctx), "UTF-8");
+            String t = URLEncoder.encode(FreedomSecurityManager.getSessionToken(ctx), "UTF-8");
+            String url = FreedomSecurityManager.getPublicHttpBaseUrl(ctx)
+                    + "/api/features/tpa/inbox?username=" + u + "&device_hash=" + d;
+            if (!t.isEmpty()) url += "&session_token=" + t;
+            String body = httpGet(url);
             if (body == null || body.isEmpty()) return out;
             JSONObject obj = new JSONObject(body);
             JSONArray arr = obj.optJSONArray("incoming");
@@ -334,8 +339,11 @@ public final class FreedomEconomyClient {
         try {
             String u = URLEncoder.encode(username != null ? username : "", "UTF-8");
             String d = URLEncoder.encode(FreedomSecurityManager.computeDeviceHash(ctx), "UTF-8");
-            String body = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(ctx)
-                    + "/api/economy/trade/inbox?username=" + u + "&device_hash=" + d);
+            String t = URLEncoder.encode(FreedomSecurityManager.getSessionToken(ctx), "UTF-8");
+            String url = FreedomSecurityManager.getPublicHttpBaseUrl(ctx)
+                    + "/api/economy/trade/inbox?username=" + u + "&device_hash=" + d;
+            if (!t.isEmpty()) url += "&session_token=" + t;
+            String body = httpGet(url);
             if (body == null || body.isEmpty()) return new InboxResult(false, incoming, outgoing);
             JSONObject obj = new JSONObject(body);
             parseOffers(obj.optJSONArray("incoming"), incoming);

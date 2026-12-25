@@ -53,7 +53,7 @@ public final class FreedomLauncherActivity extends Activity {
     private static final String PREFS = "freedom_account_prefs";
     private static final String KEY_USERNAME = "offline_username";
     private static final String KEY_SKINS_SEEDED = "starter_skins_seeded_v1";
-    private static final String KEY_SHADERS_EXTRACTED = "preinstalled_shaders_extracted_v4";
+    private static final String KEY_SHADERS_EXTRACTED_VER = "preinstalled_shaders_extracted_ver";
     private static final Pattern VALID_USER = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
 
     private FreedomGraphicsProbe.ProbeResult currentProbe;
@@ -1058,7 +1058,8 @@ public final class FreedomLauncherActivity extends Activity {
 
     private void extractPreinstalledShadersOnce() {
         SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (sp.getBoolean(KEY_SHADERS_EXTRACTED, false)) return;
+        int curVer = dev.horizon.android.BuildConfig.VERSION_CODE;
+        if (sp.getInt(KEY_SHADERS_EXTRACTED_VER, 0) >= curVer) return;
         try {
             String[] packs = getAssets().list("shaderpacks");
             if (packs == null || packs.length == 0) return;
@@ -1071,8 +1072,9 @@ public final class FreedomLauncherActivity extends Activity {
                 if (f.exists()) f.delete();
             }
             byte[] buf = new byte[16384];
+            int extracted = 0;
             for (String file : packs) {
-                if (!file.endsWith(".hshader")) continue;
+                if (!file.endsWith(".hshader") && !"catalog.json".equals(file)) continue;
                 File dest = new File(outDir, file);
                 // Always overwrite on upgrade so fixed WGSL packs replace old versions
                 try (InputStream in = getAssets().open("shaderpacks/" + file);
@@ -1080,6 +1082,7 @@ public final class FreedomLauncherActivity extends Activity {
                     int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                 }
+                if (file.endsWith(".hshader")) extracted++;
             }
             // Also sync into profiles/*/shaderpacks/ if profile directories exist
             File profilesDir = new File(getFilesDir(), "profiles");
@@ -1095,7 +1098,7 @@ public final class FreedomLauncherActivity extends Activity {
                             if (f.exists()) f.delete();
                         }
                         for (String file : packs) {
-                            if (!file.endsWith(".hshader")) continue;
+                            if (!file.endsWith(".hshader") && !"catalog.json".equals(file)) continue;
                             File dest = new File(pSh, file);
                             try (InputStream in = getAssets().open("shaderpacks/" + file);
                                  FileOutputStream out = new FileOutputStream(dest)) {
@@ -1106,7 +1109,9 @@ public final class FreedomLauncherActivity extends Activity {
                     }
                 }
             }
-            sp.edit().putBoolean(KEY_SHADERS_EXTRACTED, true).apply();
+            if (extracted > 0) {
+                sp.edit().putInt(KEY_SHADERS_EXTRACTED_VER, curVer).apply();
+            }
         } catch (Throwable ignored) {}
     }
 

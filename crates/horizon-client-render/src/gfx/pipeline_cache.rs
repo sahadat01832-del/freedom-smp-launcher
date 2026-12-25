@@ -19,7 +19,13 @@ fn shader_hash() -> String {
     let mut hasher = Sha256::new();
     hasher.update(include_bytes!("../terrain.wgsl"));
     hasher.update(include_bytes!("../terrain_vanilla.wgsl"));
+    hasher.update(include_bytes!("terrain_source.rs"));
+    hasher.update(include_bytes!("terrain_gles.wgsl.inc"));
     hasher.update(include_bytes!("../entity.wgsl"));
+    hasher.update(include_bytes!("../hdr.wgsl"));
+    hasher.update(include_bytes!("../world_post.wgsl"));
+    hasher.update(include_bytes!("../post_chain.wgsl"));
+    hasher.update(include_bytes!("../oit.wgsl"));
     let digest = hasher.finalize();
     // 16 hex chars are plenty to separate shader revisions in the key.
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()

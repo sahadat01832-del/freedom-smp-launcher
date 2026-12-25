@@ -179,28 +179,48 @@ pub fn merge_solid(solid: &mut Vec<TerrainVertex>) -> (usize, usize) {
     // Original vertices per (key, cell) so unmerged cells stay bit-exact.
     let mut originals: Vec<Option<[TerrainVertex; 4]>> = vec![None; quads_before];
     let mut order: Vec<(Key, [i32; 2], usize)> = Vec::new();
+    // Every quad that cannot be greedy-merged (AO-shaded, non-cube, sub-sprite,
+    // rotated, already marked, or duplicate cell) must survive untouched.
+    let mut passthrough: Vec<[TerrainVertex; 4]> = Vec::new();
     for (qi, quad) in solid.chunks_exact(4).enumerate() {
+        let qv = [quad[0], quad[1], quad[2], quad[3]];
         if let Some((key, cell, _, _)) = decode_quad(quad) {
             let grid = groups.entry(key).or_default();
             if grid.cells[cell[1] as usize][cell[0] as usize] {
+                passthrough.push(qv);
                 continue;
             }
             grid.cells[cell[1] as usize][cell[0] as usize] = true;
-            originals[qi] = Some([quad[0], quad[1], quad[2], quad[3]]);
+            originals[qi] = Some(qv);
             order.push((key, cell, qi));
+        } else {
+            passthrough.push(qv);
         }
     }
     if groups.is_empty() {
         return (quads_before, quads_before);
     }
     // Gather each group's grid and greedy-rectangle it.
-    let mut merged_quads: Vec<[TerrainVertex; 4]> = Vec::with_capacity(quads_before);
+    let mut merged_quads: Vec<[TerrainVertex; 4]> =
+        Vec::with_capacity(quads_before);
     let mut kept_cells: HashMap<(Key, [i32; 2]), [TerrainVertex; 4]> = HashMap::new();
     for (key, cell, qi) in order {
         kept_cells.insert((key, cell), originals[qi].unwrap());
     }
     let mut keys: Vec<Key> = groups.keys().copied().collect();
-    keys.sort_by_key(|k| (k.axis, k.plane, k.positive, k.layer, k.light, k.color));
+    keys.sort_by_key(|k| {
+        (
+            k.axis,
+            k.plane,
+            k.positive,
+            k.layer,
+            k.light,
+            k.color,
+            k.rel_a,
+            k.rel_b,
+            k.uv_bits,
+        )
+    });
     for key in keys {
         let grid = &groups[&key];
         let mut used = [[false; 16]; 16];
@@ -254,9 +274,12 @@ pub fn merge_solid(solid: &mut Vec<TerrainVertex>) -> (usize, usize) {
             }
         }
     }
-    let after = merged_quads.len();
+    let after = merged_quads.len() + passthrough.len();
     solid.clear();
     for q in merged_quads {
+        solid.extend_from_slice(&q);
+    }
+    for q in passthrough {
         solid.extend_from_slice(&q);
     }
     (quads_before, after)
@@ -378,5 +401,80 @@ pub(crate) mod tests {
         // empty input unchanged and does not panic.
         let mut empty = Vec::new();
         assert_eq!(merge_solid(&mut empty), (0, 0));
+    }
+
+    #[test]
+    fn mixed_ao_non_full_duplicate_and_mergeable_quads_all_survive() {
+        let mut solid = Vec::new();
+        // 2x2 mergeable flat faces (4 quads -> 1 merged quad).
+        for z in 0..2 {
+            for x in 0..2 {
+                solid.extend_from_slice(&quad([x as f32, 4.0, z as f32], 5, 0xFFAA_BBCC, 0xF000));
+            }
+        }
+        // Duplicate face occupying the same cell as (0, 4, 0) must not be dropped.
+        let dup = quad([0.0, 4.0, 0.0], 5, 0xFFAA_BBCC, 0xF000);
+        solid.extend_from_slice(&dup);
+        // Smooth-lit / AO-shaded face (non-uniform vertex colors).
+        let mut ao_quad = quad([3.0, 4.0, 0.0], 7, 0xFFFF_FFFF, 0xE000);
+        ao_quad[0].color = 0xFF80_8080;
+        ao_quad[2].light = 0xD000;
+        solid.extend_from_slice(&ao_quad);
+        // Non-full-cube slab / half-height face.
+        let slab = [
+            TerrainVertex::new([5.0, 4.5, 0.0], [0.0, 0.0], 9, 0xFF11_2233, 0xC000),
+            TerrainVertex::new([6.0, 4.5, 0.0], [1.0, 0.0], 9, 0xFF11_2233, 0xC000),
+            TerrainVertex::new([6.0, 4.5, 1.0], [1.0, 1.0], 9, 0xFF11_2233, 0xC000),
+            TerrainVertex::new([5.0, 4.5, 1.0], [0.0, 1.0], 9, 0xFF11_2233, 0xC000),
+        ];
+        solid.extend_from_slice(&slab);
+        // Sub-sprite / flower / plant face.
+        let mut plant = quad([7.0, 4.0, 0.0], 11, 0xFF44_5566, 0xF000);
+        plant[1].uv[0] /= 2;
+        plant[2].uv[0] /= 2;
+        solid.extend_from_slice(&plant);
+
+        let (before, after) = merge_solid(&mut solid);
+        let quad_eq = |a: &[TerrainVertex], b: &[TerrainVertex; 4]| {
+            a.len() == 4
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| bytemuck::bytes_of(x) == bytemuck::bytes_of(y))
+        };
+        assert_eq!(before, 8);
+        // 4 mergeable -> 1, plus 4 passthrough quads (dup + ao + slab + plant) = 5.
+        assert_eq!(after, 5);
+        assert_eq!(solid.len(), 5 * 4);
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &dup)));
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &ao_quad)));
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &slab)));
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &plant)));
+    }
+
+    #[test]
+    fn single_cube_with_ao_and_plant_preserves_all_quads() {
+        let quad_eq = |a: &[TerrainVertex], b: &[TerrainVertex; 4]| {
+            a.len() == 4
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| bytemuck::bytes_of(x) == bytemuck::bytes_of(y))
+        };
+        let cube = quad([0.0, 0.0, 0.0], 1, 0xFFFF_FFFF, 0xF000);
+        let mut ao = quad([1.0, 0.0, 0.0], 2, 0xFFFF_FFFF, 0xF000);
+        ao[1].color = 0xFF99_9999;
+        let mut plant = quad([2.0, 0.0, 0.0], 3, 0xFF22_AA22, 0xF000);
+        for v in &mut plant {
+            v.uv[1] /= 2;
+        }
+        let mut solid = Vec::new();
+        solid.extend_from_slice(&cube);
+        solid.extend_from_slice(&ao);
+        solid.extend_from_slice(&plant);
+        let (before, after) = merge_solid(&mut solid);
+        assert_eq!((before, after), (3, 3));
+        assert_eq!(solid.len(), 12);
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &cube)));
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &ao)));
+        assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &plant)));
     }
 }

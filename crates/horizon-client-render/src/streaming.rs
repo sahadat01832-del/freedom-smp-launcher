@@ -922,6 +922,7 @@ impl Streaming {
         self.lighting.remove(&key);
         self.light_snapshots.remove(&key);
         world.chunks.insert(key, Arc::new(chunk));
+        world.revision = world.revision.wrapping_add(1);
         self.lit.insert(key);
         self.generated_total += 1;
         for dz in -1..=1 {

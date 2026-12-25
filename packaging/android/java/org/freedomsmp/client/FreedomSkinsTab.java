@@ -31,12 +31,14 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -130,6 +132,9 @@ public final class FreedomSkinsTab {
         container.removeAllViews();
         final String curModel = getSelectedModel(activity);
         final String curId = getSelectedSkinId(activity);
+
+        // Achievements & Permanent Custom Level (Lv. 1–100) compact card
+        renderAchievementsCard(activity, container, username, exec, ui);
 
         // Header: + Add Skin | Classic / Slim toggle
         LinearLayout top = makeRow(activity, 2);
@@ -361,13 +366,28 @@ public final class FreedomSkinsTab {
             @Override public void run() {
                 byte[] bytes = loadSkinBytes(ctx, skinId);
                 if (bytes == null) return;
-                // Write locally so Horizon's wardrobe/appearance picks it up offline too.
+                // Write locally so Horizon's official appearance loader (`horizon-appearance.json`)
+                // AND `horizon_skin/active_skin.png` apply the selected skin offline too.
                 try {
                     File localDir = new File(ctx.getFilesDir(), "horizon_skin");
                     if (!localDir.exists()) localDir.mkdirs();
-                    try (FileOutputStream fos = new FileOutputStream(new File(localDir, "active_skin.png"))) {
+                    File skinFile = new File(localDir, "active_skin.png");
+                    try (FileOutputStream fos = new FileOutputStream(skinFile)) {
                         fos.write(bytes);
                         fos.flush();
+                    }
+                    try (FileOutputStream mfos = new FileOutputStream(new File(localDir, "active_skin_model.txt"))) {
+                        mfos.write((model != null ? model : "classic").getBytes(StandardCharsets.UTF_8));
+                        mfos.flush();
+                    }
+                    JSONObject app = new JSONObject();
+                    app.put("schema", 1);
+                    app.put("skin", skinFile.getAbsolutePath());
+                    app.put("slim", "slim".equalsIgnoreCase(model));
+                    app.put("hide_cape", false);
+                    try (FileOutputStream afos = new FileOutputStream(new File(ctx.getFilesDir(), "horizon-appearance.json"))) {
+                        afos.write(app.toString().getBytes(StandardCharsets.UTF_8));
+                        afos.flush();
                     }
                 } catch (Throwable ignored) {}
                 if (username == null || username.trim().isEmpty()) return;
@@ -408,6 +428,11 @@ public final class FreedomSkinsTab {
                                     : new File(appCtx.getFilesDir(), "resourcepacks");
                             File target = new File(sub, oldFile);
                             if (target.isFile()) target.delete();
+                            if ("hmod".equalsIgnoreCase(oldKind)) {
+                                updateHorizonModsTxt(appCtx, oldFile, false);
+                            } else {
+                                updateOptionsResourcePacks(appCtx, oldFile, false);
+                            }
                             sp.edit().remove(KEY_EVENT_PACK_FILE).remove(KEY_EVENT_PACK_ID).apply();
                         }
                         return;
@@ -426,6 +451,11 @@ public final class FreedomSkinsTab {
                     File tmp = new File(sub, fname + ".part");
                     File out = new File(sub, fname);
                     if (downloadAndVerifySha256(url, tmp, sha) && tmp.renameTo(out)) {
+                        if ("hmod".equalsIgnoreCase(kind)) {
+                            updateHorizonModsTxt(appCtx, fname, true);
+                        } else {
+                            updateOptionsResourcePacks(appCtx, fname, true);
+                        }
                         sp.edit().putString(KEY_EVENT_PACK_FILE, fname)
                                 .putString(KEY_EVENT_PACK_KIND, kind)
                                 .putString(KEY_EVENT_PACK_ID, id).apply();
@@ -516,6 +546,172 @@ public final class FreedomSkinsTab {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    private static void renderAchievementsCard(
+            final Activity activity,
+            LinearLayout container,
+            final String username,
+            ExecutorService exec,
+            final Handler ui) {
+        final LinearLayout card = new LinearLayout(activity);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(activity, 9), dp(activity, 7), dp(activity, 9), dp(activity, 7));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(COL_CARD);
+        bg.setCornerRadius(dp(activity, 10));
+        bg.setStroke(dp(activity, 1), 0x66F59E0B);
+        card.setBackground(bg);
+
+        final TextView title = new TextView(activity);
+        title.setText("🏆 ACHIEVEMENT LEVEL");
+        title.setTextColor(COL_GOLD_BRIGHT);
+        title.setTextSize(10.5f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        final TextView sub = new TextView(activity);
+        sub.setText(username == null || username.trim().isEmpty()
+                ? "Sign in on Freedom SMP to track permanent Lv. 1–100."
+                : "Loading profile...");
+        sub.setTextColor(COL_MUTED);
+        sub.setTextSize(9.5f);
+        card.addView(sub);
+
+        final View barTrack = new View(activity);
+        final View barFill = new View(activity);
+        GradientDrawable trBg = new GradientDrawable();
+        trBg.setColor(0xFF1E293B);
+        trBg.setCornerRadius(dp(activity, 3));
+        barTrack.setBackground(trBg);
+        GradientDrawable fiBg = new GradientDrawable();
+        fiBg.setColor(COL_EMERALD);
+        fiBg.setCornerRadius(dp(activity, 3));
+        barFill.setBackground(fiBg);
+        android.widget.FrameLayout barWrap = new android.widget.FrameLayout(activity);
+        barWrap.addView(barTrack, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 5)));
+        barWrap.addView(barFill, new android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 5)));
+        barFill.setPivotX(0f);
+        barFill.setScaleX(0.02f);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 5));
+        bLp.topMargin = dp(activity, 4);
+        card.addView(barWrap, bLp);
+
+        container.addView(card, fullLp(activity, 2));
+        if (username == null || username.trim().isEmpty()) return;
+
+        final Context appCtx = activity.getApplicationContext();
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    String u = URLEncoder.encode(username.trim(), "UTF-8");
+                    String raw = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(appCtx)
+                            + "/api/features/profile?username=" + u);
+                    if (raw == null || raw.isEmpty()) return;
+                    JSONObject o = new JSONObject(raw);
+                    if (!o.optBoolean("ok", false)) return;
+                    final int level = o.optInt("level", 1);
+                    final long ap = o.optLong("ap", 0L);
+                    final long nextAp = Math.max(ap + 1L, o.optLong("next_level_ap", 100L));
+                    final long bal = o.optLong("balance", 0L);
+                    final long mins = o.optLong("playtime_secs", 0L) / 60L;
+                    JSONArray achs = o.optJSONArray("achievements");
+                    final int achCount = achs != null ? achs.length() : 0;
+                    final float pct = Math.max(0.03f, Math.min(1f, (float) ap / (float) nextAp));
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (activity.isFinishing() || activity.isDestroyed()) return;
+                            title.setText("🏆 LV. " + level + "  •  " + ap + " / " + nextAp + " AP  (" + achCount + " badges)");
+                            sub.setText("Permanent (kept on death)  •  " + bal + "c  •  " + mins + "m played");
+                            sub.setTextColor(COL_TEXT);
+                            barFill.setScaleX(pct);
+                        }
+                    });
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void updateOptionsResourcePacks(Context ctx, String fname, boolean enable) {
+        try {
+            File opts = new File(ctx.getFilesDir(), "options.txt");
+            String entry = "file/" + fname;
+            List<String> lines = new ArrayList<>();
+            boolean found = false;
+            if (opts.isFile()) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(opts), StandardCharsets.UTF_8))) {
+                    String l;
+                    while ((l = br.readLine()) != null) {
+                        if (l.startsWith("resourcePacks:")) {
+                            found = true;
+                            String rawArr = l.substring("resourcePacks:".length()).trim();
+                            JSONArray arr;
+                            try { arr = new JSONArray(rawArr); } catch (Throwable ignored) { arr = new JSONArray(); }
+                            JSONArray next = new JSONArray();
+                            boolean present = false;
+                            for (int i = 0; i < arr.length(); i++) {
+                                String s = arr.optString(i, "");
+                                if (s.equals(entry)) {
+                                    present = true;
+                                    if (enable) next.put(s);
+                                } else {
+                                    next.put(s);
+                                }
+                            }
+                            if (enable && !present) next.put(entry);
+                            lines.add("resourcePacks:" + next.toString());
+                        } else {
+                            lines.add(l);
+                        }
+                    }
+                }
+            }
+            if (!found && enable) {
+                JSONArray next = new JSONArray();
+                next.put("vanilla");
+                next.put(entry);
+                lines.add("resourcePacks:" + next.toString());
+            }
+            if (!lines.isEmpty()) {
+                try (FileOutputStream fos = new FileOutputStream(opts)) {
+                    for (String l : lines) {
+                        fos.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
+                    fos.flush();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void updateHorizonModsTxt(Context ctx, String fname, boolean enable) {
+        try {
+            File f = new File(ctx.getFilesDir(), "horizon-mods.txt");
+            List<String> lines = new ArrayList<>();
+            boolean present = false;
+            if (f.isFile()) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                    String l;
+                    while ((l = br.readLine()) != null) {
+                        if (l.trim().equals(fname)) {
+                            present = true;
+                            if (enable) lines.add(l);
+                        } else {
+                            lines.add(l);
+                        }
+                    }
+                }
+            }
+            if (enable && !present) lines.add(fname);
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                for (String l : lines) {
+                    fos.write((l + "\n").getBytes(StandardCharsets.UTF_8));
+                }
+                fos.flush();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static LinearLayout makeRow(Activity a, int topDp) {

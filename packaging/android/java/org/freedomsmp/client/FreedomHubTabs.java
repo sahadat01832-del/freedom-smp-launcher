@@ -147,7 +147,7 @@ public final class FreedomHubTabs {
                         @Override public void run() {
                             if (activity.isFinishing() || activity.isDestroyed()) return;
                             host.onTradeBadgeChanged(inc);
-                            if (tpaCnt > 0 && host instanceof TpaBadgeHost) {
+                            if (host instanceof TpaBadgeHost) {
                                 ((TpaBadgeHost) host).onTpaBadgeChanged(tpaCnt);
                             }
                             host.onRefreshActiveTab();
@@ -645,12 +645,22 @@ public final class FreedomHubTabs {
         }
 
         if (!st.outgoingTrades.isEmpty()) {
-            container.addView(makeSection(activity, "OUTGOING OFFERS (" + st.outgoingTrades.size() + ")"));
-            for (FreedomEconomyClient.TradeOffer offer : st.outgoingTrades) {
+            container.addView(makeSection(activity, "WAITING ON OTHER PLAYER (" + st.outgoingTrades.size() + ")"));
+            for (final FreedomEconomyClient.TradeOffer offer : st.outgoingTrades) {
                 long rem = Math.max(0L, offer.expiresAt - nowSec);
-                container.addView(makeInfo(activity,
-                        "• To " + offer.buyer + ": " + offer.summary() + " for " + offer.price + "c (" + offer.status + ", " + rem + "s)",
+                LinearLayout card = makeCardRow(activity, 3);
+                card.setOrientation(LinearLayout.VERTICAL);
+                String waiting = offer.turnUser.isEmpty() ? offer.buyer : offer.turnUser;
+                card.addView(makeInfo(activity,
+                        "• " + offer.seller + " → " + offer.buyer + ": " + offer.summary()
+                                + " for " + offer.price + "c (waiting on " + waiting + ", " + rem + "s)",
                         COL_MUTED));
+                card.addView(makeSmallBtn(activity, "Cancel", COL_ROSE, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        sendTradeResponse(activity, container, username, st, exec, ui, host, offer.id, "decline", 0L);
+                    }
+                }));
+                container.addView(card);
             }
         }
     }
@@ -797,7 +807,6 @@ public final class FreedomHubTabs {
             final ExecutorService exec,
             final Handler ui,
             final Host host,
-            final java.util.concurrent.Callable<Void> ignored,
             final QuickCmdSender cmdSender,
             final String serverStatusLine) {
         container.removeAllViews();

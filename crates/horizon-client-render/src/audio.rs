@@ -288,6 +288,10 @@ fn decode(path: &Path) -> Option<(Vec<f32>, u32)> {
         .make(&track.codec_params, &DecoderOptions::default())
         .ok()?;
     let mut mono = Vec::new();
+    // On Android, cap a single decoded music/stream buffer to keep native heap
+    // bounded when multiple ambient tracks start in sequence.
+    #[cfg(target_os = "android")]
+    let max_samples: usize = 4_000_000; // ~16 MiB f32 mono (~90s @ 44.1kHz)
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != id {
             continue;
@@ -302,7 +306,12 @@ fn decode(path: &Path) -> Option<(Vec<f32>, u32)> {
         for frame in samples.samples().chunks(channels) {
             mono.push(frame.iter().sum::<f32>() / channels as f32);
         }
+        #[cfg(target_os = "android")]
+        if mono.len() >= max_samples {
+            break;
+        }
     }
+    mono.shrink_to_fit();
     Some((mono, rate))
 }
 /// A sound file without its variant number (`mob/creeper/say2.ogg` is `mob/creeper/say`): each
@@ -444,14 +453,25 @@ impl Backend for MixerBackend {
         let cacheable_stream = !sound.stream
             || fs::metadata(&file).is_ok_and(|m| m.len() <= 512 * 1024);
         if !cacheable_stream {
+            static ACTIVE_STREAMS: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if cfg!(target_os = "android")
+                && ACTIVE_STREAMS.load(std::sync::atomic::Ordering::Relaxed) >= 1
+            {
+                attach(&self.mixer, channel, None, looping);
+                return;
+            }
             let mixer = self.mixer.clone();
+            ACTIVE_STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Err(err) = std::thread::Builder::new()
                 .name("sound-stream".into())
                 .spawn(move || {
                     let samples = decode(&file).map(|(s, r)| (Arc::new(s), r));
+                    ACTIVE_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     attach(&mixer, channel, samples, looping);
                 })
             {
+                ACTIVE_STREAMS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 log::warn!("Could not spawn sound-stream thread: {err}");
                 attach(&self.mixer, channel, None, looping);
             }

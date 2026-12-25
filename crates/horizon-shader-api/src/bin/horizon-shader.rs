@@ -3,11 +3,15 @@
 //! - `new <dir> [--template post|sky|material] [--name "Name"]`: a pack from a template.
 //! - `check <pack>... [--json]`: the check the game, the launcher and the registry run.
 //! - `pack <dir> [--out <file.hshader>]`: check, then write the reproducible `.hshader`.
-use horizon_shader_api::{EXTENSION, MANIFEST, Pack, Problem, check, package::sha256_hex};
+//! - `export-builtins <dir>`: check and write all built-in `.hshader` packs plus `catalog.json`.
+use horizon_shader_api::{
+    EXTENSION, MANIFEST, Pack, Problem, all_horizon_shader_packs, builtin_shader_pack, check,
+    package::sha256_hex,
+};
 use serde::Serialize;
 use std::{path::Path, process::ExitCode};
 
-const USAGE: &str = "usage: horizon-shader new <dir> [--template post|sky|material] [--name \"Name\"] | check <pack>... [--json] | pack <dir> [--out <file.hshader>]";
+const USAGE: &str = "usage: horizon-shader new <dir> [--template post|sky|material] [--name \"Name\"] | check <pack>... [--json] | pack <dir> [--out <file.hshader>] | export-builtins <dir>";
 
 /// (template, its files as (name, text)).
 const TEMPLATES: [(&str, [(&str, &str); 2]); 3] = [
@@ -52,6 +56,7 @@ fn main() -> ExitCode {
         Some("new") => new(&args[1..]),
         Some("check") => check_command(&args[1..]),
         Some("pack") => pack(&args[1..]),
+        Some("export-builtins") => export_builtins(&args[1..]),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -303,5 +308,60 @@ fn pack(args: &[String]) -> Result<(), String> {
     );
     std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("Wrote {} (sha256 {})", out.display(), sha256_hex(&bytes));
+    Ok(())
+}
+
+fn export_builtins(args: &[String]) -> Result<(), String> {
+    let [dir] = positional(args, &[])
+        .try_into()
+        .map_err(|_| USAGE.to_string())?;
+    let out_dir = Path::new(&dir);
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    let mut catalog = Vec::new();
+    for (id, name, desc, _) in all_horizon_shader_packs() {
+        let Some(pack) = builtin_shader_pack(id) else {
+            eprintln!("skip {id}: not implemented in builtin_shader_pack");
+            continue;
+        };
+        if let Err(problems) = check(&pack) {
+            eprintln!("skip {id}: failed check ({} problems)", problems.len());
+            for p in problems {
+                eprintln!("  {p}");
+            }
+            continue;
+        }
+        let bytes = pack.package()?;
+        let filename = format!("{id}.{EXTENSION}");
+        let file = out_dir.join(&filename);
+        std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        let m = &pack.manifest;
+        let has_shadow = m.shadow.is_some();
+        let has_reflection = m.reflection.is_some();
+        let has_sky = m.sky.is_some();
+        let has_material = m.material.is_some();
+        let post_passes = m.post.len();
+        println!(
+            "OK {filename} ({} B) shadow={has_shadow} refl={has_reflection} sky={has_sky} mat={has_material} post={post_passes}",
+            bytes.len()
+        );
+        catalog.push(serde_json::json!({
+            "id": id,
+            "file": filename,
+            "name": name,
+            "description": desc,
+            "bytes": bytes.len(),
+            "sha256": sha256_hex(&bytes),
+            "shadow": has_shadow,
+            "reflection": has_reflection,
+            "sky": has_sky,
+            "material": has_material,
+            "post_passes": post_passes,
+        }));
+    }
+    let cat_path = out_dir.join("catalog.json");
+    let cat_json = serde_json::to_string_pretty(&serde_json::json!({ "packs": catalog }))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&cat_path, cat_json).map_err(|e| format!("{}: {e}", cat_path.display()))?;
+    println!("Wrote {} ({} packs)", cat_path.display(), catalog.len());
     Ok(())
 }

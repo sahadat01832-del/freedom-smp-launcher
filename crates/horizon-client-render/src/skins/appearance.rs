@@ -24,7 +24,39 @@ pub fn configure(home: &Path) -> Result<(), String> {
         Ok(bytes)
     }) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Check Freedom SMP launcher's offline skin drop-in inside game home
+            // or `FREEDOM_FILES_DIR` when `horizon-appearance.json` isn't present.
+            let mut roots = vec![home.to_path_buf()];
+            if let Some(dir) = std::env::var_os("FREEDOM_FILES_DIR") {
+                roots.push(std::path::PathBuf::from(dir));
+            }
+            for root in roots {
+                let fallback_png = root.join("horizon_skin").join("active_skin.png");
+                if fallback_png.is_file()
+                    && let Ok(data) = std::fs::read(&fallback_png)
+                    && data.len() <= 1024 * 1024
+                    && let Ok((w, h, rgba)) = crate::hud::decode_bytes(&data)
+                    && w == 64
+                    && (h == 32 || h == 64)
+                    && let Some(processed) = super::process_legacy_skin(w, h, &rgba)
+                {
+                    let slim = std::fs::read_to_string(
+                        root.join("horizon_skin").join("active_skin_model.txt"),
+                    )
+                    .is_ok_and(|s| s.trim().eq_ignore_ascii_case("slim"));
+                    *CURRENT
+                        .write()
+                        .map_err(|_| "Appearance state unavailable")? = Some(Arc::new(Appearance {
+                        skin: Some((processed, slim)),
+                        cape: None,
+                        hide_cape: false,
+                    }));
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
         Err(_) => return Err("Could not read the appearance handoff".into()),
     };
     if bytes.len() > 65536 {
