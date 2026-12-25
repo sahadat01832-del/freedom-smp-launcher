@@ -58,11 +58,11 @@ pub fn flags() -> &'static Phase4Flags {
     FLAGS.get_or_init(|| Phase4Flags {
         ui_zero_block: env_flag(FLAG_UI_ZERO_BLOCK, true),
         target_budget_v2: env_flag(FLAG_TARGET_BUDGET_V2, true),
-        packed_terrain: env_flag(FLAG_PACKED_TERRAIN, false),
-        greedy_mesh: env_flag(FLAG_GREEDY_MESH, false),
-        render_thread: env_flag(FLAG_RENDER_THREAD, false),
-        frame_governor: env_flag(FLAG_FRAME_GOVERNOR, false),
-        pipeline_cache: env_flag(FLAG_PIPELINE_CACHE, false),
+        packed_terrain: env_flag(FLAG_PACKED_TERRAIN, true),
+        greedy_mesh: env_flag(FLAG_GREEDY_MESH, true),
+        render_thread: env_flag(FLAG_RENDER_THREAD, true),
+        frame_governor: env_flag(FLAG_FRAME_GOVERNOR, true),
+        pipeline_cache: env_flag(FLAG_PIPELINE_CACHE, true),
         auto_lod: env_flag(FLAG_AUTO_LOD, true),
     })
 }

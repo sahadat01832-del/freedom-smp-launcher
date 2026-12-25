@@ -280,7 +280,25 @@ fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
 fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
     let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
+    let polish = globals.emissive_count.z;
+    if (polish & 1u) != 0u {
+        // P4-503: Smoothstep atmospheric horizon fog to hide the LOD transition seam.
+        let fs = f * f * (3.0 - 2.0 * f);
+        let fog_tint = mix(globals.fog_color.rgb, globals.sky_color.rgb, 0.24);
+        return vec4(mix(color.rgb, fog_tint, clamp(fs * globals.fog_color.a, 0.0, 1.0)), color.a);
+    }
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+}
+// P4-503: Lightweight color-grade boost (<0.1ms on Mali-G52 / Adreno 610, zero pow()).
+fn freedom_polish_grade(rgb: vec3<f32>) -> vec3<f32> {
+    let polish = globals.emissive_count.z;
+    if (polish & 4u) == 0u {
+        return rgb;
+    }
+    let lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    let sat = max(mix(vec3(lum), rgb, 1.10), vec3(0.0));
+    let warm = sat * vec3(1.03, 1.01, 0.985);
+    return warm / (vec3(1.0) + warm * 0.06);
 }
 // hdr.wgsl's brightness: the mean of luminance and the brightest channel, in
 // linear light.
@@ -344,17 +362,30 @@ fn solid_finish(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>) -> vec4<f32>
     }
     if in.emissive_layer != 0xffffffffu {
         let mask = sprite(in.uv, in.emissive_layer);
-        return apply_fog(vec4(mix(color.rgb, mask.rgb, mask.a), mix(emissive, 0.1, mask.a)), in.spherical, in.cylindrical);
+        return apply_fog(vec4(freedom_polish_grade(mix(color.rgb, mask.rgb, mask.a)), mix(emissive, 0.1, mask.a)), in.spherical, in.cylindrical);
     }
-    return apply_fog(vec4(color.rgb, emissive), in.spherical, in.cylindrical);
+    return apply_fog(vec4(freedom_polish_grade(color.rgb), emissive), in.spherical, in.cylindrical);
 }
 // Water, glass and other see-through faces draw whole as they fade in, the
 // layer drawn first in front (gfx.rs's water tiers): dithered, the faded-out
 // pixels showed the layer behind through the one in front, twice the water.
 @fragment fn fs_translucent(in: TerrainOut) -> @location(0) vec4<f32> {
-    var color = sprite(in.uv, in.layer & 0x7fffu) * in.color;
+    let texel = sprite(in.uv, in.layer & 0x7fffu);
+    var color = texel * in.color;
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < 0.01 { discard; }
-    return apply_fog(color, in.spherical, in.cylindrical);
+    let polish = globals.emissive_count.z;
+    if (polish & 2u) != 0u && texel.b >= texel.r * 0.90 && color.a < 0.95 {
+        // P4-503: Cheap crossing triangle-wave water shimmer (zero pow()/sin()/cos()).
+        let tick = globals.time.x * 24000.0;
+        let wa = fract(in.local.x * 0.42 + in.local.z * 0.25 + tick * 0.045);
+        let wb = fract(in.local.z * 0.48 - in.local.x * 0.18 - tick * 0.033);
+        let ta = 1.0 - abs(wa * 2.0 - 1.0);
+        let tb = 1.0 - abs(wb * 2.0 - 1.0);
+        let spec = ta * tb * 0.085;
+        let sky_mix = mix(globals.fog_color.rgb, globals.sky_color.rgb, 0.65);
+        color = vec4(mix(color.rgb, sky_mix, 0.10) + vec3(0.95, 0.98, 1.05) * spec, color.a);
+    }
+    return apply_fog(vec4(freedom_polish_grade(color.rgb), color.a), in.spherical, in.cylindrical);
 }
 

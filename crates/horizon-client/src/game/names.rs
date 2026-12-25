@@ -198,7 +198,8 @@ impl Game<'_> {
                 continue;
             }
             // getDisplayName: the name in the team's prefix, suffix and colour.
-            let freedom_badge = if player {
+            let freedom_badge = if player && horizon_client::freedom_bridge::nameplate_hud_enabled()
+            {
                 horizon_client::freedom_bridge::player_badge(&name)
             } else {
                 None

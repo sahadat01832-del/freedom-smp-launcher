@@ -317,6 +317,74 @@ pub extern "system" fn freedom_native_get_player_pos_json<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetMinimapActive")]
+pub extern "system" fn freedom_native_set_minimap_active(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    active: jni::sys::jboolean,
+) {
+    horizon_client::freedom_bridge::set_freedom_minimap_active(active != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeCopyMinimapPixels")]
+pub extern "system" fn freedom_native_copy_minimap_pixels<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    out_argb: jni::objects::JIntArray<'local>,
+    out_height: jni::objects::JShortArray<'local>,
+) -> jni::sys::jint {
+    use std::cell::RefCell;
+    const LEN: usize = horizon_client::freedom_bridge::MINIMAP_TEX_LEN;
+    thread_local! {
+        static SCRATCH: RefCell<(Vec<i32>, Vec<i16>)> =
+            RefCell::new((vec![0i32; LEN], vec![0i16; LEN]));
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (argb_buf, height_buf) = &mut *guard;
+        let tag = horizon_client::freedom_bridge::copy_minimap_snapshot(argb_buf, height_buf);
+        if tag == 0 {
+            return 0;
+        }
+        if env.set_int_array_region(&out_argb, 0, argb_buf).is_err() {
+            return 0;
+        }
+        if env.set_short_array_region(&out_height, 0, height_buf).is_err() {
+            return 0;
+        }
+        tag
+    })
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetVisualPolish")]
+pub extern "system" fn freedom_native_set_visual_polish(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    flags: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::set_visual_polish_flags(flags as u32);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetNameplateHud")]
+pub extern "system" fn freedom_native_set_nameplate_hud(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    horizon_client::freedom_bridge::set_nameplate_hud_enabled(enabled != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSendQuickCommand")]
+pub extern "system" fn freedom_native_send_quick_command(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    cmd: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&cmd) {
+        horizon_client::freedom_bridge::queue_quick_command(s.to_string_lossy().as_ref());
+    }
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRequestVoiceCommand")]
 pub extern "system" fn freedom_native_request_voice_command(
     _env: jni::JNIEnv<'_>,

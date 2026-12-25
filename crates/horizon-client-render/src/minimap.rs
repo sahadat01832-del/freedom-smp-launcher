@@ -265,6 +265,12 @@ pub struct Minimap {
     changed: bool,
     /// The composed image, `SIZE` x `SIZE` RGBA.
     pub image: Vec<u8>,
+    /// The composed image packed as Android `ARGB_8888` (`0xAARRGGBB`).
+    pub argb: Vec<u32>,
+    /// Per-texel terrain height matching `argb` (`i16::MIN` = unloaded/unknown).
+    pub heightmap: Vec<i16>,
+    /// True when the latest tile scan used `Layer::Below(_)` (cave/Nether).
+    pub cave: bool,
 }
 impl Minimap {
     /// Forget everything (a new world or dimension, or the minimap turned off).
@@ -287,6 +293,7 @@ impl Minimap {
         budget: Duration,
     ) -> usize {
         let palette = self.palette.get_or_insert_with(|| Palette::new(facts));
+        self.cave = matches!(layer, Layer::Below(_));
         let started = Instant::now();
         let air = world.air.0;
         // Tiles of unloaded or distant chunks go.
@@ -336,6 +343,8 @@ impl Minimap {
         self.changed = false;
         self.composed = Some(view);
         self.image.resize(SIZE * SIZE * 4, 0);
+        self.argb.resize(SIZE * SIZE, 0);
+        self.heightmap.resize(SIZE * SIZE, i16::MIN);
         let (r, f) = view.axes();
         let bpp = f64::from(view.blocks_per_pixel);
         let half = SIZE as f64 / 2.0;
@@ -353,14 +362,23 @@ impl Minimap {
             let i = ((z & 15) * 16 + (x & 15)) as usize;
             Some((tile.color[i], tile.height[i], tile.depth[i]))
         };
+        let pack_argb = |c: [u8; 4]| -> u32 {
+            (u32::from(c[3]) << 24)
+                | (u32::from(c[0]) << 16)
+                | (u32::from(c[1]) << 8)
+                | u32::from(c[2])
+        };
         for j in 0..SIZE {
             for i in 0..SIZE {
                 let (u, v) = (i as f64 + 0.5 - half, j as f64 + 0.5 - half);
-                let o = (j * SIZE + i) * 4;
+                let idx = j * SIZE + i;
+                let o = idx * 4;
                 let edge = if view.round {
                     let d = (u * u + v * v).sqrt();
                     if d > half {
                         self.image[o..o + 4].copy_from_slice(&[0; 4]);
+                        self.argb[idx] = 0;
+                        self.heightmap[idx] = i16::MIN;
                         continue;
                     }
                     d > half - 1.5
@@ -369,26 +387,33 @@ impl Minimap {
                 };
                 if edge {
                     self.image[o..o + 4].copy_from_slice(&BORDER);
+                    self.argb[idx] = pack_argb(BORDER);
+                    self.heightmap[idx] = i16::MIN;
                     continue;
                 }
                 let wx = view.x + bpp * (u * r[0] - v * f[0]);
                 let wz = view.z + bpp * (u * r[1] - v * f[1]);
                 let (x, z) = (wx.floor() as i32, wz.floor() as i32);
-                let rgba = match column(x, z) {
+                let (rgba, h_val) = match column(x, z) {
                     Some((color, height, depth)) if color & !WALL != 0 => {
                         let north = column(x, z - 1).filter(|c| c.0 & !WALL != 0).map(|c| c.1);
                         let b = brightness(color, height, north, depth, x + z);
-                        packed_rgba(color & !WALL, b)
+                        (packed_rgba(color & !WALL, b), height)
                     }
-                    _ => UNKNOWN,
+                    _ => (UNKNOWN, i16::MIN),
                 };
                 self.image[o..o + 4].copy_from_slice(&rgba);
+                self.argb[idx] = pack_argb(rgba);
+                self.heightmap[idx] = h_val;
             }
         }
         true
     }
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
+    }
+    pub fn is_cave(&self) -> bool {
+        self.cave
     }
 }
 /// Chunk offsets at Chebyshev distance `ring`.

@@ -169,8 +169,25 @@ impl Game<'_> {
     /// Refresh the minimap's tiles within the frame budget, recompose its
     /// image when the view or a tile changed, and queue the upload.
     fn update_minimap(&mut self) {
-        let Some((_, _, view)) = self.minimap_shown() else {
-            if self.minimap_wanted().is_none() || self.player.is_none() {
+        let mod_map = self.minimap_shown();
+        let freedom_map = horizon_client::freedom_bridge::is_freedom_minimap_active()
+            && self.title.is_none()
+            && self.player.is_some();
+        let Some(view) = mod_map.map(|(_, _, v)| v).or_else(|| {
+            if !freedom_map {
+                return None;
+            }
+            let p = self.player.as_ref()?;
+            Some(View {
+                x: p.position.x,
+                z: p.position.z,
+                yaw: self.yaw,
+                rotate: false,
+                blocks_per_pixel: 1.0,
+                round: false,
+            })
+        }) else {
+            if (self.minimap_wanted().is_none() && !freedom_map) || self.player.is_none() {
                 self.extras.minimap.clear();
                 self.extras.minimap_dim = None;
             }
@@ -204,6 +221,16 @@ impl Game<'_> {
             MINIMAP_BUDGET,
         );
         if !self.extras.minimap.compose(view) {
+            return;
+        }
+        if freedom_map {
+            horizon_client::freedom_bridge::publish_minimap_snapshot(
+                &self.extras.minimap.argb,
+                &self.extras.minimap.heightmap,
+                self.extras.minimap.is_cave(),
+            );
+        }
+        if mod_map.is_none() {
             return;
         }
         let Some(rect) = self.gui.atlas.sprites.get(MINIMAP_SPRITE).copied() else {

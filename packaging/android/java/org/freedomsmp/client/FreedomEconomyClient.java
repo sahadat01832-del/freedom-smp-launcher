@@ -132,6 +132,66 @@ public final class FreedomEconomyClient {
         }
     }
 
+    public static final class TpaRequest {
+        public final String tpaId;
+        public final String requester;
+        public final String target;
+        public final String mode; // "tpa" | "tpahere"
+        public final long expiresInSecs;
+        public TpaRequest(String tpaId, String requester, String target, String mode, long expiresInSecs) {
+            this.tpaId = tpaId; this.requester = requester; this.target = target;
+            this.mode = mode; this.expiresInSecs = expiresInSecs;
+        }
+    }
+
+    public static ApiResult sendTpa(Context ctx, String requester, String target, String mode) {
+        try {
+            JSONObject req = baseAuthPayload(ctx, requester);
+            req.put("requester", requester != null ? requester : "");
+            req.put("target", target != null ? target : "");
+            req.put("mode", "tpahere".equalsIgnoreCase(mode) ? "tpahere" : "tpa");
+            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/send", req));
+        } catch (Throwable t) {
+            return new ApiResult(false, "Network error", -1L, null);
+        }
+    }
+
+    public static List<TpaRequest> fetchTpaInbox(Context ctx, String username) {
+        List<TpaRequest> out = new ArrayList<>();
+        if (username == null || username.trim().isEmpty()) return out;
+        try {
+            String u = URLEncoder.encode(username.trim(), "UTF-8");
+            String body = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/inbox?username=" + u);
+            if (body == null || body.isEmpty()) return out;
+            JSONObject obj = new JSONObject(body);
+            JSONArray arr = obj.optJSONArray("incoming");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    out.add(new TpaRequest(
+                            o.optString("tpa_id", ""),
+                            o.optString("requester", ""),
+                            o.optString("target", ""),
+                            o.optString("mode", "tpa"),
+                            o.optLong("expires_in_secs", 0L)));
+                }
+            }
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    public static ApiResult respondTpa(Context ctx, String tpaId, String username, String action) {
+        try {
+            JSONObject req = baseAuthPayload(ctx, username);
+            req.put("tpa_id", tpaId != null ? tpaId : "");
+            req.put("action", action != null ? action : "deny");
+            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/respond", req));
+        } catch (Throwable t) {
+            return new ApiResult(false, "Network error", -1L, null);
+        }
+    }
+
     public static final class InboxResult {
         public final boolean ok;
         public final List<TradeOffer> incoming;
@@ -314,7 +374,7 @@ public final class FreedomEconomyClient {
                 }
             }
             dst.add(new TradeOffer(
-                    o.optString("id", ""),
+                    o.optString("trade_id", o.optString("id", "")),
                     o.optString("seller", ""),
                     o.optString("buyer", ""),
                     o.optLong("price", 0L),
@@ -344,7 +404,8 @@ public final class FreedomEconomyClient {
             boolean ok = obj.optBoolean("ok", false);
             String msg = obj.optString("message", obj.optString("error", ok ? "Done!" : "Request failed"));
             long bal = obj.has("balance") ? obj.optLong("balance", -1L)
-                    : (obj.has("balance_after") ? obj.optLong("balance_after", -1L) : -1L);
+                    : (obj.has("balance_after") ? obj.optLong("balance_after", -1L)
+                    : (obj.has("buyer_balance") ? obj.optLong("buyer_balance", -1L) : -1L));
             return new ApiResult(ok, msg, bal, obj);
         } catch (Throwable t) {
             return new ApiResult(false, "Invalid response", -1L, null);

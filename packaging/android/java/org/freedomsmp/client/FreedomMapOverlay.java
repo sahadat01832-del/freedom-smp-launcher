@@ -5,10 +5,13 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -20,7 +23,6 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -40,15 +42,24 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Floating Top-Down Live Satellite Map (2D Satellite & 3D Isometric/Tilted View)
- * with drag-to-resize corner, fullscreen expand, zoom, opacity slider,
- * tap-to-mark named Waypoints, live player coordinate sync (~1s),
- * and floating directional Waypoint Compass Pill ("▲ Base • 142m").
+ * REAL Live 2D & 3D Terrain Satellite Map backed by Horizon's minimap.rs chunk renderer.
+ * - Background thread copies 128x128 vanilla MapColor ARGB pixels + heightmap via zero-alloc JNI.
+ * - 2D Mode: renders actual live Minecraft terrain bitmap, water depth, cave mode, chunk borders,
+ *   remote players (only with has_pos=true), waypoints, and directional player arrow.
+ * - 3D Mode: renders a TRUE tilted height-extruded isometric relief terrain rasterizer with
+ *   directional slope shading, extruded cliff/side walls, and elevated 3D player/waypoint pins.
+ * - Master HUD toggle supported cleanly via setMasterHidden(boolean).
  */
 public final class FreedomMapOverlay {
+    public static final int TEX_SIZE = 128;
+    private static final int TEX_LEN = TEX_SIZE * TEX_SIZE;
+    private static final short HEIGHT_EMPTY = Short.MIN_VALUE;
+
     public interface Host {
         String getPlayerPosJson();
         void onSetWaypoint(String name, double x, double z, boolean clear);
+        void onSetMinimapActive(boolean active);
+        int copyMinimapPixels(int[] outArgb, short[] outHeight);
     }
 
     private static final String PREFS = "freedom_map_prefs";
@@ -56,7 +67,9 @@ public final class FreedomMapOverlay {
     private static final String KEY_WP_X = "wp_x";
     private static final String KEY_WP_Z = "wp_z";
     private static final String KEY_WP_SET = "wp_set";
-    private static final int COL_BG = 0xDD070B14;
+    private static final String KEY_CHUNK_BORDERS = "chunk_borders";
+
+    private static final int COL_BG = 0xE6070B14;
     private static final int COL_GOLD = 0xFFF59E0B;
     private static final int COL_CYAN = 0xFF38BDF8;
     private static final int COL_EMERALD = 0xFF10B981;
@@ -80,14 +93,18 @@ public final class FreedomMapOverlay {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private boolean visible = false;
+    private boolean masterHidden = false;
     private boolean attached = false;
     private boolean compassAttached = false;
     private boolean mode3d = false;
     private boolean fullscreen = false;
-    private float zoom = 1.5f; // pixels per block
-    private float opacity = 0.90f;
-    private int mapWdp = 190;
-    private int mapHdp = 148;
+    private boolean showChunkBorders = true;
+    private volatile boolean isCaveLayer = false;
+    private volatile boolean hasRealTerrain = false;
+    private float zoom = 1.5f; // screen px per block
+    private float opacity = 0.92f;
+    private int mapWdp = 204;
+    private int mapHdp = 160;
     private String selfName = "";
     private double selfX = 0, selfY = 64, selfZ = 0;
     private float selfYaw = 0f;
@@ -97,22 +114,39 @@ public final class FreedomMapOverlay {
     private boolean wpActive = false;
     private volatile List<MapPlayer> remotePlayers = new ArrayList<>();
 
+    // Preallocated zero-churn terrain buffers (touched ONLY on exec thread except swapped Bitmap upload)
+    private final int[] rawArgb = new int[TEX_LEN];
+    private final short[] rawHeight = new short[TEX_LEN];
+    private final int[] isoArgb = new int[TEX_LEN];
+    private final Bitmap terrain2dBmp = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888);
+    private final Bitmap terrain3dBmp = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888);
+    private final Object bmpLock = new Object();
+    private volatile int lastTerrainSeq = 0;
+    private volatile int terrainBaseY = 64;
+    private volatile boolean terrainPullInFlight = false;
+    private long lastTerrainPullMs = 0L;
+    private long lastNetPushMs = 0L;
+    private final long[] snapshotBuf = new long[4];
+
     private FrameLayout root;
     private MapCanvasView canvas;
     private WindowManager.LayoutParams params;
     private TextView compassPill;
     private WindowManager.LayoutParams compassParams;
+    private TextView modeBadge;
     private int savedW, savedH;
-    private long lastNetPushMs = 0L;
-    private final long[] snapshotBuf = new long[4];
 
     private final Runnable tickTask = new Runnable() {
         @Override public void run() {
-            if (!visible && !wpActive) return;
+            if ((!visible && !wpActive) || masterHidden) return;
             readLocalPos();
             updateCompassPill();
-            if (visible && canvas != null) canvas.invalidate();
             long now = System.currentTimeMillis();
+            if (visible && !terrainPullInFlight && (now - lastTerrainPullMs) >= 220L) {
+                lastTerrainPullMs = now;
+                pullRealTerrainAsync();
+            }
+            if (visible && canvas != null) canvas.invalidate();
             if (now - lastNetPushMs >= 1500L) {
                 lastNetPushMs = now;
                 syncMapAndBadgesAsync();
@@ -133,6 +167,7 @@ public final class FreedomMapOverlay {
         this.wpName = sp.getString(KEY_WP_NAME, "Home");
         this.wpX = Double.longBitsToDouble(sp.getLong(KEY_WP_X, 0L));
         this.wpZ = Double.longBitsToDouble(sp.getLong(KEY_WP_Z, 0L));
+        this.showChunkBorders = sp.getBoolean(KEY_CHUNK_BORDERS, true);
     }
 
     public void setUsername(String u) {
@@ -140,6 +175,29 @@ public final class FreedomMapOverlay {
     }
 
     public boolean isVisible() { return visible; }
+
+    public void setMasterHidden(boolean hidden) {
+        if (this.masterHidden == hidden) return;
+        this.masterHidden = hidden;
+        if (hidden) {
+            if (root != null) root.setVisibility(View.GONE);
+            if (compassPill != null) compassPill.setVisibility(View.GONE);
+            ui.removeCallbacks(tickTask);
+        } else {
+            if (visible) {
+                if (root != null) root.setVisibility(View.VISIBLE);
+                ensureAttached();
+            }
+            if (wpActive) {
+                if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
+                ensureCompassAttached();
+            }
+            if (visible || wpActive) {
+                ui.removeCallbacks(tickTask);
+                ui.post(tickTask);
+            }
+        }
+    }
 
     public void toggle() {
         if (visible) hide();
@@ -149,14 +207,23 @@ public final class FreedomMapOverlay {
     public void show() {
         if (visible || activity.isFinishing() || activity.isDestroyed()) return;
         visible = true;
-        ensureAttached();
-        if (wpActive) ensureCompassAttached();
-        ui.removeCallbacks(tickTask);
-        ui.post(tickTask);
+        try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
+        if (!masterHidden) {
+            ensureAttached();
+            if (root != null) root.setVisibility(View.VISIBLE);
+            if (wpActive) {
+                ensureCompassAttached();
+                if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
+            }
+            ui.removeCallbacks(tickTask);
+            ui.post(tickTask);
+        }
     }
 
     public void hide() {
         visible = false;
+        try { host.onSetMinimapActive(false); } catch (Throwable ignored) {}
+        if (root != null && attached) root.setVisibility(View.GONE);
         detachMap();
         if (!wpActive) {
             ui.removeCallbacks(tickTask);
@@ -171,8 +238,12 @@ public final class FreedomMapOverlay {
     }
 
     public void onResume() {
+        if (masterHidden) return;
         if (visible) {
+            try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
             ensureAttached();
+            if (root != null) root.setVisibility(View.VISIBLE);
+            if (wpActive) ensureCompassAttached();
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
         } else if (wpActive) {
@@ -184,25 +255,30 @@ public final class FreedomMapOverlay {
 
     public void onDestroy() {
         visible = false;
+        try { host.onSetMinimapActive(false); } catch (Throwable ignored) {}
         ui.removeCallbacks(tickTask);
         detachMap();
         detachCompass();
+        synchronized (bmpLock) {
+            if (!terrain2dBmp.isRecycled()) terrain2dBmp.recycle();
+            if (!terrain3dBmp.isRecycled()) terrain3dBmp.recycle();
+        }
     }
 
     private void readLocalPos() {
-        // Phase 4: lock-free native snapshot instead of a JSON JNI round trip.
-        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
-            if (!dev.horizon.android.HorizonActivity.readMapSnapshot(snapshotBuf)) return;
-            selfX = snapshotBuf[0] / 1000.0;
-            selfY = snapshotBuf[1] / 1000.0;
-            selfZ = snapshotBuf[2] / 1000.0;
-            int yawTenths = (int) (snapshotBuf[3] & 0xffffffffL);
-            selfYaw = yawTenths / 10f;
-            int dimCode = (int) (snapshotBuf[3] >> 32);
-            selfDim = dimCode == 1 ? "The Nether" : (dimCode == 2 ? "The End" : "Overworld");
-            return;
-        }
         try {
+            if (dev.horizon.android.HorizonActivity.readMapSnapshotInto(snapshotBuf)) {
+                selfX = snapshotBuf[0] / 1000.0;
+                selfY = snapshotBuf[1] / 1000.0;
+                selfZ = snapshotBuf[2] / 1000.0;
+                selfYaw = ((int) (snapshotBuf[3] & 0xffffffffL)) / 10.0f;
+                int dimCode = (int) (snapshotBuf[3] >> 32);
+                selfDim = dimCode == 1 ? "Nether" : (dimCode == 2 ? "End" : "Overworld");
+                return;
+            }
+            if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+                return;
+            }
             String raw = host.getPlayerPosJson();
             if (raw == null || raw.length() < 5) return;
             JSONObject o = new JSONObject(raw);
@@ -214,6 +290,128 @@ public final class FreedomMapOverlay {
                 selfDim = o.optString("dimension", selfDim);
             }
         } catch (Throwable ignored) {}
+    }
+
+    private void pullRealTerrainAsync() {
+        terrainPullInFlight = true;
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    int tag = host.copyMinimapPixels(rawArgb, rawHeight);
+                    if (tag == 0) {
+                        return;
+                    }
+                    int seq = tag & 0x3fffffff;
+                    boolean cave = (tag & 0x40000000) != 0;
+                    if (seq == lastTerrainSeq && hasRealTerrain && !mode3d) {
+                        return;
+                    }
+                    lastTerrainSeq = seq;
+                    isCaveLayer = cave;
+                    // Rasterize TRUE 3D height-extruded isometric relief terrain off the UI thread.
+                    rasterizeIsometric3D();
+                    synchronized (bmpLock) {
+                        if (!terrain2dBmp.isRecycled()) {
+                            terrain2dBmp.setPixels(rawArgb, 0, TEX_SIZE, 0, 0, TEX_SIZE, TEX_SIZE);
+                        }
+                        if (!terrain3dBmp.isRecycled()) {
+                            terrain3dBmp.setPixels(isoArgb, 0, TEX_SIZE, 0, 0, TEX_SIZE, TEX_SIZE);
+                        }
+                    }
+                    hasRealTerrain = true;
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (visible && canvas != null) canvas.invalidate();
+                            if (modeBadge != null) {
+                                modeBadge.setText(mode3d ? (isCaveLayer ? "3D CAVE" : "3D LIVE") : (isCaveLayer ? "2D CAVE" : "2D LIVE"));
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {
+                } finally {
+                    terrainPullInFlight = false;
+                }
+            }
+        });
+    }
+
+    /**
+     * Back-to-front height-extruded tilted isometric terrain rasterizer using REAL
+     * Minecraft MapColor pixels + per-column heightmap (mountains, trees, buildings, cliffs).
+     */
+    private void rasterizeIsometric3D() {
+        // Clear sky/void backdrop
+        for (int i = 0; i < TEX_LEN; i++) {
+            isoArgb[i] = 0xFF0A1220;
+        }
+        // Compute reference base elevation from valid columns so relief centers cleanly
+        long sum = 0L;
+        int cnt = 0;
+        int minH = Integer.MAX_VALUE;
+        int maxH = Integer.MIN_VALUE;
+        for (int i = 0; i < TEX_LEN; i += 4) {
+            short h = rawHeight[i];
+            if (h != HEIGHT_EMPTY) {
+                sum += h;
+                cnt++;
+                if (h < minH) minH = h;
+                if (h > maxH) maxH = h;
+            }
+        }
+        int baseH = cnt > 0 ? (int) (sum / cnt) : (int) Math.round(selfY);
+        terrainBaseY = baseH;
+        int span = Math.max(8, maxH - minH);
+        float reliefScale = Math.min(0.65f, 18.0f / span); // keep peaks inside viewport cleanly
+
+        // Back-to-front scan (z from north=0 to south=127) with tilted Y-foreshortening + cliff skirts
+        final float tiltY = 0.62f;
+        final float cyOff = TEX_SIZE * 0.50f;
+        for (int z = 0; z < TEX_SIZE; z++) {
+            float syBase = cyOff + (z - 64) * tiltY;
+            for (int x = 0; x < TEX_SIZE; x++) {
+                int idx = z * TEX_SIZE + x;
+                short h = rawHeight[idx];
+                if (h == HEIGHT_EMPTY) continue;
+                int col = rawArgb[idx];
+                int a = (col >>> 24) & 0xFF;
+                if (a < 20) continue;
+
+                // Directional slope lighting from northwest sun
+                short hW = (x > 0 && rawHeight[idx - 1] != HEIGHT_EMPTY) ? rawHeight[idx - 1] : h;
+                short hN = (z > 0 && rawHeight[idx - TEX_SIZE] != HEIGHT_EMPTY) ? rawHeight[idx - TEX_SIZE] : h;
+                float slope = (h - hW) * 0.6f + (h - hN) * 0.8f;
+                float shade = 1.0f + Math.max(-0.32f, Math.min(0.28f, slope * 0.08f));
+                // Subtle aerial depth fade for distant northern ridges
+                float depthFade = 0.88f + 0.12f * (z / (float) TEX_SIZE);
+                float light = shade * depthFade;
+
+                int r = Math.min(255, Math.max(0, Math.round(((col >>> 16) & 0xFF) * light)));
+                int g = Math.min(255, Math.max(0, Math.round(((col >>> 8) & 0xFF) * light)));
+                int b = Math.min(255, Math.max(0, Math.round((col & 0xFF) * light)));
+                int topColor = 0xFF000000 | (r << 16) | (g << 8) | b;
+
+                // Extruded darker cliff/side-wall color
+                int wr = (int) (r * 0.62f);
+                int wg = (int) (g * 0.60f);
+                int wb = (int) (b * 0.66f);
+                int wallColor = 0xFF000000 | (wr << 16) | (wg << 8) | wb;
+
+                int syTop = Math.round(syBase - (h - baseH) * reliefScale);
+                short hS = (z + 1 < TEX_SIZE && rawHeight[idx + TEX_SIZE] != HEIGHT_EMPTY)
+                        ? rawHeight[idx + TEX_SIZE] : (short) (h - 3);
+                int sySouth = Math.round(cyOff + (z + 1 - 64) * tiltY - (hS - baseH) * reliefScale);
+                int syBottom = Math.max(syTop, Math.min(TEX_SIZE - 1, sySouth));
+
+                // Draw column top + vertical cliff skirt down to south neighbor
+                int clampedTop = Math.max(0, Math.min(TEX_SIZE - 1, syTop));
+                isoArgb[clampedTop * TEX_SIZE + x] = topColor;
+                for (int py = clampedTop + 1; py <= syBottom; py++) {
+                    if (py >= 0 && py < TEX_SIZE) {
+                        isoArgb[py * TEX_SIZE + x] = wallColor;
+                    }
+                }
+            }
+        }
     }
 
     private void syncMapAndBadgesAsync() {
@@ -243,6 +441,9 @@ public final class FreedomMapOverlay {
                             for (int i = 0; i < arr.length(); i++) {
                                 JSONObject mp = arr.optJSONObject(i);
                                 if (mp == null) continue;
+                                // Skip players without real reported coords (fixes phantom 0,64,0 pins)
+                                if (!mp.optBoolean("has_pos", mp.has("x") && mp.has("z"))) continue;
+                                if (!mp.has("x") || !mp.has("z")) continue;
                                 next.add(new MapPlayer(
                                         mp.optString("username", "?"),
                                         mp.optDouble("x", 0),
@@ -385,7 +586,7 @@ public final class FreedomMapOverlay {
                                 .putLong(KEY_WP_Z, Double.doubleToRawLongBits(wz))
                                 .apply();
                         host.onSetWaypoint(wpName, wx, wz, false);
-                        ensureCompassAttached();
+                        if (!masterHidden) ensureCompassAttached();
                         updateCompassPill();
                         if (canvas != null) canvas.invalidate();
                     }
@@ -409,7 +610,7 @@ public final class FreedomMapOverlay {
         LinearLayout col = new LinearLayout(activity);
         col.setOrientation(LinearLayout.VERTICAL);
 
-        // Top compact drag bar: 2D/3D | + | - | Full | X
+        // Top compact drag bar: 2D/3D | Borders | + | - | Full | X
         LinearLayout bar = new LinearLayout(activity);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
@@ -434,10 +635,28 @@ public final class FreedomMapOverlay {
             @Override public void onClick(View v) {
                 mode3d = !mode3d;
                 modeBtn.setText(mode3d ? "3D" : "2D");
+                if (modeBadge != null) {
+                    modeBadge.setText(mode3d ? (isCaveLayer ? "3D CAVE" : "3D LIVE") : (isCaveLayer ? "2D CAVE" : "2D LIVE"));
+                }
+                lastTerrainPullMs = 0L;
                 if (canvas != null) canvas.invalidate();
             }
         });
         bar.addView(modeBtn);
+
+        final TextView gridBtn = makeChip(showChunkBorders ? "CHK" : "chk", showChunkBorders ? COL_EMERALD : 0xFF64748B);
+        gridBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showChunkBorders = !showChunkBorders;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_CHUNK_BORDERS, showChunkBorders).apply();
+                gridBtn.setText(showChunkBorders ? "CHK" : "chk");
+                gridBtn.setTextColor(showChunkBorders ? COL_EMERALD : 0xFF64748B);
+                if (canvas != null) canvas.invalidate();
+            }
+        });
+        bar.addView(gridBtn);
+
         TextView zIn = makeChip("+", COL_CYAN);
         zIn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { zoom = Math.min(4.0f, zoom * 1.3f); if (canvas != null) canvas.invalidate(); }
@@ -445,9 +664,14 @@ public final class FreedomMapOverlay {
         bar.addView(zIn);
         TextView zOut = makeChip("−", COL_CYAN);
         zOut.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { zoom = Math.max(0.5f, zoom / 1.3f); if (canvas != null) canvas.invalidate(); }
+            @Override public void onClick(View v) { zoom = Math.max(0.75f, zoom / 1.3f); if (canvas != null) canvas.invalidate(); }
         });
         bar.addView(zOut);
+
+        modeBadge = makeChip("2D LIVE", 0xFF94A3B8);
+        modeBadge.setTextSize(8f);
+        bar.addView(modeBadge);
+
         bar.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
         TextView fsBtn = makeChip("⛶", COL_TEXT);
         fsBtn.setOnClickListener(new View.OnClickListener() {
@@ -461,7 +685,7 @@ public final class FreedomMapOverlay {
         bar.addView(clBtn);
         col.addView(bar);
 
-        // Live Satellite Canvas
+        // Live Real Terrain Satellite Canvas
         canvas = new MapCanvasView(activity);
         col.addView(canvas, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -502,8 +726,8 @@ public final class FreedomMapOverlay {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     rx0 = ev.getRawX(); ry0 = ev.getRawY(); sw = params.width; sh = params.height; return true;
                 } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                    params.width = Math.max(dp(130), Math.min(dp(480), Math.round(sw + (ev.getRawX() - rx0))));
-                    params.height = Math.max(dp(110), Math.min(dp(340), Math.round(sh + (ev.getRawY() - ry0))));
+                    params.width = Math.max(dp(150), Math.min(dp(500), Math.round(sw + (ev.getRawX() - rx0))));
+                    params.height = Math.max(dp(120), Math.min(dp(360), Math.round(sh + (ev.getRawY() - ry0))));
                     try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
                     return true;
                 }
@@ -534,7 +758,10 @@ public final class FreedomMapOverlay {
 
     private final class MapCanvasView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final Path arrow = new Path();
+        private final Rect srcRect = new Rect();
+        private final RectF dstRect = new RectF();
         MapCanvasView(Context ctx) { super(ctx); }
 
         @Override public boolean onTouchEvent(MotionEvent ev) {
@@ -553,38 +780,84 @@ public final class FreedomMapOverlay {
 
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
             float cx = w / 2f, cy = h / 2f;
             float yScale = mode3d ? 0.62f : 1.0f;
 
-            // Terrain grid background (satellite style)
-            paint.setColor(mode3d ? 0xFF0A1424 : 0xFF09131F);
+            // Background void
+            paint.setColor(0xFF0A1220);
             c.drawRect(0, 0, w, h, paint);
-            paint.setColor(mode3d ? 0x331E3A5F : 0x3338BDF8);
-            paint.setStrokeWidth(1f);
-            float step = 16f * zoom;
-            if (step >= 8f) {
-                float offX = (float) ((-selfX * zoom) % step);
-                float offZ = (float) ((-selfZ * zoom * yScale) % (step * yScale));
-                for (float gx = offX; gx < w; gx += step) c.drawLine(gx, 0, gx, h, paint);
-                for (float gy = offZ; gy < h; gy += step * yScale) c.drawLine(0, gy, w, gy, paint);
+
+            if (hasRealTerrain) {
+                // Draw zoomed crop of the REAL 128x128 Minecraft terrain bitmap centered on player
+                float halfBlocksW = Math.min(64f, (w / 2f) / zoom);
+                float halfBlocksH = Math.min(64f, (h / 2f) / zoom);
+                srcRect.set(
+                        Math.max(0, Math.round(64f - halfBlocksW)),
+                        Math.max(0, Math.round(64f - halfBlocksH)),
+                        Math.min(TEX_SIZE, Math.round(64f + halfBlocksW)),
+                        Math.min(TEX_SIZE, Math.round(64f + halfBlocksH)));
+                dstRect.set(0, 0, w, h);
+                synchronized (bmpLock) {
+                    Bitmap activeBmp = mode3d ? terrain3dBmp : terrain2dBmp;
+                    if (!activeBmp.isRecycled()) {
+                        bmpPaint.setFilterBitmap(mode3d);
+                        c.drawBitmap(activeBmp, srcRect, dstRect, bmpPaint);
+                    }
+                }
+            } else {
+                paint.setColor(0xFF94A3B8);
+                paint.setTextSize(dp(activity, 9));
+                paint.setTextAlign(Paint.Align.CENTER);
+                c.drawText("Waiting for live chunks...", cx, cy, paint);
+                paint.setTextAlign(Paint.Align.LEFT);
             }
 
-            // Waypoint marker
+            // Optional subtle chunk border overlay (16-block lines)
+            if (showChunkBorders && hasRealTerrain) {
+                paint.setColor(0x2EFFFFFF);
+                paint.setStrokeWidth(1f);
+                float step = 16f * zoom;
+                if (step >= 10f) {
+                    float offX = cx + (float) (((Math.floor(selfX / 16.0) * 16.0) - selfX) * zoom);
+                    while (offX > 0) offX -= step;
+                    for (float gx = offX; gx < w; gx += step) c.drawLine(gx, 0, gx, h, paint);
+                    float stepZ = step * yScale;
+                    float offZ = cy + (float) (((Math.floor(selfZ / 16.0) * 16.0) - selfZ) * zoom * yScale);
+                    while (offZ > 0) offZ -= stepZ;
+                    for (float gy = offZ; gy < h; gy += stepZ) c.drawLine(0, gy, w, gy, paint);
+                }
+            }
+
+            // Waypoint pin (elevated stalk in 3D mode)
             if (wpActive) {
                 float wx = cx + (float) ((wpX - selfX) * zoom);
                 float wy = cy + (float) ((wpZ - selfZ) * zoom * yScale);
+                if (mode3d) {
+                    paint.setColor(0xAAFBBF24);
+                    paint.setStrokeWidth(dp(activity, 1));
+                    c.drawLine(wx, wy, wx, wy - dp(activity, 10), paint);
+                    wy -= dp(activity, 10);
+                }
                 paint.setColor(COL_GOLD);
                 c.drawCircle(wx, wy, dp(activity, 5), paint);
                 paint.setTextSize(dp(activity, 8));
                 c.drawText(wpName, wx + dp(activity, 6), wy + dp(activity, 3), paint);
             }
 
-            // Remote players
+            // Remote players (elevated 3D stalks using real Y delta!)
             for (MapPlayer mp : remotePlayers) {
                 if (mp.name.equalsIgnoreCase(selfName)) continue;
                 float px = cx + (float) ((mp.x - selfX) * zoom);
                 float py = cy + (float) ((mp.z - selfZ) * zoom * yScale);
-                if (px < -10 || px > w + 10 || py < -10 || py > h + 10) continue;
+                if (px < -12 || px > w + 12 || py < -12 || py > h + 12) continue;
+                if (mode3d) {
+                    float elev = (float) ((mp.y - terrainBaseY) * 0.45f) + dp(activity, 6);
+                    paint.setColor(0x9910B981);
+                    paint.setStrokeWidth(1.5f);
+                    c.drawLine(px, py, px, py - elev, paint);
+                    py -= elev;
+                }
                 paint.setColor(COL_EMERALD);
                 c.drawCircle(px, py, dp(activity, 4), paint);
                 paint.setColor(COL_TEXT);
@@ -603,15 +876,24 @@ public final class FreedomMapOverlay {
             arrow.lineTo(0, -r * 0.35f);
             arrow.lineTo(r * 0.7f, -r * 0.7f);
             arrow.close();
+            paint.setColor(0xFF070B14);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(2.5f);
+            c.drawPath(arrow, paint);
+            paint.setStyle(Paint.Style.FILL);
             paint.setColor(COL_CYAN);
             c.drawPath(arrow, paint);
             c.restore();
 
-            // Coords footer
-            paint.setColor(0xCCB8D4EA);
+            // Coords + north indicator footer
+            paint.setColor(0xCC070B14);
+            c.drawRect(0, h - dp(activity, 14), w, h, paint);
+            paint.setColor(0xFFE2E8F0);
             paint.setTextSize(dp(activity, 8));
-            c.drawText(Math.round(selfX) + ", " + Math.round(selfY) + ", " + Math.round(selfZ) + "  [" + (mode3d ? "3D" : "2D") + "]",
-                    dp(activity, 6), h - dp(activity, 5), paint);
+            c.drawText(
+                    "N↑  " + Math.round(selfX) + ", " + Math.round(selfY) + ", " + Math.round(selfZ)
+                            + "  •  " + selfDim + (isCaveLayer ? " (Cave)" : ""),
+                    dp(activity, 6), h - dp(activity, 4), paint);
         }
     }
 
@@ -619,9 +901,9 @@ public final class FreedomMapOverlay {
         TextView tv = new TextView(activity);
         tv.setText(lbl);
         tv.setTextColor(col);
-        tv.setTextSize(10f);
+        tv.setTextSize(9.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(activity, 5), dp(activity, 2), dp(activity, 5), dp(activity, 2));
+        tv.setPadding(dp(activity, 4), dp(activity, 2), dp(activity, 4), dp(activity, 2));
         return tv;
     }
 

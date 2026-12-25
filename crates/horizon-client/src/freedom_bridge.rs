@@ -67,6 +67,7 @@ pub fn current_username() -> String {
         .unwrap_or_default()
 }
 static PENDING_PIN_COMMAND: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_QUICK_COMMAND: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_VOICE_COMMAND: AtomicBool = AtomicBool::new(false);
 static PENDING_TOAST: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_SHADER_PACK: Mutex<Option<String>> = Mutex::new(None);
@@ -247,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(22)
+        .unwrap_or(23)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -323,10 +324,16 @@ pub fn target_budget_v2() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_TARGET_BUDGET_V2", true))
 }
 
-/// `FREEDOM_FRAME_GOVERNOR` (default off): sub-second EMA/p95 frame governor.
+/// `FREEDOM_FRAME_GOVERNOR` (default on in v1.5.0): sub-second EMA/p95 frame governor.
 pub fn frame_governor_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", false))
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", true))
+}
+
+/// `FREEDOM_RENDER_THREAD` (default on in v1.5.0): dedicated render-thread handoff.
+pub fn render_thread_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_RENDER_THREAD", true))
 }
 
 /// `FREEDOM_AUTO_LOD` (default on): automatic far-LOD ring when the real render
@@ -343,11 +350,11 @@ pub fn phase4_flags_summary() -> String {
         "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={},ALOD={}",
         flag("FREEDOM_UI_ZERO_BLOCK", true),
         flag("FREEDOM_TARGET_BUDGET_V2", true),
-        flag("FREEDOM_PACKED_TERRAIN", false),
-        flag("FREEDOM_GREEDY_MESH", false),
-        flag("FREEDOM_RENDER_THREAD", false),
-        flag("FREEDOM_FRAME_GOVERNOR", false),
-        flag("FREEDOM_PIPELINE_CACHE", false),
+        flag("FREEDOM_PACKED_TERRAIN", true),
+        flag("FREEDOM_GREEDY_MESH", true),
+        flag("FREEDOM_RENDER_THREAD", true),
+        flag("FREEDOM_FRAME_GOVERNOR", true),
+        flag("FREEDOM_PIPELINE_CACHE", true),
         flag("FREEDOM_AUTO_LOD", true),
     )
 }
@@ -532,6 +539,23 @@ pub fn queue_voice_command() {
 
 pub fn take_voice_command() -> bool {
     PENDING_VOICE_COMMAND.swap(false, Ordering::AcqRel)
+}
+
+/// Allowlisted 1-tap shortcuts (`home`, `spawn`, `sethome`, `voice`, `hub`, `lobby`).
+pub fn queue_quick_command(cmd: &str) {
+    let clean = cmd.trim().trim_start_matches('/').to_ascii_lowercase();
+    if matches!(
+        clean.as_str(),
+        "home" | "spawn" | "sethome" | "voice" | "hub" | "lobby"
+    ) {
+        if let Ok(mut g) = PENDING_QUICK_COMMAND.lock() {
+            *g = Some(clean);
+        }
+    }
+}
+
+pub fn take_quick_command() -> Option<String> {
+    PENDING_QUICK_COMMAND.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Intercepts `[Freedom Voice] Your private code: XXXX` (or similar voice pairing chat messages)
@@ -1002,6 +1026,109 @@ pub fn set_map_waypoint(name: &str, x: f64, z: f64, clear: bool) {
 
 pub fn map_waypoint() -> Option<MapWaypoint> {
     MAP_WAYPOINT.lock().ok().and_then(|g| g.clone())
+}
+
+// ===== Phase 4 / v1.5.0: Real Live Minimap Pixels + Visual Polish + Nameplate Toggle =====
+
+pub const MINIMAP_TEX_SIZE: usize = 128;
+pub const MINIMAP_TEX_LEN: usize = MINIMAP_TEX_SIZE * MINIMAP_TEX_SIZE;
+
+/// Cheap AAA visual polish bitflags (`P4-503`).
+pub const POLISH_HORIZON_FOG: u32 = 1;
+pub const POLISH_WATER_SHIMMER: u32 = 2;
+pub const POLISH_COLOR_GRADE: u32 = 4;
+pub const POLISH_ALL: u32 = 7;
+
+static MINIMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NAMEPLATE_HUD_ENABLED: AtomicBool = AtomicBool::new(true);
+static VISUAL_POLISH_FLAGS: AtomicU32 = AtomicU32::new(POLISH_ALL);
+
+struct MinimapSnapshot {
+    argb: Vec<u32>,
+    height: Vec<i16>,
+    seq: u32,
+    cave: bool,
+}
+
+static MINIMAP_SNAPSHOT: Mutex<Option<MinimapSnapshot>> = Mutex::new(None);
+static MINIMAP_SEQ: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_freedom_minimap_active(active: bool) {
+    MINIMAP_ACTIVE.store(active, Ordering::Release);
+    if !active {
+        if let Ok(mut g) = MINIMAP_SNAPSHOT.lock() {
+            *g = None;
+        }
+    }
+}
+
+pub fn is_freedom_minimap_active() -> bool {
+    MINIMAP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn publish_minimap_snapshot(argb: &[u32], height: &[i16], cave: bool) {
+    if argb.len() != MINIMAP_TEX_LEN || height.len() != MINIMAP_TEX_LEN {
+        return;
+    }
+    let next_seq = (MINIMAP_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1)) & 0x3fff_ffff;
+    let seq = if next_seq == 0 { 1 } else { next_seq };
+    if let Ok(mut g) = MINIMAP_SNAPSHOT.lock() {
+        if let Some(existing) = g.as_mut() {
+            existing.argb.copy_from_slice(argb);
+            existing.height.copy_from_slice(height);
+            existing.seq = seq;
+            existing.cave = cave;
+        } else {
+            *g = Some(MinimapSnapshot {
+                argb: argb.to_vec(),
+                height: height.to_vec(),
+                seq,
+                cave,
+            });
+        }
+    }
+}
+
+/// Copies the latest 128x128 ARGB + heightmap buffers into caller-owned slices.
+/// Returns `seq | (cave ? 0x4000_0000 : 0)`, or `0` if no terrain snapshot is ready yet.
+pub fn copy_minimap_snapshot(out_argb: &mut [i32], out_height: &mut [i16]) -> i32 {
+    if out_argb.len() < MINIMAP_TEX_LEN || out_height.len() < MINIMAP_TEX_LEN {
+        return 0;
+    }
+    let Ok(g) = MINIMAP_SNAPSHOT.lock() else {
+        return 0;
+    };
+    let Some(snap) = g.as_ref() else {
+        return 0;
+    };
+    for (dst, &src) in out_argb[..MINIMAP_TEX_LEN].iter_mut().zip(snap.argb.iter()) {
+        *dst = src as i32;
+    }
+    out_height[..MINIMAP_TEX_LEN].copy_from_slice(&snap.height);
+    let mut tag = snap.seq & 0x3fff_ffff;
+    if tag == 0 {
+        tag = 1;
+    }
+    if snap.cave {
+        tag |= 0x4000_0000;
+    }
+    tag as i32
+}
+
+pub fn set_nameplate_hud_enabled(enabled: bool) {
+    NAMEPLATE_HUD_ENABLED.store(enabled, Ordering::Release);
+}
+
+pub fn nameplate_hud_enabled() -> bool {
+    NAMEPLATE_HUD_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_visual_polish_flags(flags: u32) {
+    VISUAL_POLISH_FLAGS.store(flags & POLISH_ALL, Ordering::Release);
+}
+
+pub fn visual_polish_flags() -> u32 {
+    VISUAL_POLISH_FLAGS.load(Ordering::Relaxed)
 }
 
 // ==================== QUALITY PRESETS (VERY LOW .. MAX + VANILLA) ====================

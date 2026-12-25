@@ -22428,6 +22428,12 @@ impl Game<'_> {
             }
             dirty_settings = true;
         }
+        if let Some(renderer) = &mut self.renderer {
+            let polish = horizon_client::freedom_bridge::visual_polish_flags();
+            if renderer.visual_polish_flags() != polish {
+                renderer.set_visual_polish_flags(polish);
+            }
+        }
         if self.screen == Screen::Playing
             && self.player.is_some()
             && let Some((enabled, flags)) =
@@ -22624,6 +22630,9 @@ impl Game<'_> {
             if horizon_client::freedom_bridge::take_voice_command() {
                 log::info!("[FreedomVoice] Sending quiet /voice fallback command");
                 self.send_unattended_command("voice");
+            }
+            if let Some(cmd) = horizon_client::freedom_bridge::take_quick_command() {
+                self.send_unattended_command(&cmd);
             }
         }
         #[cfg(target_os = "android")]

@@ -55,6 +55,10 @@ public final class FreedomHubTabs {
         String getInventoryJson();
     }
 
+    public interface TpaBadgeHost {
+        void onTpaBadgeChanged(int incomingCount);
+    }
+
     public static final class InvSlot {
         public final int slot;
         public final String key;
@@ -74,6 +78,8 @@ public final class FreedomHubTabs {
         public String shopSearch = "";
         public boolean shopSortAsc = true;
         public String shopMode = "buy"; // "buy" | "sell" | "pay"
+        public String shopSubTab = "shop"; // "shop" | "trade"
+        public String voiceSubTab = "voice"; // "voice" | "team"
         public int shopQtyMult = 1; // 1 | 8 | 16 | 64
         public long economyBalance = 0L;
         public String payTarget = "";
@@ -84,6 +90,7 @@ public final class FreedomHubTabs {
         public List<FreedomEconomyClient.OnlineEntry> onlinePlayers = new ArrayList<>();
         public List<FreedomEconomyClient.TradeOffer> incomingTrades = new ArrayList<>();
         public List<FreedomEconomyClient.TradeOffer> outgoingTrades = new ArrayList<>();
+        public List<FreedomEconomyClient.TpaRequest> incomingTpa = new ArrayList<>();
         public boolean busy = false;
     }
 
@@ -132,11 +139,17 @@ public final class FreedomHubTabs {
                         st.incomingTrades = inbox.incoming;
                         st.outgoingTrades = inbox.outgoing;
                     }
+                    List<FreedomEconomyClient.TpaRequest> tpaIn = FreedomEconomyClient.fetchTpaInbox(activity, username);
+                    st.incomingTpa = tpaIn;
                     final int inc = st.incomingTrades.size();
+                    final int tpaCnt = st.incomingTpa.size();
                     ui.post(new Runnable() {
                         @Override public void run() {
                             if (activity.isFinishing() || activity.isDestroyed()) return;
                             host.onTradeBadgeChanged(inc);
+                            if (tpaCnt > 0 && host instanceof TpaBadgeHost) {
+                                ((TpaBadgeHost) host).onTpaBadgeChanged(tpaCnt);
+                            }
                             host.onRefreshActiveTab();
                         }
                     });
@@ -298,9 +311,11 @@ public final class FreedomHubTabs {
         int limit = Math.min(filtered.size(), 60); // Keep low-RAM UI silky smooth
         for (int i = 0; i < limit; i++) {
             final FreedomEconomyClient.CatalogItem it = filtered.get(i);
-            final int totalQty = Math.min(64, it.qty * st.shopQtyMult);
+            // Backend multiplies unitQty * qty (pack count) for both BUY and SELL.
+            final int packCount = Math.max(1, Math.min(64, st.shopQtyMult));
+            final int totalQty = it.qty * packCount;
             final long unitPrice = selling ? it.sellPrice : it.price;
-            final long totalPrice = Math.max(1L, (unitPrice * totalQty) / Math.max(1, it.qty));
+            final long totalPrice = Math.max(1L, unitPrice * packCount);
 
             LinearLayout row = makeCardRow(activity, 3);
             TextView icon = makeCategoryBadge(activity, it.category);
@@ -328,8 +343,8 @@ public final class FreedomHubTabs {
                     exec.execute(new Runnable() {
                         @Override public void run() {
                             final FreedomEconomyClient.ApiResult res = selling
-                                    ? FreedomEconomyClient.sellItem(activity, username, it.id, totalQty)
-                                    : FreedomEconomyClient.buyItem(activity, username, it.id, st.shopQtyMult);
+                                    ? FreedomEconomyClient.sellItem(activity, username, it.id, packCount)
+                                    : FreedomEconomyClient.buyItem(activity, username, it.id, packCount);
                             if (res.balance >= 0L) st.economyBalance = res.balance;
                             ui.post(new Runnable() {
                                 @Override public void run() {
@@ -771,6 +786,174 @@ public final class FreedomHubTabs {
         r.setGravity(Gravity.CENTER_VERTICAL);
         r.setLayoutParams(fullLp(a, topDp));
         return r;
+    }
+
+    /** Tab 0 (Play & Zero-Typing TPA): Quick shortcuts, incoming Accept/Deny, 1-Tap TPA / TPAHere. */
+    public static void renderPlayAndTpaTab(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host,
+            final java.util.concurrent.Callable<Void> ignored,
+            final QuickCmdSender cmdSender,
+            final String serverStatusLine) {
+        container.removeAllViews();
+
+        // Compact Server Status + Balance Header
+        LinearLayout hdr = makeCardRow(activity, 0);
+        LinearLayout hdrText = new LinearLayout(activity);
+        hdrText.setOrientation(LinearLayout.VERTICAL);
+        TextView title = makeInfo(activity, "Freedom SMP  •  " + (username.isEmpty() ? "Player" : username), COL_GOLD_BRIGHT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(11.5f);
+        TextView sub = makeInfo(activity,
+                serverStatusLine + "  •  " + st.economyBalance + "c  •  " + st.onlinePlayers.size() + " online",
+                COL_CYAN);
+        sub.setTextSize(9.5f);
+        hdrText.addView(title);
+        hdrText.addView(sub);
+        hdr.addView(hdrText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button refreshBtn = makeSmallBtn(activity, "↻", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                Toast.makeText(activity, "Refreshing players & TPA...", Toast.LENGTH_SHORT).show();
+            }
+        });
+        hdr.addView(refreshBtn);
+        container.addView(hdr);
+
+        // Quick 1-Tap Warp Shortcuts (/home, /spawn, /sethome)
+        LinearLayout warps = new LinearLayout(activity);
+        warps.setOrientation(LinearLayout.HORIZONTAL);
+        warps.setLayoutParams(fullLp(activity, 5));
+        warps.addView(makePillBtn(activity, "🏠 Home", COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (cmdSender != null) cmdSender.send("home");
+                Toast.makeText(activity, "Teleporting to /home...", Toast.LENGTH_SHORT).show();
+            }
+        }), weightLp(activity, 1f));
+        warps.addView(makePillBtn(activity, "⭐ Spawn", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (cmdSender != null) cmdSender.send("spawn");
+                Toast.makeText(activity, "Teleporting to /spawn...", Toast.LENGTH_SHORT).show();
+            }
+        }), weightLp(activity, 1f));
+        warps.addView(makePillBtn(activity, "📌 Set Home", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (cmdSender != null) cmdSender.send("sethome");
+                Toast.makeText(activity, "Saved /sethome!", Toast.LENGTH_SHORT).show();
+            }
+        }), weightLp(activity, 1f));
+        container.addView(warps);
+
+        // Incoming TPA Requests (Zero-Typing Accept / Deny)
+        if (!st.incomingTpa.isEmpty()) {
+            container.addView(makeSection(activity, "INCOMING TPA (" + st.incomingTpa.size() + ")"));
+            for (final FreedomEconomyClient.TpaRequest tr : st.incomingTpa) {
+                LinearLayout row = makeCardRow(activity, 3);
+                ((GradientDrawable) row.getBackground()).setStroke(dp(activity, 1), COL_CYAN);
+                LinearLayout info = new LinearLayout(activity);
+                info.setOrientation(LinearLayout.VERTICAL);
+                String kind = "tpahere".equalsIgnoreCase(tr.mode) ? "wants YOU to TP" : "wants to TP to YOU";
+                TextView nm = makeInfo(activity, "⚡ " + tr.requester + " " + kind, COL_GOLD_BRIGHT);
+                nm.setTypeface(Typeface.DEFAULT_BOLD);
+                nm.setTextSize(10.5f);
+                TextView tm = makeInfo(activity, "Expires in " + tr.expiresInSecs + "s", COL_MUTED);
+                tm.setTextSize(9f);
+                info.addView(nm);
+                info.addView(tm);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.addView(makeSmallBtn(activity, "Accept", COL_EMERALD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        exec.execute(new Runnable() {
+                            @Override public void run() {
+                                final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTpa(activity, tr.tpaId, username, "accept");
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                        refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }));
+                row.addView(makeSmallBtn(activity, "Deny", COL_ROSE, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        exec.execute(new Runnable() {
+                            @Override public void run() {
+                                final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTpa(activity, tr.tpaId, username, "deny");
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                        refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }));
+                container.addView(row);
+            }
+        }
+
+        // Zero-Typing 1-Tap TPA Online Players
+        container.addView(makeSection(activity, "1-TAP TPA & PLAYERS (" + st.onlinePlayers.size() + ")"));
+        boolean anyOther = false;
+        for (final FreedomEconomyClient.OnlineEntry p : st.onlinePlayers) {
+            if (p.username.equalsIgnoreCase(username)) continue;
+            anyOther = true;
+            LinearLayout row = makeCardRow(activity, 3);
+            LinearLayout info = new LinearLayout(activity);
+            info.setOrientation(LinearLayout.VERTICAL);
+            TextView nm = makeInfo(activity, p.username + (p.team.isEmpty() ? "" : " [" + p.team + "]"), COL_TEXT);
+            nm.setTypeface(Typeface.DEFAULT_BOLD);
+            nm.setTextSize(10.5f);
+            int pCol = p.pingMs <= 0 ? COL_MUTED : (p.pingMs <= 80 ? COL_EMERALD : (p.pingMs <= 160 ? COL_GOLD_BRIGHT : COL_ROSE));
+            TextView meta = makeInfo(activity, (p.pingMs > 0 ? (p.pingMs + "ms") : "online") + "  •  " + p.dimension, pCol);
+            meta.setTextSize(9f);
+            info.addView(nm);
+            info.addView(meta);
+            row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.addView(makeSmallBtn(activity, "TPA", COL_EMERALD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    exec.execute(new Runnable() {
+                        @Override public void run() {
+                            final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTpa(activity, username, p.username, "tpa");
+                            ui.post(new Runnable() {
+                                @Override public void run() { Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show(); }
+                            });
+                        }
+                    });
+                }
+            }));
+            row.addView(makeSmallBtn(activity, "Here", COL_CYAN, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    exec.execute(new Runnable() {
+                        @Override public void run() {
+                            final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTpa(activity, username, p.username, "tpahere");
+                            ui.post(new Runnable() {
+                                @Override public void run() { Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show(); }
+                            });
+                        }
+                    });
+                }
+            }));
+            row.addView(makeSmallBtn(activity, "Pay", COL_GOLD, new View.OnClickListener() {
+                @Override public void onClick(View v) { host.onJumpToPay(p.username); }
+            }));
+            container.addView(row);
+        }
+        if (!anyOther) {
+            container.addView(makeInfo(activity, "No other players online right now — invite friends or tap ↻ to refresh.", COL_MUTED));
+        }
+    }
+
+    public interface QuickCmdSender {
+        void send(String cmd);
     }
 
     private static LinearLayout makeCardRow(Activity a, int topDp) {

@@ -47,6 +47,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSyncPlayerBadges(String json);
     private native void nativeSetMapWaypoint(String name, double x, double z, boolean clear);
     private native String nativeGetPlayerPosJson();
+    private native void nativeSetMinimapActive(boolean active);
+    private native int nativeCopyMinimapPixels(int[] outArgb, short[] outHeight);
+    private native void nativeSetVisualPolish(int flags);
+    private native void nativeSetNameplateHud(boolean enabled);
+    private native void nativeSendQuickCommand(String cmd);
     private static native boolean nativeReadMapSnapshot(long[] out);
     private native void nativeOnThermalStatus(int status);
     private native void nativeOnUiStall(long elapsedMs);
@@ -354,6 +359,21 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         try {
                             nativeSetMapWaypoint(name != null ? name : "", x, z, clear);
                         } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetMinimapActive(boolean active) {
+                        try { nativeSetMinimapActive(active); } catch (Throwable ignored) {}
+                    }
+                    @Override public int copyMinimapPixels(int[] outArgb, short[] outHeight) {
+                        try { return nativeCopyMinimapPixels(outArgb, outHeight); } catch (Throwable ignored) { return 0; }
+                    }
+                    @Override public void onSetVisualPolish(int flags) {
+                        try { nativeSetVisualPolish(flags); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetNameplateHud(boolean enabled) {
+                        try { nativeSetNameplateHud(enabled); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSendQuickCommand(String cmd) {
+                        try { nativeSendQuickCommand(cmd != null ? cmd : ""); } catch (Throwable ignored) {}
                     }
                 },
                 freedomTier,

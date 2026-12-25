@@ -308,14 +308,26 @@ public final class FreedomSkinsTab {
             byte[] bytes = loadSkinBytes(ctx, skinId);
             if (bytes == null) return null;
             BitmapFactory.Options opts = new BitmapFactory.Options();
-            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
             opts.inScaled = false;
             Bitmap full = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
             if (full == null || full.getWidth() < 16 || full.getHeight() < 16) return null;
-            Bitmap head = Bitmap.createBitmap(full, 8, 8, 8, 8);
-            Bitmap scaled = Bitmap.createScaledBitmap(head, 64, 64, false);
-            head.recycle();
+            Bitmap composed = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas c = new android.graphics.Canvas(composed);
+            // Draw base face (8,8,8,8) then composite outer hat/helm/crown/visor layer (40,8,8,8)
+            c.drawBitmap(full, new android.graphics.Rect(8, 8, 16, 16), new android.graphics.Rect(0, 0, 8, 8), null);
+            if (full.getWidth() >= 48 && full.getHeight() >= 16) {
+                c.drawBitmap(full, new android.graphics.Rect(40, 8, 48, 16), new android.graphics.Rect(0, 0, 8, 8), null);
+            }
             full.recycle();
+            Bitmap scaled = Bitmap.createScaledBitmap(composed, 64, 64, false);
+            composed.recycle();
+            Bitmap compact = scaled.copy(Bitmap.Config.RGB_565, false);
+            if (compact != null) {
+                scaled.recycle();
+                FACE_CACHE.put(skinId, compact);
+                return compact;
+            }
             FACE_CACHE.put(skinId, scaled);
             return scaled;
         } catch (Throwable ignored) {

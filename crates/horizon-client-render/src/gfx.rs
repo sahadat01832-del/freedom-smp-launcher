@@ -819,6 +819,8 @@ pub struct Renderer {
     texture_filtering: u32,
     /// Freedom SMP built-in single-pass shader style (0=Vanilla, 1=Complementary, 2=BSL, 3=Sildur's).
     builtin_shader_style: u32,
+    /// Phase 4 P4-503 cheap AAA visual polish flags (bit0=horizon fog, bit1=water shimmer, bit2=color grade).
+    visual_polish_flags: u32,
     /// The anisotropic sampler's clamp (`Options.maxAnisotropyValue`); 1 unless anisotropic.
     max_anisotropy: u16,
     lightmap_view: wgpu::TextureView,
@@ -4098,6 +4100,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             sprite_sampler,
             texture_filtering: 0,
             builtin_shader_style: 0,
+            visual_polish_flags: 7,
             max_anisotropy: 1,
             lightmap_view,
             lightmap_sampler,
@@ -5857,6 +5860,13 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     pub fn builtin_shader_style(&self) -> u32 {
         self.builtin_shader_style
     }
+    /// Sets Phase 4 P4-503 cheap AAA visual polish bitflags (0..=7).
+    pub fn set_visual_polish_flags(&mut self, flags: u32) {
+        self.visual_polish_flags = flags & 7;
+    }
+    pub fn visual_polish_flags(&self) -> u32 {
+        self.visual_polish_flags
+    }
     /// Immediately releases unused GPU vertex/index arena pages, flat buffers,
     /// sorted index buffers, and completed staging uploads on Android memory pressure.
     pub fn trim_gpu_memory(&mut self, aggressive: bool) {
@@ -6723,7 +6733,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             emissive_count: [
                 frame.emissive_layers.len().min(crate::native_emissive::MAX) as u32,
                 if frame.title { 0 } else { self.builtin_shader_style },
-                0,
+                if frame.title { 0 } else { self.visual_polish_flags },
                 0,
             ],
             sunrise_fan: sunrise_fan::normals(frame.sky.sunrise_color[3], sun),
