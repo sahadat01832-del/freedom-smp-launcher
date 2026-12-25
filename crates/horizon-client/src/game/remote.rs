@@ -1786,9 +1786,22 @@ impl Game<'_> {
                         // handleLogin: startWaitingForNewLevel with Reason.OTHER.
                         r.profile = uuid;
                         r.profile_name = name.clone();
-                        horizon_client::freedom_bridge::push_server_joined(&name);
+                        // Server activity always carries the active
+                        // launcher-entered username (FREEDOM_USERNAME /
+                        // set_current_username), falling back to the login
+                        // name only when no launcher name exists yet — never
+                        // an empty or placeholder name.
+                        let active_name = {
+                            let current = horizon_client::freedom_bridge::current_username();
+                            if current.trim().is_empty() {
+                                name.clone()
+                            } else {
+                                current
+                            }
+                        };
+                        horizon_client::freedom_bridge::push_server_joined(&active_name);
                         let srv_addr = r.session.address.clone();
-                        horizon_client::freedom_bridge::push_server_activity(&name, &srv_addr, &srv_addr);
+                        horizon_client::freedom_bridge::push_server_activity(&active_name, &srv_addr, &srv_addr);
                         // LevelLoadingScreen's line: no player name.
                         r.status = horizon_client::lang::get_or(
                             "multiplayer.downloadingTerrain",

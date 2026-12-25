@@ -84,6 +84,12 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Real app version code for security payloads (Java-exported
+/// `FREEDOM_APP_VERSION_CODE`); never 0.
+pub fn app_version_code() -> u32 {
+    crate::freedom_bridge::app_version_code()
+}
+
 pub fn handshake_secret() -> String {
     if let Ok(v) = std::env::var("FREEDOM_HANDSHAKE_SECRET") {
         let t = v.trim();
@@ -140,6 +146,11 @@ pub fn compute_handshake_hmac(
     so_sha256: &str,
     tamper_flags_csv: &str,
 ) -> String {
+    let version_code = if version_code == 0 {
+        app_version_code()
+    } else {
+        version_code
+    };
     let canonical = format!(
         "{nonce}|{username}|{version_code}|{device_hash}|{cert_sha256}|{dex_sha256}|{so_sha256}|{tamper_flags_csv}"
     );
@@ -155,6 +166,11 @@ pub fn evaluate_lease(
     app_version_code: u32,
     maintenance_mode: bool,
 ) -> LeaseDecision {
+    let app_version_code = if app_version_code == 0 {
+        crate::freedom_bridge::app_version_code()
+    } else {
+        app_version_code
+    };
     let Some(l) = lease else {
         return LeaseDecision::RequireInternetVerify;
     };
@@ -449,5 +465,33 @@ mod tests {
         );
         assert_eq!(mac1.len(), 64);
         assert_ne!(mac1, mac2);
+    }
+
+    #[test]
+    fn version_code_zero_falls_back_to_real_code() {
+        assert!(app_version_code() > 0);
+        let with_zero = compute_handshake_hmac(
+            "secret-key",
+            "nonce123",
+            "Steve",
+            0,
+            "devhash",
+            PINNED_OFFICIAL_CERT_SHA256,
+            "dexhash",
+            "sohash",
+            "",
+        );
+        let with_real = compute_handshake_hmac(
+            "secret-key",
+            "nonce123",
+            "Steve",
+            app_version_code(),
+            "devhash",
+            PINNED_OFFICIAL_CERT_SHA256,
+            "dexhash",
+            "sohash",
+            "",
+        );
+        assert_eq!(with_zero, with_real);
     }
 }

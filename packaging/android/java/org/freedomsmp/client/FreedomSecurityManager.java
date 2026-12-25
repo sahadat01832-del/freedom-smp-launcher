@@ -325,6 +325,7 @@ public final class FreedomSecurityManager {
                     payload.put("device_hash", computeDeviceHash(appCtx));
                     payload.put("device_model", deviceModelName());
                     payload.put("launcher_version", BuildConfig.VERSION_NAME);
+                    payload.put("version_code", BuildConfig.VERSION_CODE);
                     payload.put("integrity_status", sCachedTamperFlags.isEmpty() ? "OFFICIAL_VERIFIED" : "TAMPERED");
                     payload.put("server_name", serverName != null && !serverName.isEmpty() ? serverName : serverAddress);
                     payload.put("server_address", serverAddress != null && !serverAddress.isEmpty() ? serverAddress : "Singleplayer");

@@ -68,6 +68,8 @@ public final class FreedomFloatingMenu {
         void onSetAutoFpsTuner(boolean enabled);
         void onSetTargetFps(int fps);
         void onSetRenderScale(int scalePct);
+        void onSetDisplayHz(int hz);
+        void onSetRenderDistance(int chunks);
         String getLiveDiagInfo();
         String getGpuDebugInfo();
     }
@@ -226,7 +228,24 @@ public final class FreedomFloatingMenu {
         this.prefs = new VoicePrefs(activity);
         this.activeTier = initialTier;
         this.activePreset = initialPreset;
-        this.currentUsername = username != null ? username : "";
+        this.currentUsername = username != null ? username.trim() : "";
+        if (this.currentUsername.isEmpty()) {
+            try {
+                String saved = this.prefs.getUsername();
+                if (saved != null && !saved.trim().isEmpty()) {
+                    this.currentUsername = saved.trim();
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (this.currentUsername.isEmpty()) {
+            try {
+                String saved = activity.getSharedPreferences("freedom_account_prefs", Context.MODE_PRIVATE)
+                        .getString("offline_username", "");
+                if (saved != null && !saved.trim().isEmpty()) {
+                    this.currentUsername = saved.trim();
+                }
+            } catch (Throwable ignored) {}
+        }
         if (!this.currentUsername.isEmpty()) {
             this.prefs.setUsername(this.currentUsername);
         }
@@ -257,15 +276,26 @@ public final class FreedomFloatingMenu {
         return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_FPS_TUNER, defOn);
     }
 
+    /** FPS cap values offered in the Graphics tab (30/40/45/60/70/90/120). */
+    private static final int[] TARGET_FPS_OPTIONS = {30, 40, 45, 60, 70, 90, 120};
+
+    private static int sanitizeTargetFps(int fps) {
+        for (int opt : TARGET_FPS_OPTIONS) {
+            if (fps == opt) return opt;
+        }
+        return 60;
+    }
+
     public static int getTargetFpsPref(Context ctx) {
         if (ctx == null) return 60;
         int v = ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getInt(KEY_TARGET_FPS, 60);
-        return (v == 30 || v == 45 || v == 60) ? v : 60;
+        return sanitizeTargetFps(v);
     }
 
     public static void saveTargetFpsPref(Context ctx, int fps) {
         if (ctx == null) return;
-        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_TARGET_FPS, fps).apply();
+        ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_TARGET_FPS, sanitizeTargetFps(fps)).apply();
     }
 
     private static long readLiveRssMb() {
@@ -1956,9 +1986,9 @@ public final class FreedomFloatingMenu {
         contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE)"));
 
         final String[][] presetCards = {
-            {"0", "Very Low", "3 Chunks • 50% Scale • 60 FPS"},
-            {"1", "Low", "4 Chunks • 60% Scale • 60 FPS"},
-            {"2", "Medium", "5 Chunks • 70% Scale • 60 FPS"},
+            {"0", "Very Low", "3 Chunks • 50% Scale"},
+            {"1", "Low", "4 Chunks • 60% Scale"},
+            {"2", "Medium", "5 Chunks • 70% Scale"},
             {"3", "Standard", "6 Chunks • 80% • Shadows • 120 FPS"},
             {"4", "High", "8 Chunks • 90% • Shadows • 260 FPS"},
             {"5", "Very High", "10 Chunks • 100% • Full Detail"},
@@ -1999,6 +2029,10 @@ public final class FreedomFloatingMenu {
                         @Override public void onClick(View v) {
                             activePreset = pid;
                             FreedomGraphicsProbe.savePreset(activity, pid);
+                            FreedomGraphicsProbe.syncPresetPrefs(activity, pid);
+                            if (pid == FreedomGraphicsProbe.PRESET_VANILLA) {
+                                activeShader = "";
+                            }
                             callbacks.onApplyGraphicsPreset(pid);
                             shaderRuntimeStatus = title;
                             lastTabRenderSig = "";
@@ -2118,11 +2152,139 @@ public final class FreedomFloatingMenu {
 
         contentContainer.addView(toggleRow, fullLp(4));
 
-        // Target FPS Pacing Row (30 / 45 / 60 FPS) + Safe Mode Reset
+        // ---- Display Refresh Rate / FPS Selector (40 / 60 / 70 / 90 / 120 Hz + Auto) ----
+        final int curHz = FreedomGraphicsProbe.getDisplayHzPref(activity);
+        final int maxPanelHz = FreedomGraphicsProbe.getMaxRefreshHz(activity);
+        contentContainer.addView(makeSectionLabel(
+                "REFRESH RATE / FPS (MAX PANEL: " + maxPanelHz + " HZ)"));
+        final int[] hzOptions = {40, 60, 70, 90, 120, FreedomGraphicsProbe.DISPLAY_HZ_AUTO};
+        final String[] hzLabels = {"40 Hz", "60 Hz", "70 Hz", "90 Hz", "120 Hz", "Auto"};
+        LinearLayout hzRow = makeRow();
+        for (int i = 0; i < hzOptions.length; i++) {
+            final int hzVal = hzOptions[i];
+            final String lbl = hzLabels[i];
+            final boolean sel = (curHz == hzVal);
+            final boolean supported = (hzVal == FreedomGraphicsProbe.DISPLAY_HZ_AUTO)
+                    || (hzVal == 60)
+                    || FreedomGraphicsProbe.isDisplayHzSupported(activity, hzVal);
+            Button hzBtn = makePillBtn(lbl, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (!supported && !sel) {
+                        Toast.makeText(activity,
+                                lbl + " is not supported on this display (max " + maxPanelHz + " Hz)",
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    FreedomGraphicsProbe.saveDisplayHzPref(activity, hzVal);
+                    if (hzVal > 0) {
+                        saveTargetFpsPref(activity, hzVal);
+                        callbacks.onSetTargetFps(hzVal);
+                    } else {
+                        saveTargetFpsPref(activity, 120);
+                    }
+                    callbacks.onSetDisplayHz(hzVal);
+                    Toast.makeText(activity,
+                            hzVal == 0 ? "Refresh Rate: Auto (System / Uncapped)"
+                                    : ("Refresh Rate: " + hzVal + " Hz"),
+                            Toast.LENGTH_SHORT).show();
+                    lastTabRenderSig = "";
+                    renderGraphicsTab();
+                }
+            });
+            hzBtn.setTextSize(9.5f);
+            hzBtn.setPadding(dp(4), dp(6), dp(4), dp(6));
+            if (!supported && !sel) {
+                hzBtn.setAlpha(0.4f);
+            }
+            hzRow.addView(hzBtn, weightLp(1f));
+        }
+        contentContainer.addView(hzRow, fullLp(4));
+
+        // ---- Resolution Scale Slider (50% - 100%, 5% steps) ----
+        final int curScale = FreedomGraphicsProbe.getRenderScalePref(activity);
+        LinearLayout scaleCard = makeCardRow();
+        scaleCard.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout scaleHdr = new LinearLayout(activity);
+        scaleHdr.setOrientation(LinearLayout.HORIZONTAL);
+        scaleHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView scaleTitle = makeInfoText("Resolution Scale (Offscreen)", COL_TEXT);
+        scaleTitle.setTextSize(10.5f);
+        scaleTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        final TextView scaleValTv = makeInfoText(curScale + "%", COL_GOLD_BRIGHT);
+        scaleValTv.setTextSize(10.5f);
+        scaleValTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        scaleHdr.addView(scaleTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        scaleHdr.addView(scaleValTv);
+        scaleCard.addView(scaleHdr);
+
+        final int[] lastSentScale = {curScale};
+        SeekBar scaleBar = new SeekBar(activity);
+        scaleBar.setMax(10); // 50 + (0..10) * 5 = 50%..100%
+        scaleBar.setProgress(Math.max(0, Math.min(10, (curScale - 50) / 5)));
+        scaleBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                int pct = 50 + progress * 5;
+                scaleValTv.setText(pct + "%");
+                if (fromUser && pct != lastSentScale[0]) {
+                    lastSentScale[0] = pct;
+                    int clean = FreedomGraphicsProbe.saveRenderScalePref(activity, pct);
+                    callbacks.onSetRenderScale(clean);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        scaleCard.addView(scaleBar, fullLp(2));
+        contentContainer.addView(scaleCard, fullLp(4));
+
+        // ---- Render Distance Slider (2 - 16 chunks) ----
+        final int curRd = FreedomGraphicsProbe.getRenderDistancePref(activity);
+        LinearLayout rdCard = makeCardRow();
+        rdCard.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout rdHdr = new LinearLayout(activity);
+        rdHdr.setOrientation(LinearLayout.HORIZONTAL);
+        rdHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView rdTitle = makeInfoText("Render Distance", COL_TEXT);
+        rdTitle.setTextSize(10.5f);
+        rdTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        final TextView rdValTv = makeInfoText(curRd + " chunks", COL_CYAN);
+        rdValTv.setTextSize(10.5f);
+        rdValTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        rdHdr.addView(rdTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rdHdr.addView(rdValTv);
+        rdCard.addView(rdHdr);
+
+        final int[] lastSentRd = {curRd};
+        SeekBar rdBar = new SeekBar(activity);
+        rdBar.setMax(14); // 2 + (0..14) = 2..16 chunks
+        rdBar.setProgress(Math.max(0, Math.min(14, curRd - 2)));
+        rdBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                int chunks = 2 + progress;
+                rdValTv.setText(chunks + " chunks");
+                if (fromUser && chunks != lastSentRd[0]) {
+                    lastSentRd[0] = chunks;
+                    int clean = FreedomGraphicsProbe.saveRenderDistancePref(activity, chunks);
+                    callbacks.onSetRenderDistance(clean);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        rdCard.addView(rdBar, fullLp(2));
+        contentContainer.addView(rdCard, fullLp(4));
+
+        // Target FPS Pacing Row (30 / 45 / 60 / 90 / 120 FPS) + FPS HUD Toggle
         LinearLayout fpsRow = makeRow();
         final int curCap = getTargetFpsPref(activity);
-        final int nextCap = (curCap == 60) ? 45 : ((curCap == 45) ? 30 : 60);
-        fpsRow.addView(makePillBtn("FPS Cap: " + curCap + " FPS", COL_CYAN, new View.OnClickListener() {
+        final int nextCap = (curCap == 30) ? 45
+                : (curCap == 45) ? 60
+                : (curCap == 60) ? 90
+                : (curCap == 90) ? 120 : 30;
+        String capLabel = (curHz == FreedomGraphicsProbe.DISPLAY_HZ_AUTO && curCap == 120)
+                ? "FPS Cap: Auto"
+                : ("FPS Cap: " + curCap + " FPS");
+        fpsRow.addView(makePillBtn(capLabel, COL_CYAN, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 saveTargetFpsPref(activity, nextCap);
                 callbacks.onSetTargetFps(nextCap);
@@ -2163,14 +2325,19 @@ public final class FreedomFloatingMenu {
         backendRow.addView(makePillBtn("Reset Safe Defaults", COL_ROSE, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 FreedomGraphicsProbe.resetToSafeDefaults(activity);
+                FreedomGraphicsProbe.saveDisplayHzPref(activity, 60);
+                FreedomGraphicsProbe.saveRenderScalePref(activity, 60);
+                FreedomGraphicsProbe.saveRenderDistancePref(activity, 4);
                 saveTargetFpsPref(activity, 60);
                 callbacks.onApplyShader("");
                 activeShader = "";
                 activePreset = FreedomGraphicsProbe.PRESET_LOW;
                 callbacks.onApplyGraphicsPreset(FreedomGraphicsProbe.PRESET_LOW);
+                callbacks.onSetDisplayHz(60);
                 callbacks.onSetTargetFps(60);
                 callbacks.onSetRenderScale(60);
-                Toast.makeText(activity, "Reset to Safe Defaults (Low, 60% scale, 60 FPS)", Toast.LENGTH_LONG).show();
+                callbacks.onSetRenderDistance(4);
+                Toast.makeText(activity, "Reset to Safe Defaults (Low, 4 chunks, 60% scale, 60 Hz)", Toast.LENGTH_LONG).show();
                 lastTabRenderSig = "";
                 renderGraphicsTab();
             }

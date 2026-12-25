@@ -227,9 +227,9 @@ impl Config {
             config.max_fps_unlocked_v3 = true;
             config.max_fps_mode = true;
             config.battery_perf_mode = false;
-            if config.device.display_hz < 120 {
-                config.device.display_hz = 120;
-            }
+            // Keep the player's display_hz (0 = Auto) as saved; the one-time
+            // v3 migration only unlocks the FPS modes, it must not force a
+            // refresh rate onto budget devices.
             if config.theme.preset == horizon_client::ui_theme::ThemePreset::ObsidianViolet {
                 config.theme.apply_preset(horizon_client::ui_theme::ThemePreset::EmeraldForest);
             }
@@ -313,7 +313,13 @@ impl Config {
         let game = self.game_home(home);
         let _ = std::fs::create_dir_all(&game);
         let options_path = game.join("options.txt");
+        // Budget/safe startup defaults are first-run only. An existing
+        // options.txt holds the player's own render distance, resolution
+        // scale, lighting, max_fps etc. and must survive relaunches.
+        let options_existed = options_path.exists();
+        let fresh_install = !options_existed;
         let mut settings = horizon_client::settings::Settings::load(&options_path);
+        let settings_before = format!("{:?}", settings);
         horizon_client::ui_theme::motion::set_game_animations_disabled(
             self.disable_game_animations,
         );
@@ -353,23 +359,27 @@ impl Config {
                 | horizon_client::freedom_bridge::PRESET_MAX
                 | horizon_client::freedom_bridge::PRESET_VANILLA
         );
-        if safe_mode || (low_ram && !preset_over_budget) {
+        // First-run budget/safe defaults only. On later launches the saved
+        // options.txt wins: never raise a low render distance back to 5 (or
+        // force 4), and never rewrite the player's max_fps to 60.
+        if fresh_install && (safe_mode || (low_ram && !preset_over_budget)) {
             let max_rd = if safe_mode {
                 4
             } else {
                 horizon_client::freedom_bridge::max_chunks_cap().unwrap_or(5)
             };
-            let target_fps = std::env::var("FREEDOM_TARGET_FPS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .map(|v| v.clamp(30, 60))
-                .unwrap_or(60);
-            // Older builds forced and saved 3-4 chunks on budget phones. Lift
-            // those old capped values to the new 5-chunk default (safe mode
-            // keeps 4); the player can lower it again in video settings.
-            if !safe_mode && settings.render_distance <= 4 {
-                settings.render_distance = max_rd;
-            }
+            // Default safe 60 only when the player has not explicitly picked
+            // a refresh rate; an explicit pick (90/120) or Auto (0 -> uncapped)
+            // always wins, even on budget devices.
+            let target_fps = match horizon_client::freedom_bridge::preferred_display_hz() {
+                Some(0) => 260,
+                Some(hz) => (hz as u32).clamp(30, 260),
+                None => std::env::var("FREEDOM_TARGET_FPS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .map(|v| v.clamp(30, 260))
+                    .unwrap_or(60),
+            };
             settings.render_distance = settings.render_distance.min(max_rd);
             settings.simulation_distance = settings.simulation_distance.min(max_rd);
             settings.max_fps = target_fps;
@@ -384,7 +394,13 @@ impl Config {
         } else if self.battery_perf_mode {
             settings.render_distance = settings.render_distance.min(8);
             settings.simulation_distance = settings.simulation_distance.min(5);
-            settings.max_fps = 60;
+            // Battery mode caps work, but an explicit refresh-rate/FPS pick
+            // (higher Hz or Auto) is never forced back down to 60.
+            match horizon_client::freedom_bridge::preferred_display_hz() {
+                Some(0) => settings.max_fps = 260,
+                Some(hz) if hz > 60 => settings.max_fps = (hz as u32).clamp(30, 260),
+                _ => settings.max_fps = 60,
+            }
             settings.vsync = true;
             settings.menu_blur = 0;
             settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
@@ -405,7 +421,17 @@ impl Config {
                 if settings.horizon.chunk_updates == 0 || settings.horizon.chunk_updates > 2 {
                     settings.horizon.chunk_updates = 2;
                 }
+                // Performance Boost only ever lowers work: cap the scale
+                // DOWN to a 75% ceiling, never raise a lower user scale.
+                settings.horizon.resolution_scale =
+                    settings.horizon.resolution_scale.min(75);
             }
+        }
+        // The in-game render-distance slider is persisted by Java as
+        // FREEDOM_RENDER_DISTANCE; that explicit pick wins over every cap
+        // above and survives relaunches (never overwritten by migration).
+        if let Some(rd) = horizon_client::freedom_bridge::render_distance_from_env() {
+            settings.render_distance = rd;
         }
         if !safe_mode && !low_ram {
             if self.fast_chunk_upload {
@@ -416,18 +442,33 @@ impl Config {
         }
         settings.horizon.cave_culling = true;
         settings.horizon.entity_culling = true;
-        // The launcher's own render-scale setting defaults to 100% and used to
-        // overwrite the budget default, so budget phones drew the full panel
-        // (1600x720) and lost outdoor frame rate. Cap it at the budget default
-        // (70%) unless the player picked something lower.
-        let mut render_scale = self.render_scale.percent().clamp(25, 100);
-        if (low_ram || safe_mode) && !preset_over_budget {
+        // Resolution scale: on an existing install the saved options.txt value
+        // (the in-game slider / chosen preset) wins across relaunches. Only a
+        // fresh install seeds it from the launcher default, capped DOWN at
+        // the budget default (70%) on budget phones. Caps below only ever
+        // lower the scale for an explicitly enabled perf mode; nothing here
+        // raises the player's scale back up.
+        let mut render_scale = if options_existed {
+            settings.horizon.resolution_scale.clamp(25, 100)
+        } else {
+            self.render_scale.percent().clamp(25, 100)
+        };
+        if fresh_install && (low_ram || safe_mode) && !preset_over_budget {
             let budget_scale = std::env::var("FREEDOM_DEFAULT_RENDER_SCALE")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .map(|v| v.clamp(50, 100))
                 .unwrap_or(70);
             render_scale = render_scale.min(budget_scale);
+        }
+        if self.super_perf_mode {
+            render_scale = render_scale.min(75);
+        }
+        if matches!(
+            horizon_client::freedom_bridge::perf_boost_env(),
+            Some((true, _))
+        ) {
+            render_scale = render_scale.min(75);
         }
         settings.horizon.resolution_scale = render_scale;
         match self.renderer {
@@ -440,7 +481,11 @@ impl Config {
                 settings.file.set("preferredGraphicsBackend", horizon_client::options_file::V::Str("vulkan".into()));
             }
         }
-        settings.save(&options_path);
+        // Do not rewrite options.txt on every launch: only persist a fresh
+        // install's defaults or a real change from an explicit toggle.
+        if fresh_install || format!("{:?}", settings) != settings_before {
+            settings.save(&options_path);
+        }
         let touch_path = game.join("horizon-touch.json");
         let mut touch_cfg = horizon_client::touch::Settings::load_from(&touch_path);
         touch_cfg.disable_game_animations = self.disable_game_animations;

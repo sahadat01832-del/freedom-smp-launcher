@@ -456,8 +456,58 @@ fn freedom_aces(x: vec3<f32>) -> vec3<f32> {
 fn freedom_apply_aerial_fog(rgb: vec3<f32>, in: TerrainOut, style: u32) -> vec3<f32> {
     let f = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
                 linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
+    // Smoothstep-shaped aerial perspective (one multiply chain, no pow):
+    // near terrain stays clear, distance melts in progressively.
+    let fs = f * f * (3.0 - 2.0 * f);
     let fog_tint = mix(globals.fog_color.rgb, globals.sky_color.rgb, select(0.28, 0.48, style == 2u));
-    return mix(rgb, fog_tint, clamp(f * globals.fog_color.a, 0.0, 1.0));
+    // Horizon band: a fragment seen looking nearly level (its direction to
+    // the camera is near-horizontal) fades toward sky colour instead of fog
+    // colour, so the ground meets the sky with no hard line. Squared, so the
+    // band is soft and only widens the tint where fog is already present.
+    let to_cam = select(vec3(0.0, 1.0, 0.0), normalize(-in.world_pos),
+        dot(in.world_pos, in.world_pos) > 1e-8);
+    let horizon = clamp(1.0 - abs(to_cam.y) * 2.8, 0.0, 1.0);
+    let horizon_sq = horizon * horizon;
+    // The warm horizon tint stays on the sun's side: compare the horizontal
+    // camera-to-fragment azimuth with the sun azimuth, squared to keep it
+    // concentrated near the sun without a hard edge.
+    let sun_dir = select(vec3(0.0, 1.0, 0.0), normalize(globals.sun.xyz),
+        dot(globals.sun.xyz, globals.sun.xyz) > 1e-8);
+    let fwd_xz = -to_cam.xz;
+    let sun_face = clamp(dot(fwd_xz, sun_dir.xz)
+        / (max(length(fwd_xz), 1e-4) * max(length(sun_dir.xz), 1e-4)) * 0.5 + 0.5, 0.0, 1.0);
+    let sun_face_sq = sun_face * sun_face;
+    let sunset_amt = clamp(globals.sunrise.a, 0.0, 1.0)
+        * clamp(1.0 - abs(sun_dir.y) * 3.8, 0.0, 1.0);
+    let horizon_tint0 = mix(globals.fog_color.rgb, globals.sky_color.rgb,
+        select(select(0.42, 0.58, style == 2u), 0.46, style == 3u));
+    let horizon_tint = mix(horizon_tint0, globals.sunrise.rgb,
+        clamp(sunset_amt * sun_face_sq * 1.4, 0.0, 0.75));
+    let tint = mix(fog_tint, horizon_tint, horizon_sq * 0.70);
+    return mix(rgb, tint, clamp(fs * globals.fog_color.a, 0.0, 1.0));
+}
+
+// Per-pixel warm glow from the nearest dynamic lights (dynamic_light.rs:
+// camera-relative positions in globals.dynamic_lights, level in w, count in
+// time.z). Style paths only, and skipped wholesale when no light is set or
+// the fragment is far from the camera, where the glow is invisible
+// under fog anyway. Bounded to the 8 lights nearest the camera (the list is sorted
+// that way when built) and to squared-distance tests, taking one sqrt only
+// for a light whose radius actually reaches this fragment.
+fn freedom_dynamic_glow(pos: vec3<f32>, dist: f32) -> f32 {
+    let count = min(u32(globals.time.z), 8u);
+    if count == 0u || dist > 64.0 { return 0.0; }
+    var lvl = 0.0;
+    for (var i = 0u; i < count; i++) {
+        let l = globals.dynamic_lights[i];
+        let delta = pos - l.xyz;
+        let d2 = dot(delta, delta);
+        let r = max(l.w, 0.0);
+        if d2 <= r * r {
+            lvl = max(lvl, r - sqrt(d2));
+        }
+    }
+    return clamp(lvl / 15.0, 0.0, 1.0);
 }
 
 fn freedom_shade_terrain(in: TerrainOut, texel: vec4<f32>, base_rgb: vec3<f32>, style: u32) -> vec3<f32> {
@@ -466,9 +516,15 @@ fn freedom_shade_terrain(in: TerrainOut, texel: vec4<f32>, base_rgb: vec3<f32>, 
     let sun_dir = select(vec3(0.0, 1.0, 0.0), normalize(globals.sun.xyz), dot(globals.sun.xyz, globals.sun.xyz) > 1e-8);
     let light_dir = select(-sun_dir, sun_dir, sun_dir.y >= -0.05);
 
-    let ndotl = max(dot(n, light_dir), 0.0);
+    let wdot = dot(n, light_dir);
+    let ndotl = max(wdot, 0.0);
     let sun_vis = clamp((in.light_uv.x - 0.55) * 2.5, 0.0, 1.0);
-    let direct = ndotl * sun_vis;
+    // Wrapped diffuse: a cheap softened terminator (no pow) so faces just
+    // past the light line keep a little warm wrap instead of snapping to
+    // flat shadow. Strongest in the soft style, weakest in the vibrant one.
+    let wrapped = clamp((wdot + 0.45) * 0.68965517, 0.0, 1.0);
+    let wrap_amt = select(select(0.30, 0.55, style == 2u), 0.20, style == 3u);
+    let direct = mix(ndotl, wrapped, wrap_amt) * sun_vis;
 
     // Style 1: Complementary Clean | Style 2: BSL Soft | Style 3: Sildur's Vibrant
     let sun_c = select(select(vec3(1.16, 1.12, 1.03), vec3(1.13, 1.06, 0.95), style == 2u), vec3(1.24, 1.13, 0.94), style == 3u);
@@ -476,15 +532,37 @@ fn freedom_shade_terrain(in: TerrainOut, texel: vec4<f32>, base_rgb: vec3<f32>, 
     let torch_c = select(select(vec3(1.18, 0.78, 0.36), vec3(1.12, 0.82, 0.46), style == 2u), vec3(1.34, 0.68, 0.22), style == 3u);
 
     var rgb = base_rgb * mix(shd_c, sun_c, direct * 0.80 + 0.12 * sun_vis);
+    // Ambient gradient, shade side only (sunlit faces stay clean): up faces
+    // take a cooler sky ambient, down faces a warm ground bounce, and
+    // terrain well above/below the camera eases lighter/darker by height.
+    // world_pos is camera-relative, so this is a gentle on-screen gradient,
+    // not absolute world height.
+    let up_amb = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let amb_tint = mix(vec3(1.07, 0.93, 0.75), vec3(0.89, 0.97, 1.11), up_amb);
+    let amb_amt = select(select(0.30, 0.38, style == 2u), 0.24, style == 3u);
+    rgb = rgb * mix(vec3(1.0), amb_tint, (1.0 - direct) * amb_amt);
+    let h_grad = clamp(in.world_pos.y * 0.005, -0.22, 0.30);
+    rgb = rgb * (1.0 + h_grad * select(select(0.35, 0.25, style == 2u), 0.45, style == 3u)
+        * (0.35 + 0.65 * sun_vis));
     // Warm golden torchlight (block_l * block_l, includes handheld dynamic light)
     let b2 = in.light_uv.y * in.light_uv.y;
     rgb += texel.rgb * torch_c * b2 * select(0.42, 0.54, style == 3u);
+    // Sharper per-pixel warm halo around the nearest dynamic lights than the
+    // per-vertex block light above can give, with a faint whole-light flicker
+    // (one shared triangle wave of game time: no per-pixel spatial noise).
+    // Emissive pixels (ores, lava, glow blocks) catch extra of it.
+    let glow_lvl = freedom_dynamic_glow(in.world_pos, in.spherical);
+    let flick_tri = 1.0 - abs(fract(globals.time.x * 24000.0 * 0.045) * 2.0 - 1.0);
+    let glow2 = glow_lvl * glow_lvl * (0.94 + 0.06 * flick_tri);
+    let emis_boost = select(1.0, 1.55, in.emission > 0u);
+    rgb += texel.rgb * torch_c * glow2
+        * select(select(0.26, 0.20, style == 2u), 0.36, style == 3u) * emis_boost;
 
-    // Subtle ore / emissive pop in dim areas
+    // Subtle ore / emissive pop in dim areas, warmer near a dynamic light
     let cmax = max(texel.r, max(texel.g, texel.b));
     let cmin = min(texel.r, min(texel.g, texel.b));
     let ore_pop = select(0.0, 0.34, (in.emission > 0u) || ((in.light_uv.x < 0.78) && ((cmax - cmin) > 0.30) && (cmax > 0.44)));
-    rgb += texel.rgb * ore_pop;
+    rgb += texel.rgb * ore_pop * (1.0 + glow2 * 0.8);
 
     // Style contrast / saturation / ACES tone curve
     let lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
@@ -504,8 +582,23 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
         return vec4(freedom_shade_terrain(in, texel, base_color.rgb, style), base_color.a);
     }
     let raw_n = cross(dpdx(in.world_pos), dpdy(in.world_pos));
-    let n = select(vec3(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
+    var n = select(vec3(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
     let view_dir = normalize(-in.world_pos);
+    // Animated ripple normal: two cheap crossing triangle waves (fract
+    // sawtooths folded by abs, so still no trig and no pow) travel over the
+    // surface and bend the fresnel/specular below into moving shimmer.
+    // time.x is the bounded ((game time % 24000) + partial)/24000, so the
+    // phase stays precise however long the session runs; world_pos is
+    // camera-relative, which is fine at this subtle amplitude. Side faces
+    // keep most of their flat normal via up_f.
+    let tick = globals.time.x * 24000.0;
+    let wave_a = fract(in.world_pos.x * 0.45 + in.world_pos.z * 0.28 + tick * 0.050);
+    let wave_b = fract(in.world_pos.z * 0.52 - in.world_pos.x * 0.19 - tick * 0.037);
+    let tri_a = 1.0 - abs(wave_a * 2.0 - 1.0);
+    let tri_b = 1.0 - abs(wave_b * 2.0 - 1.0);
+    let ripple_amt = select(select(0.055, 0.035, style == 2u), 0.085, style == 3u);
+    let up_f = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    n = normalize(n + vec3(tri_a - 0.5, 0.0, tri_b - 0.5) * (ripple_amt * (0.35 + 0.65 * up_f)));
     // Cheap quadratic Fresnel (ZERO pow(), ZERO sin/cos, ZERO sky_gradient)
     let f = 1.0 - max(dot(n, view_dir), 0.0);
     let fresnel = clamp(0.08 + 0.85 * f * f, 0.08, 0.90);
@@ -522,7 +615,10 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
     let s2 = s * s;
     let s4 = s2 * s2;
     let s8 = s4 * s4;
-    let spec = s8 * s8 * in.light_uv.x;
+    // Where the two ripple bands cross, the highlight sparkles a little
+    // brighter as they travel; kept to a modest swing around the base spec.
+    let shimmer = 0.82 + 0.36 * tri_a * tri_b;
+    let spec = s8 * s8 * in.light_uv.x * shimmer;
 
     let final_rgb = freedom_apply_aerial_fog(
         clamp(mix(body, sky_refl, fresnel * 0.72) + vec3(1.10, 1.04, 0.90) * spec, vec3(0.0), vec3(1.0)),
@@ -697,6 +793,11 @@ fn freedom_sky_gradient(d: vec3<f32>, style: u32) -> vec3<f32> {
     let up = clamp(d.y, 0.0, 1.0);
     let h1 = 1.0 - up;
     let horiz = h1 * h1;
+    // How much this ray's azimuth faces the sun (0 opposite, 1 toward it),
+    // squared so warmth concentrates on the sun side of the horizon.
+    let sun_face = clamp(dot(d.xz, sun_dir.xz)
+        / (max(length(d.xz), 1e-4) * max(length(sun_dir.xz), 1e-4)) * 0.5 + 0.5, 0.0, 1.0);
+    let sun_face_sq = sun_face * sun_face;
 
     var zenith_day = vec3(0.18, 0.48, 0.92);
     var horiz_day = vec3(0.68, 0.86, 0.99);
@@ -722,9 +823,20 @@ fn freedom_sky_gradient(d: vec3<f32>, style: u32) -> vec3<f32> {
     let sun_disc = smoothstep(0.9968, 0.9994, sdot);
     let sun_col = mix(vec3(1.05, 0.95, 0.78), sunset_col, sunset_f);
     sky += sun_col * (mie * select(0.34, 0.52, style == 3u) + sun_disc * 0.95) * day_f;
-    sky = mix(sky, sunset_col, sunset_f * horiz * 0.55);
+    // Atmospheric horizon band: right at the horizon the sky dissolves into
+    // the renderer's fog colour (squared falloff, so the line where ground
+    // fog ends and sky begins disappears). Weaker at night, when the fog
+    // colour is dark and the band should stay faint.
+    let band = clamp(1.0 - abs(d.y) * 4.5, 0.0, 1.0);
+    let band_sq = band * band;
+    let band_amt = select(select(0.30, 0.22, style == 2u), 0.38, style == 3u);
+    sky = mix(sky, globals.fog_color.rgb, band_sq * band_amt * (0.5 + 0.5 * day_f));
+    // Sunset warmth at the horizon: a little scattered light all round, most
+    // of it toward the sun's azimuth (sun_face_sq), on top of the fog band.
+    sky = mix(sky, sunset_col, sunset_f * horiz * (0.16 + 0.62 * sun_face_sq));
     if d.y < 0.0 {
-        sky = mix(sky, globals.fog_color.rgb, smoothstep(0.0, -0.18, d.y));
+        let below = clamp(-d.y * 5.5556, 0.0, 1.0);
+        sky = mix(sky, globals.fog_color.rgb, below * below * (3.0 - 2.0 * below));
     }
     return clamp(sky, vec3(0.0), vec3(1.0));
 }

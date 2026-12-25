@@ -9,11 +9,11 @@ use std::{
 };
 
 /// Fallback when the app version env var is not set (unit tests, desktop).
-pub const CURRENT_VERSION: &str = "1.2.0";
+pub const CURRENT_VERSION: &str = "1.2.1";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
 
 /// The installed app's version name, set from BuildConfig.VERSION_NAME by the
-/// Android activity. The hardcoded 1.1.6 here made every newer APK (1.2.0)
+/// Android activity. The hardcoded 1.1.6 here made every newer APK (1.2.1)
 /// compare against release v1.1.8 and show an update banner on every launch.
 pub fn current_version() -> String {
     std::env::var("FREEDOM_APP_VERSION")

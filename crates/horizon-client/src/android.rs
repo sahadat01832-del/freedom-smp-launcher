@@ -166,6 +166,25 @@ pub extern "system" fn freedom_native_set_render_scale(
     horizon_client::freedom_bridge::queue_render_scale(scale_pct);
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetDisplayHz")]
+pub extern "system" fn freedom_native_set_display_hz(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    hz: jni::sys::jint,
+) {
+    // 0 = Auto/Uncapped, otherwise 40/60/70/90/120 (clamped in the bridge).
+    horizon_client::freedom_bridge::queue_display_hz(hz);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetRenderDistance")]
+pub extern "system" fn freedom_native_set_render_distance(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    chunks: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::queue_render_distance(chunks);
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetLiveDiagInfo")]
 pub extern "system" fn freedom_native_get_live_diag_info<'local>(
     env: jni::JNIEnv<'local>,
@@ -295,11 +314,17 @@ pub extern "system" fn freedom_native_compute_handshake_hmac<'local>(
     let so = get(&mut env, &so_sha256);
     let tf = get(&mut env, &tamper_flags);
     let secret = horizon_client::freedom_integrity::handshake_secret();
+    // Never sign with version_code 0: fall back to the real app version code.
+    let version_code = if version_code > 0 {
+        version_code as u32
+    } else {
+        horizon_client::freedom_bridge::app_version_code()
+    };
     let mac = horizon_client::freedom_integrity::compute_handshake_hmac(
         &secret,
         &n,
         &u,
-        version_code.max(0) as u32,
+        version_code,
         &d,
         &c,
         &dx,

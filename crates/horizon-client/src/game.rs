@@ -18318,14 +18318,17 @@ impl Game<'_> {
                                 && self.screen == Screen::Playing
                                 && self.player.is_some()
                                 && !self.singleplayer_paused();
-                            // Respect high refresh rate displays (90/120 Hz) in Smooth/Vanilla mode
-                            if in_3d_gameplay && self.settings.max_fps == 60 && !horizon_client::freedom_bridge::low_ram_budget_active() {
-                                let max_hz = std::env::var("FREEDOM_MAX_REFRESH_HZ")
-                                    .ok()
-                                    .and_then(|s| s.trim().parse::<u32>().ok())
-                                    .unwrap_or(60);
-                                if max_hz >= 90 {
-                                    self.settings.max_fps = max_hz.min(260);
+                            // Respect the picked refresh rate (90/120 Hz, or
+                            // Auto/Uncapped = 0) even on budget devices: a
+                            // 60 FPS cap only stands when nothing higher or
+                            // Auto was explicitly selected.
+                            if in_3d_gameplay && self.settings.max_fps == 60 {
+                                match horizon_client::freedom_bridge::preferred_display_hz() {
+                                    Some(0) => self.settings.max_fps = 260,
+                                    Some(hz) if hz >= 90 => {
+                                        self.settings.max_fps = (hz as u32).min(260)
+                                    }
+                                    _ => {}
                                 }
                             }
                             freedom_auto_fps_tuner_tick(
@@ -22274,6 +22277,25 @@ pub(crate) fn android_reset_bundled_mods() {
 
 impl Game<'_> {
     fn apply_freedom_bridge_updates(&mut self) {
+        // One-time startup seeds exported by Java before native init: the
+        // saved display refresh, render-distance slider and built-in shader.
+        // Seeding through the normal queues makes relaunch restore exactly
+        // like a live floating-menu change (no reset to OFF / 60 FPS / caps).
+        static FREEDOM_ENV_SEED: std::sync::Once = std::sync::Once::new();
+        FREEDOM_ENV_SEED.call_once(|| {
+            if let Some(hz) = horizon_client::freedom_bridge::display_hz_from_env() {
+                horizon_client::freedom_bridge::queue_display_hz(hz);
+            }
+            if let Some(rd) = horizon_client::freedom_bridge::render_distance_from_env() {
+                horizon_client::freedom_bridge::queue_render_distance(rd);
+            }
+            if let Some(shader) = horizon_client::freedom_bridge::saved_active_shader_from_env() {
+                let lower = shader.trim().to_ascii_lowercase();
+                if lower != "off" && lower != "vanilla" && lower != "none" {
+                    horizon_client::freedom_bridge::queue_shader_pack(shader);
+                }
+            }
+        });
         if let Some(preset) = horizon_client::freedom_bridge::take_pending_preset() {
             let cleared_shader = preset == horizon_client::freedom_bridge::PRESET_VANILLA;
             let scale = horizon_client::freedom_bridge::apply_graphics_preset(
@@ -22302,6 +22324,10 @@ impl Game<'_> {
                 }
                 renderer.set_present_mode(vsync, present_mode);
             }
+            // Live-apply: sync the streaming radius to the new render
+            // distance and remesh for smooth_lighting / cutout_leaves /
+            // biome_blend changes, without a restart.
+            self.apply_settings();
             log::info!(
                 "[FreedomPreset] applied {} ({}) scale={}% render_distance={} max_fps={}",
                 horizon_client::freedom_bridge::preset_name(preset),
@@ -22314,24 +22340,17 @@ impl Game<'_> {
         }
         if let Some(shader_name) = horizon_client::freedom_bridge::take_pending_shader_pack() {
             let trimmed = shader_name.trim().to_string();
-            let lower = trimmed.to_ascii_lowercase();
-            let builtin = if trimmed.is_empty() || lower == "vanilla" || lower == "off" {
-                Some((0u32, "OFF (Vanilla 75+ FPS)"))
-            } else if lower.contains("complementary") {
-                Some((1u32, "Complementary Clean (Single-Pass)"))
-            } else if lower.contains("bsl") {
-                Some((2u32, "BSL Soft (Single-Pass)"))
-            } else if lower.contains("sildur") {
-                Some((3u32, "Sildur's Vibrant (Single-Pass)"))
-            } else {
-                None
-            };
+            let builtin = horizon_client::freedom_bridge::builtin_shader_style_for(&trimmed);
             if let Some((style, label)) = builtin {
                 self.settings.horizon.shader_pack.clear();
                 self.native_shaders.picked.clear();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.drop_shader_packs();
                     renderer.set_builtin_shader_style(style);
+                } else if style > 0 {
+                    // No renderer yet: re-queue so the restored built-in
+                    // style is applied on a later frame instead of lost.
+                    horizon_client::freedom_bridge::queue_shader_pack(trimmed.clone());
                 }
                 horizon_client::freedom_bridge::set_shader_runtime_status(label);
             } else {
@@ -22361,22 +22380,45 @@ impl Game<'_> {
             // Pillar 1: Keep CPU VisGraph BFS cave culling ON by default in ALL modes.
             self.settings.horizon.cave_culling = if enabled { cave } else { true };
             self.settings.horizon.entity_culling = leaf_entity;
-            if self.settings.cutout_leaves == leaf_entity {
-                self.settings.cutout_leaves = !leaf_entity;
-                self.streaming.cutout_leaves = self.settings.cutout_leaves;
+            if enabled && leaf_entity {
+                self.settings.cutout_leaves = false;
+                self.settings.entity_shadows = false;
+                self.settings.particles = 2;
+                self.settings.clouds = "false".into();
             }
+            // Smart LOD replaces far geometry instead of permanently cutting
+            // the player's render-distance slider value down.
             if smart_lod {
-                self.settings.render_distance = self.settings.render_distance.clamp(2, 5);
                 self.settings.horizon.lod_distance = 10;
                 self.settings.horizon.far_detail = horizon_client::graphics::FarDetail::Reduced;
             } else {
-                self.settings.render_distance = self.settings.render_distance.max(2);
                 self.settings.horizon.lod_distance = 0;
                 self.settings.horizon.far_detail = horizon_client::graphics::FarDetail::Full;
             }
             self.settings.horizon.chunk_updates = if upload_throttle { 3 } else { 0 };
-            self.settings.horizon.resolution_scale =
-                self.settings.horizon.resolution_scale.clamp(75, 100);
+            if upload_throttle {
+                self.settings.horizon.upload_budget_kib =
+                    self.settings.horizon.upload_budget_kib.min(1024);
+            }
+            // Performance Boost must NEVER raise the resolution scale (the old
+            // clamp(75, 100) forced 50% up to 75%). It only caps the scale
+            // DOWN to a 75% ceiling when the player is above it, and applies
+            // that reduction to the renderer live.
+            if enabled && self.settings.horizon.resolution_scale > 75 {
+                self.settings.horizon.resolution_scale = 75;
+                if let Some(renderer) = &mut self.renderer {
+                    freedom_apply_resolution_scale(
+                        75,
+                        self.settings.horizon.fxaa,
+                        self.settings.horizon.taa,
+                        self.settings.horizon.upscaling.ratio(),
+                        self.title.is_some(),
+                        renderer,
+                    );
+                }
+            }
+            // Sync streaming/remesh for any lighting/leaf changes above.
+            self.apply_settings();
             let _ = self.settings.save(&Self::options_path());
         }
         if let Some(fps_on) = horizon_client::freedom_bridge::take_pending_fps_overlay() {
@@ -22409,6 +22451,39 @@ impl Game<'_> {
                 );
             }
             let _ = self.settings.save(&Self::options_path());
+        }
+        if let Some(render_distance) = horizon_client::freedom_bridge::take_pending_render_distance()
+        {
+            let clamped = render_distance.clamp(2, 16);
+            if self.settings.render_distance != clamped {
+                self.settings.render_distance = clamped;
+                // Sync streaming radius live so chunks load/unload now.
+                self.apply_settings();
+                let _ = self.settings.save(&Self::options_path());
+            }
+        }
+        if let Some(hz) = horizon_client::freedom_bridge::take_pending_display_hz() {
+            let normalized = horizon_client::freedom_bridge::normalize_display_hz(hz);
+            #[cfg(target_os = "android")]
+            crate::device_runtime::apply_display_hz(normalized.max(0) as u16);
+            // FPS cap follows the selector: 0 = Auto/Uncapped (260), otherwise
+            // the chosen Hz. Never force 60 over a 90/120/Auto pick, even on
+            // budget devices. Present stays Fifo on mobile (never Immediate).
+            let cap = if normalized == 0 {
+                260
+            } else {
+                (normalized as u32).clamp(30, 260)
+            };
+            let changed = self.settings.max_fps != cap;
+            self.settings.max_fps = cap;
+            self.settings.vsync = true;
+            self.settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_present_mode(true, horizon_client::graphics::PresentMode::Fifo);
+            }
+            if changed {
+                let _ = self.settings.save(&Self::options_path());
+            }
         }
 
         // Strict Safe Mode + low-RAM chunk cap & out-of-range GPU/RAM eviction on <= 6 GB / budget devices

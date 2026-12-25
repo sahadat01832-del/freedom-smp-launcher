@@ -58,11 +58,13 @@ pub fn set_current_username(username: &str) {
 
 pub fn current_username() -> String {
     if let Ok(g) = CURRENT_USERNAME.lock() {
-        if !g.is_empty() {
-            return g.clone();
+        if !g.trim().is_empty() {
+            return g.trim().to_owned();
         }
     }
-    std::env::var("FREEDOM_USERNAME").unwrap_or_default()
+    std::env::var("FREEDOM_USERNAME")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
 }
 static PENDING_PIN_COMMAND: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_VOICE_COMMAND: AtomicBool = AtomicBool::new(false);
@@ -153,6 +155,125 @@ pub fn queue_render_scale(pct: i32) {
 pub fn take_pending_render_scale() -> Option<u32> {
     let v = PENDING_RENDER_SCALE.swap(-1, Ordering::AcqRel);
     (v >= 50).then_some(v as u32)
+}
+
+static PENDING_RENDER_DISTANCE: AtomicI32 = AtomicI32::new(-1);
+static PENDING_DISPLAY_HZ: AtomicI32 = AtomicI32::new(-1);
+static ACTIVE_DISPLAY_HZ: AtomicI32 = AtomicI32::new(0);
+static DISPLAY_HZ_SET: AtomicBool = AtomicBool::new(false);
+
+/// Live render-distance slider (2..=16 chunks).
+pub fn queue_render_distance(chunks: i32) {
+    PENDING_RENDER_DISTANCE.store(chunks.clamp(2, 16), Ordering::Release);
+}
+
+pub fn take_pending_render_distance() -> Option<i32> {
+    let v = PENDING_RENDER_DISTANCE.swap(-1, Ordering::AcqRel);
+    (2..=16).contains(&v).then_some(v)
+}
+
+/// Saved slider value exported by Java (`FREEDOM_RENDER_DISTANCE`) at startup.
+pub fn render_distance_from_env() -> Option<i32> {
+    std::env::var("FREEDOM_RENDER_DISTANCE")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|v| v.clamp(2, 16))
+}
+
+/// Normalizes a display-refresh request: 0 = Auto/Uncapped (system choice, no
+/// forced rate); explicit tiers are 40/60/70/90/120 (144/165 pass through for
+/// panels that expose them); anything else snaps to the nearest tier.
+pub fn normalize_display_hz(hz: i32) -> i32 {
+    match hz {
+        0 | 40 | 60 | 70 | 90 | 120 | 144 | 165 => hz,
+        i32::MIN..=-1 => 0,
+        1..=49 => 40,
+        50..=64 => 60,
+        65..=79 => 70,
+        80..=104 => 90,
+        105..=143 => 120,
+        145..=164 => 144,
+        _ => 165,
+    }
+}
+
+/// Live display-refresh selector: 0 = Auto/Uncapped, or 40/60/70/90/120 Hz.
+pub fn queue_display_hz(hz: i32) {
+    let normalized = normalize_display_hz(hz);
+    ACTIVE_DISPLAY_HZ.store(normalized, Ordering::Release);
+    DISPLAY_HZ_SET.store(true, Ordering::Release);
+    PENDING_DISPLAY_HZ.store(normalized, Ordering::Release);
+}
+
+pub fn take_pending_display_hz() -> Option<i32> {
+    let v = PENDING_DISPLAY_HZ.swap(-1, Ordering::AcqRel);
+    (v >= 0).then_some(v)
+}
+
+pub fn active_display_hz() -> i32 {
+    ACTIVE_DISPLAY_HZ.load(Ordering::Relaxed)
+}
+
+/// The refresh rate the player picked, from the live selector, else the
+/// `FREEDOM_DISPLAY_HZ` env exported by Java, else the legacy
+/// `FREEDOM_MAX_REFRESH_HZ`. `Some(0)` means Auto/Uncapped.
+pub fn preferred_display_hz() -> Option<i32> {
+    if DISPLAY_HZ_SET.load(Ordering::Relaxed) {
+        return Some(active_display_hz());
+    }
+    if let Some(hz) = display_hz_from_env() {
+        return Some(hz);
+    }
+    std::env::var("FREEDOM_MAX_REFRESH_HZ")
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(normalize_display_hz)
+}
+
+/// Parses `FREEDOM_DISPLAY_HZ` ("0" = Auto/Uncapped, or 40/60/70/90/120).
+pub fn display_hz_from_env() -> Option<i32> {
+    let raw = std::env::var("FREEDOM_DISPLAY_HZ").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("uncapped") {
+        return Some(0);
+    }
+    trimmed.parse::<i32>().ok().map(normalize_display_hz)
+}
+
+/// Real app version code for security payloads: the Java-exported
+/// `FREEDOM_APP_VERSION_CODE`, never 0.
+pub fn app_version_code() -> u32 {
+    std::env::var("FREEDOM_APP_VERSION_CODE")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(19)
+}
+
+/// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
+/// native init, so a built-in shader survives relaunch instead of resetting
+/// to OFF.
+pub fn saved_active_shader_from_env() -> Option<String> {
+    let raw = std::env::var("FREEDOM_ACTIVE_SHADER").ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Maps a shader name to a built-in single-pass style, if it is one:
+/// complementary -> 1, bsl -> 2, sildur -> 3, empty/off/vanilla -> 0.
+pub fn builtin_shader_style_for(name: &str) -> Option<(u32, &'static str)> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "off" || lower == "vanilla" || lower == "none" {
+        Some((0, "OFF (Vanilla)"))
+    } else if lower.contains("complementary") {
+        Some((1, "Complementary Clean (Single-Pass)"))
+    } else if lower.contains("bsl") {
+        Some((2, "BSL Soft (Single-Pass)"))
+    } else if lower.contains("sildur") {
+        Some((3, "Sildur's Vibrant (Single-Pass)"))
+    } else {
+        None
+    }
 }
 
 pub fn set_live_fps(fps: f32) {
@@ -457,12 +578,19 @@ pub fn take_shader_runtime_status() -> Option<String> {
 static SERVER_ACTIVITY: Mutex<Option<(String, String, String)>> = Mutex::new(None);
 
 pub fn push_server_activity(username: &str, server_name: &str, server_address: &str) {
+    // Never push an empty/placeholder name: fall back to the active
+    // launcher-entered username (set_current_username / FREEDOM_USERNAME).
+    let user = if username.trim().is_empty() {
+        current_username()
+    } else {
+        username.trim().to_owned()
+    };
+    if user.is_empty() {
+        return;
+    }
+    set_current_username(&user);
     if let Ok(mut g) = SERVER_ACTIVITY.lock() {
-        *g = Some((
-            username.to_owned(),
-            server_name.to_owned(),
-            server_address.to_owned(),
-        ));
+        *g = Some((user, server_name.to_owned(), server_address.to_owned()));
     }
 }
 
@@ -502,7 +630,7 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
     QualityPreset {
         id: PRESET_VERY_LOW,
         name: "Very Low",
-        detail: "3 chunks • 50% scale • 60 FPS",
+        detail: "3 chunks • 50% scale",
         render_distance: 3,
         simulation_distance: 5,
         resolution_scale: 50,
@@ -520,12 +648,12 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
         weather_radius: 2,
         chunk_updates: 2,
         upload_budget_kib: 512,
-        max_fps: 60,
+        max_fps: 260,
     },
     QualityPreset {
         id: PRESET_LOW,
         name: "Low",
-        detail: "4 chunks • 60% scale • 60 FPS",
+        detail: "4 chunks • 60% scale",
         render_distance: 4,
         simulation_distance: 5,
         resolution_scale: 60,
@@ -543,12 +671,12 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
         weather_radius: 5,
         chunk_updates: 2,
         upload_budget_kib: 768,
-        max_fps: 60,
+        max_fps: 260,
     },
     QualityPreset {
         id: PRESET_MEDIUM,
         name: "Medium",
-        detail: "5 chunks • 70% scale • 60 FPS",
+        detail: "5 chunks • 70% scale",
         render_distance: 5,
         simulation_distance: 5,
         resolution_scale: 70,
@@ -566,7 +694,7 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
         weather_radius: 5,
         chunk_updates: 4,
         upload_budget_kib: 1024,
-        max_fps: 60,
+        max_fps: 260,
     },
     QualityPreset {
         id: PRESET_STANDARD,
@@ -759,4 +887,54 @@ pub fn apply_graphics_preset(
         settings.horizon.shader_pack.clear();
     }
     Some(p.resolution_scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_presets_have_no_60_fps_lock() {
+        for id in [PRESET_VERY_LOW, PRESET_LOW, PRESET_MEDIUM] {
+            assert!(preset_info(id).unwrap().max_fps > 60, "preset {id}");
+        }
+    }
+
+    #[test]
+    fn display_hz_and_render_distance_queues_clamp() {
+        assert_eq!(normalize_display_hz(0), 0);
+        assert_eq!(normalize_display_hz(90), 90);
+        assert_eq!(normalize_display_hz(120), 120);
+        queue_display_hz(0);
+        assert_eq!(take_pending_display_hz(), Some(0));
+        queue_display_hz(90);
+        assert_eq!(take_pending_display_hz(), Some(90));
+        assert_eq!(preferred_display_hz(), Some(90));
+
+        queue_render_distance(99);
+        assert_eq!(take_pending_render_distance(), Some(16));
+        queue_render_distance(1);
+        assert_eq!(take_pending_render_distance(), Some(2));
+        queue_render_distance(8);
+        assert_eq!(take_pending_render_distance(), Some(8));
+    }
+
+    #[test]
+    fn version_code_never_zero_and_builtin_shader_mapping() {
+        assert!(app_version_code() > 0);
+        assert_eq!(builtin_shader_style_for("complementary.zip").map(|(s, _)| s), Some(1));
+        assert_eq!(builtin_shader_style_for("bsl_horizon").map(|(s, _)| s), Some(2));
+        assert_eq!(builtin_shader_style_for("sildurs_vibrant").map(|(s, _)| s), Some(3));
+        assert_eq!(builtin_shader_style_for("off").map(|(s, _)| s), Some(0));
+        assert_eq!(builtin_shader_style_for("some-pack.zip"), None);
+    }
+
+    #[test]
+    fn server_activity_falls_back_to_active_username() {
+        push_server_activity("Steve", "FreedomSMP", "play.example");
+        assert_eq!(take_server_activity().map(|(u, _, _)| u), Some("Steve".to_owned()));
+        // Empty caller name resolves to the active launcher username, never "".
+        push_server_activity("", "FreedomSMP", "play.example");
+        assert_eq!(take_server_activity().map(|(u, _, _)| u), Some("Steve".to_owned()));
+    }
 }

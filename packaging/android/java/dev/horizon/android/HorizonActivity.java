@@ -32,6 +32,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeTrimMemory(int level);
     private native void nativeSetTargetFps(int fps);
     private native void nativeSetRenderScale(int scalePct);
+    private native void nativeSetDisplayHz(int hz);
+    private native void nativeSetRenderDistance(int chunks);
     private native String nativeGetLiveDiagInfo();
     private native void nativeSubmitPin(String pin);
     public native void nativeRequestVoiceCommand();
@@ -55,6 +57,51 @@ public final class HorizonActivity extends android.app.NativeActivity {
     /** Called from Rust when a quality preset is chosen in the in-game launcher pages. */
     public void saveGraphicsPresetFromNative(int preset) {
         org.freedomsmp.client.FreedomGraphicsProbe.savePreset(this, preset);
+        // Keep the floating-menu slider prefs in sync with the preset's own
+        // scale / render distance (and clear the saved shader for Vanilla),
+        // so the next launch does not re-apply a stale slider value.
+        org.freedomsmp.client.FreedomGraphicsProbe.syncPresetPrefs(this, preset);
+    }
+
+    /**
+     * Resolves the active offline username, in order: launcher Intent extras
+     * ("freedom_username" is the name the launcher sends; common aliases are
+     * accepted too), then the launcher account prefs, then VoicePrefs.
+     * Returns "" when no valid (3-16 chars, [A-Za-z0-9_]) name is saved —
+     * there is deliberately no random fallback name.
+     */
+    private String resolveFreedomUsername(android.content.Intent intent) {
+        if (intent != null) {
+            String[] extraKeys = {
+                "freedom_username", "username", "offline_username",
+                "freedom_offline_username", "player_username"
+            };
+            for (String key : extraKeys) {
+                String candidate = intent.getStringExtra(key);
+                if (candidate != null) {
+                    candidate = candidate.trim();
+                    if (VALID_OFFLINE_USER.matcher(candidate).matches()) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        try {
+            String saved = getSharedPreferences("freedom_account_prefs", MODE_PRIVATE)
+                    .getString("offline_username", "");
+            if (saved != null) {
+                saved = saved.trim();
+                if (VALID_OFFLINE_USER.matcher(saved).matches()) return saved;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            String saved = new org.pumpkinvoice.app.VoicePrefs(this).getUsername();
+            if (saved != null) {
+                saved = saved.trim();
+                if (VALID_OFFLINE_USER.matcher(saved).matches()) return saved;
+            }
+        } catch (Throwable ignored) {}
+        return "";
     }
 
     @Override protected void onCreate(android.os.Bundle savedInstanceState) {
@@ -64,16 +111,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
         if (it != null) {
             freedomTier = it.getIntExtra("freedom_tier", 1);
             freedomPreset = it.getIntExtra("freedom_preset", org.freedomsmp.client.FreedomGraphicsProbe.PRESET_STANDARD);
-            String u = it.getStringExtra("freedom_username");
-            if (u != null) freedomUsername = u.trim();
         }
-        if (freedomUsername.isEmpty()) {
-            try {
-                String saved = getSharedPreferences("freedom_account_prefs", MODE_PRIVATE)
-                        .getString("offline_username", "");
-                if (saved != null) freedomUsername = saved.trim();
-            } catch (Throwable ignored) {}
-        }
+        freedomUsername = resolveFreedomUsername(it);
         try {
             boolean isBudget = org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(this);
             boolean isSafeMode = org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(this);
@@ -98,8 +137,22 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("HORIZON_GRAPHICS_API", graphicsApi, true);
 
             int maxHz = org.freedomsmp.client.FreedomGraphicsProbe.getMaxRefreshHz(this);
-            int effectiveMaxHz = (isBudget || isSafeMode) ? 60 : maxHz;
+            // The saved display-Hz selection (0 = Auto/Uncapped) drives the
+            // panel-rate env. Budget/safe devices are no longer forced to
+            // 60 Hz here: their saved default already resolves to 60, and an
+            // explicit Auto/90/120 choice is honoured (clamped to the panel).
+            int displayHz = org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this);
+            int effectiveMaxHz = displayHz > 0 ? Math.min(displayHz, maxHz) : maxHz;
             android.system.Os.setenv("FREEDOM_MAX_REFRESH_HZ", String.valueOf(effectiveMaxHz), true);
+            android.system.Os.setenv("FREEDOM_DISPLAY_HZ", String.valueOf(displayHz), true);
+            android.system.Os.setenv("FREEDOM_RENDER_DISTANCE",
+                    String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderDistancePref(this)), true);
+            // Restore the saved built-in shader across relaunches ("" = OFF).
+            String savedShader = org.freedomsmp.client.FreedomGraphicsProbe.getActiveShader(this);
+            android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", savedShader != null ? savedShader : "", true);
+            android.system.Os.setenv("FREEDOM_APP_VERSION_CODE", String.valueOf(BuildConfig.VERSION_CODE), true);
+            android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
+                    String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
             android.system.Os.setenv("FREEDOM_GITHUB_UPDATE_REPO", BuildConfig.GITHUB_UPDATE_REPO, true);
             // The in-game updater compares GitHub releases with this version.
@@ -115,7 +168,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 // and keeps outdoor frame rate and memory in range; 70% render
                 // scale cuts the GPU fill cost outdoors.
                 android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "4" : "5", true);
-                android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", "70", true);
+                // FREEDOM_DEFAULT_RENDER_SCALE was already exported above from
+                // the saved scale pref (70% default on budget/safe devices).
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
             }
             if (isSafeMode) {
@@ -128,6 +182,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
             if (!freedomUsername.isEmpty() && VALID_OFFLINE_USER.matcher(freedomUsername).matches()) {
                 android.system.Os.setenv("FREEDOM_USERNAME", freedomUsername, true);
                 new org.pumpkinvoice.app.VoicePrefs(this).setUsername(freedomUsername);
+                // Backfill the launcher account prefs too, so every later
+                // launch (and the security check-in) resolves the same name
+                // even when this launch had no username Intent extra.
+                getSharedPreferences("freedom_account_prefs", MODE_PRIVATE)
+                        .edit().putString("offline_username", freedomUsername).apply();
                 syncHorizonAccountsJson(freedomUsername);
             }
             if (it != null) {
@@ -146,14 +205,25 @@ public final class HorizonActivity extends android.app.NativeActivity {
         super.onCreate(savedInstanceState);
         attachFullscreenInsetsListener();
         applyImmersiveFullscreen();
-        applyHighRefreshRate(this, 0);
+        applyHighRefreshRate(this,
+                org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
         freedomMenu = new org.freedomsmp.client.FreedomFloatingMenu(
                 this,
                 new org.freedomsmp.client.FreedomFloatingMenu.Callbacks() {
                     @Override public void onApplyGraphicsPreset(int presetId) {
+                        org.freedomsmp.client.FreedomGraphicsProbe
+                                .syncPresetPrefs(HorizonActivity.this, presetId);
                         try { nativeApplyGraphicsPreset(presetId); } catch (Throwable ignored) {}
                     }
                     @Override public void onApplyShader(String shaderFile) {
+                        // Persist first so the choice survives a relaunch: a
+                        // non-empty name becomes pending+active (pending is
+                        // cleared once frames prove the boot healthy), and
+                        // "" (OFF) clears the saved active shader.
+                        try {
+                            org.freedomsmp.client.FreedomGraphicsProbe
+                                    .markShaderPending(HorizonActivity.this, shaderFile);
+                        } catch (Throwable ignored) {}
                         try { nativeApplyShader(shaderFile != null ? shaderFile : ""); } catch (Throwable ignored) {}
                     }
                     @Override public void onToggleFps(boolean enabled) {
@@ -175,7 +245,32 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         try { nativeSetTargetFps(fps); } catch (Throwable ignored) {}
                     }
                     @Override public void onSetRenderScale(int scalePct) {
-                        try { nativeSetRenderScale(scalePct); } catch (Throwable ignored) {}
+                        int cleanScale = org.freedomsmp.client.FreedomGraphicsProbe
+                                .saveRenderScalePref(HorizonActivity.this, scalePct);
+                        try {
+                            android.system.Os.setenv(
+                                    "FREEDOM_DEFAULT_RENDER_SCALE", String.valueOf(cleanScale), true);
+                        } catch (Throwable ignored) {}
+                        try { nativeSetRenderScale(cleanScale); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetDisplayHz(int hz) {
+                        int cleanHz = org.freedomsmp.client.FreedomGraphicsProbe
+                                .saveDisplayHzPref(HorizonActivity.this, hz);
+                        try {
+                            android.system.Os.setenv(
+                                    "FREEDOM_DISPLAY_HZ", String.valueOf(cleanHz), true);
+                        } catch (Throwable ignored) {}
+                        applyHighRefreshRate(HorizonActivity.this, cleanHz);
+                        try { nativeSetDisplayHz(cleanHz); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onSetRenderDistance(int chunks) {
+                        int cleanChunks = org.freedomsmp.client.FreedomGraphicsProbe
+                                .saveRenderDistancePref(HorizonActivity.this, chunks);
+                        try {
+                            android.system.Os.setenv(
+                                    "FREEDOM_RENDER_DISTANCE", String.valueOf(cleanChunks), true);
+                        } catch (Throwable ignored) {}
+                        try { nativeSetRenderDistance(cleanChunks); } catch (Throwable ignored) {}
                     }
                     @Override public String getLiveDiagInfo() {
                         try {
@@ -401,7 +496,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 pendingFullscreenSync = null;
                 if (isFinishing() || isDestroyed()) return;
                 applyImmersiveFullscreen();
-                applyHighRefreshRate(HorizonActivity.this, 0);
+                applyHighRefreshRate(HorizonActivity.this,
+                        org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(HorizonActivity.this));
             }
         };
         handler.postDelayed(pendingFullscreenSync, 250L);
@@ -431,6 +527,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
     public void onNativeFrameRendered(int frameNum) {
         if (frameNum >= 10) {
             org.freedomsmp.client.FreedomGraphicsProbe.markBootSucceeded(this);
+            // Only the pending (crash-guard) marker is cleared once the boot
+            // is proven healthy; the saved active shader pref intentionally
+            // stays, so the shader is restored on the next relaunch.
             org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
         }
         if (frameNum >= 60) {
@@ -439,6 +538,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     public void onShaderStatusChanged(final String status) {
+        // An explicit OFF status (including the Vanilla preset) clears the
+        // saved active shader; any other status only clears the pending
+        // crash-guard marker and leaves the saved active shader intact.
+        if (status != null && status.startsWith("OFF")) {
+            org.freedomsmp.client.FreedomGraphicsProbe.saveActiveShader(this, "");
+        }
         org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
         runOnUiThread(new Runnable() {
             @Override public void run() {
@@ -457,10 +562,13 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     public void onShaderReverted() {
+        // A genuine shader failure/revert: clear the saved active shader so
+        // the crashing shader is not restored again on the next launch.
+        org.freedomsmp.client.FreedomGraphicsProbe.saveActiveShader(this, "");
         org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                if (freedomMenu != null) freedomMenu.onShaderStatusChanged("OFF (Vanilla 75+ FPS)");
+                if (freedomMenu != null) freedomMenu.onShaderReverted();
             }
         });
     }
@@ -478,8 +586,17 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     public void onFreedomServerActivity(String username, String serverName, String serverAddress) {
+        // Use the same active offline username everywhere: the Rust-passed
+        // name when non-empty, otherwise the launcher-entered saved name.
+        String activeUser = username != null ? username.trim() : "";
+        if (activeUser.isEmpty()) {
+            activeUser = freedomUsername != null ? freedomUsername.trim() : "";
+        }
+        if (activeUser.isEmpty()) {
+            activeUser = resolveFreedomUsername(null);
+        }
         org.freedomsmp.client.FreedomSecurityManager.reportServerActivityAsync(
-                this, username, serverName, serverAddress);
+                this, activeUser, serverName, serverAddress);
     }
 
     public void showFreedomToast(final String msg) {
@@ -576,6 +693,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
             nativeSetPerformanceBoost(pbOn, pbFlags);
             boolean tunerOn = org.freedomsmp.client.FreedomFloatingMenu.isAutoFpsTunerEnabledPref(this);
             nativeSetAutoFpsTuner(tunerOn);
+            nativeSetDisplayHz(org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
+            nativeSetRenderDistance(
+                    org.freedomsmp.client.FreedomGraphicsProbe.getRenderDistancePref(this));
         } catch (Throwable ignored) {}
     }
 
@@ -628,6 +748,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
                                     new android.content.Intent(
                                             HorizonActivity.this, HorizonActivity.class);
                         }
+                        if (freedomUsername != null && !freedomUsername.isEmpty()) {
+                            launch.putExtra("freedom_username", freedomUsername);
+                        }
                         launch.addFlags(
                                 android.content.Intent.FLAG_ACTIVITY_NEW_TASK
                                         | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
@@ -643,7 +766,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
             freedomMenu.onResume();
         }
         applyImmersiveFullscreen();
-        applyHighRefreshRate(this, 0);
+        applyHighRefreshRate(this,
+                org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -653,7 +777,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
         }
         if (hasFocus) {
             applyImmersiveFullscreen();
-            applyHighRefreshRate(this, 0);
+            applyHighRefreshRate(this,
+                    org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
             scheduleFullscreenSync();
         }
     }
@@ -667,27 +792,49 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     if (window == null) return;
                     android.view.Display display = window.getWindowManager().getDefaultDisplay();
                     if (display == null) return;
+                    // preferredHz <= 0 means "use the saved selection" for
+                    // legacy callers; the saved pref itself resolves to
+                    // 60 Hz on budget/safe devices before any explicit
+                    // choice, and to Auto (0) otherwise. An explicit
+                    // 40/60/70/90/120 is honoured as-is, and an explicit
+                    // saved Auto (0 after resolution) picks the highest
+                    // supported mode instead of forcing 60.
                     int effectivePreferredHz = preferredHz;
-                    if (effectivePreferredHz <= 0
-                            && (org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(activity)
-                            || org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(activity))) {
-                        effectivePreferredHz = 60;
+                    if (effectivePreferredHz <= 0) {
+                        effectivePreferredHz = org.freedomsmp.client.FreedomGraphicsProbe
+                                .getDisplayHzPref(activity);
                     }
                     android.view.Display.Mode current = display.getMode();
                     android.view.Display.Mode[] modes = display.getSupportedModes();
                     android.view.Display.Mode best = current;
-                    for (android.view.Display.Mode m : modes) {
-                        if (current != null && (m.getPhysicalWidth() != current.getPhysicalWidth()
-                                || m.getPhysicalHeight() != current.getPhysicalHeight())) {
-                            continue;
+                    android.view.Display.Mode closest = null;
+                    float closestDiff = Float.MAX_VALUE;
+                    if (modes != null) {
+                        for (android.view.Display.Mode m : modes) {
+                            if (current != null && (m.getPhysicalWidth() != current.getPhysicalWidth()
+                                    || m.getPhysicalHeight() != current.getPhysicalHeight())) {
+                                continue;
+                            }
+                            if (effectivePreferredHz > 0) {
+                                float diff = Math.abs(m.getRefreshRate() - effectivePreferredHz);
+                                if (diff < 1.5f) {
+                                    best = m;
+                                    closest = m;
+                                    break;
+                                }
+                                if (diff < closestDiff) {
+                                    closestDiff = diff;
+                                    closest = m;
+                                }
+                            } else if (best == null || m.getRefreshRate() > best.getRefreshRate()) {
+                                best = m;
+                            }
                         }
-                        if (effectivePreferredHz > 0 && Math.abs(m.getRefreshRate() - effectivePreferredHz) < 1.5f) {
-                            best = m;
-                            break;
-                        }
-                        if (effectivePreferredHz <= 0 && (best == null || m.getRefreshRate() > best.getRefreshRate())) {
-                            best = m;
-                        }
+                    }
+                    // Unsupported explicit rate: clamp gracefully to the
+                    // closest supported mode at this resolution.
+                    if (effectivePreferredHz > 0 && closest != null) {
+                        best = closest;
                     }
                     android.view.WindowManager.LayoutParams lp = window.getAttributes();
                     float targetRate = 0.0f;
@@ -695,8 +842,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     if (best != null) {
                         targetModeId = best.getModeId();
                         targetRate = best.getRefreshRate();
-                    } else if (preferredHz > 0) {
-                        targetRate = (float) preferredHz;
+                    } else if (effectivePreferredHz > 0) {
+                        targetRate = (float) effectivePreferredHz;
                     }
                     // Only mutate the window when the target actually differs;
                     // repeated setAttributes fights SurfaceFlinger (120<->60 Hz).

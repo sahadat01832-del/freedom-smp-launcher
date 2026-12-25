@@ -80,11 +80,9 @@ pub fn frame(enabled: bool, hz: u16, active: bool) -> Frame {
         crate::APP.with(|app| {
             if let Some(w) = app.borrow().as_ref().and_then(|a| a.native_window()) {
                 let ptr = w.ptr().as_ptr() as usize;
-                let requested = if active {
-                    if hz == 0 { 120 } else { hz }
-                } else {
-                    0
-                };
+                // hz == 0 is Auto/Uncapped: request no specific rate (0) and
+                // let the system pick. Never force 120 (or 60 on budget).
+                let requested = if active { hz } else { 0 };
                 if r.window != ptr || r.hz != requested {
                     unsafe {
                         let p = r.symbol(c"ANativeWindow_setFrameRate");
@@ -215,6 +213,20 @@ pub fn configure(mut settings: crate::device_preferences::Settings) {
     PREFERENCES.store(bits, std::sync::atomic::Ordering::Relaxed);
     crate::platform::apply_high_refresh_rate(settings.display_hz);
 }
+/// Applies a live display-refresh choice (0 = Auto/Uncapped, or
+/// 40/60/70/90/120 Hz) from the floating menu. Deduped: no platform call when
+/// the requested rate already matches the applied one, so 120<->60 thrashing
+/// cannot freeze the surface queue.
+pub fn apply_display_hz(hz: u16) {
+    let prev = PREFERENCES.load(std::sync::atomic::Ordering::Relaxed);
+    let bits = (prev & !0xffff_u32) | u32::from(hz);
+    if bits == prev {
+        return;
+    }
+    PREFERENCES.store(bits, std::sync::atomic::Ordering::Relaxed);
+    crate::platform::apply_high_refresh_rate(hz);
+}
+
 pub fn preferences() -> crate::device_preferences::Settings {
     let bits = PREFERENCES.load(std::sync::atomic::Ordering::Relaxed);
     crate::device_preferences::Settings {

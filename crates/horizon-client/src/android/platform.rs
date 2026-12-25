@@ -753,8 +753,17 @@ pub fn display_rotation() -> i32 {
     .unwrap_or(0)
 }
 
-/// Requests the highest supported hardware Display.Mode (90Hz / 120Hz / 144Hz / 165Hz) on the Activity window.
+/// Requests the preferred hardware Display.Mode on the Activity window
+/// (0 = Auto/Uncapped: system choice, no forced rate). Deduped against the
+/// last applied rate so repeated frame-loop calls cannot thrash the display
+/// mode (120<->60 flips can freeze the BLASTBufferQueue).
 pub fn apply_high_refresh_rate(preferred_hz: u16) {
+    static LAST_APPLIED_HZ: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(u32::MAX);
+    let prev = LAST_APPLIED_HZ.swap(u32::from(preferred_hz), std::sync::atomic::Ordering::Relaxed);
+    if prev == u32::from(preferred_hz) {
+        return;
+    }
     let _ = with_context(|env, activity| {
         let cls = env.get_object_class(activity)?;
         env.call_static_method(

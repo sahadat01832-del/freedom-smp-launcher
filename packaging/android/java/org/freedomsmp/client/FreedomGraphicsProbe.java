@@ -48,7 +48,14 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
     private static final String KEY_JUST_ENTERED_SAFE_MODE = "just_entered_safe_mode";
     private static final String KEY_BACKEND_OVERRIDE = "graphics_backend_override";
+    private static final String KEY_DISPLAY_HZ = "display_hz_pref";
+    private static final String KEY_RENDER_SCALE = "render_scale_pct";
+    private static final String KEY_RENDER_DISTANCE = "render_distance_chunks";
     private static final String KEY_PRESET_MODEL = "preset_model_version";
+
+    /** Refresh-rate selector value meaning Auto/Uncapped (highest supported panel mode). */
+    public static final int DISPLAY_HZ_AUTO = 0;
+    private static final int[] DISPLAY_HZ_OPTIONS = {0, 40, 60, 70, 90, 120};
     private static final int PRESET_MODEL = 2;
 
     public static final int VULKAN_1_1 = 0x401000;
@@ -363,20 +370,200 @@ public final class FreedomGraphicsProbe {
         }
     }
 
+    /** Clears only the pending (unproven) marker; the saved active shader is untouched. */
     public static void clearShaderPending(Context ctx) {
         prefs(ctx).edit().remove(KEY_SHADER_PENDING).apply();
     }
 
     public static String getShaderPending(Context ctx) {
-        return prefs(ctx).getString(KEY_SHADER_PENDING, "");
+        String v = prefs(ctx).getString(KEY_SHADER_PENDING, "");
+        return v != null ? v : "";
     }
 
     public static String getActiveShader(Context ctx) {
-        return prefs(ctx).getString(KEY_ACTIVE_SHADER, "");
+        String v = prefs(ctx).getString(KEY_ACTIVE_SHADER, "");
+        return v != null ? v : "";
     }
 
     public static void saveActiveShader(Context ctx, String shaderFile) {
         prefs(ctx).edit().putString(KEY_ACTIVE_SHADER, shaderFile == null ? "" : shaderFile.trim()).apply();
+    }
+
+    // ---- Display refresh rate (Hz) preference ----
+    // Stored values: 0 = Auto/Uncapped, or one of 40/60/70/90/120. The default
+    // before any explicit choice is 60 Hz on budget / safe-mode devices (the
+    // safe default that avoids panel-mode thrash on weak phones) and Auto on
+    // every other device.
+
+    public static int sanitizeDisplayHz(int hz) {
+        for (int opt : DISPLAY_HZ_OPTIONS) {
+            if (hz == opt) return hz;
+        }
+        int best = 60;
+        int bestDiff = Integer.MAX_VALUE;
+        for (int i = 1; i < DISPLAY_HZ_OPTIONS.length; i++) {
+            int diff = Math.abs(DISPLAY_HZ_OPTIONS[i] - hz);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = DISPLAY_HZ_OPTIONS[i];
+            }
+        }
+        return best;
+    }
+
+    public static int getDefaultDisplayHz(Context ctx) {
+        if (isBudgetDevice(ctx) || isSafeUltraLowMode(ctx)) {
+            return 60;
+        }
+        return DISPLAY_HZ_AUTO;
+    }
+
+    public static int getDisplayHzPref(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        if (!sp.contains(KEY_DISPLAY_HZ)) {
+            return getDefaultDisplayHz(ctx);
+        }
+        return sanitizeDisplayHz(sp.getInt(KEY_DISPLAY_HZ, getDefaultDisplayHz(ctx)));
+    }
+
+    /** Saves and returns the sanitized value (0 = Auto/Uncapped). */
+    public static int saveDisplayHzPref(Context ctx, int hz) {
+        int clean = sanitizeDisplayHz(hz);
+        prefs(ctx).edit().putInt(KEY_DISPLAY_HZ, clean).apply();
+        return clean;
+    }
+
+    /** True when the panel reports a mode at this rate (Auto is always available). */
+    public static boolean isDisplayHzSupported(Context ctx, int hz) {
+        if (hz <= 0) return true;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            if (wm == null) return hz <= getMaxRefreshHz(ctx);
+            Display d = wm.getDefaultDisplay();
+            if (d == null) return hz <= getMaxRefreshHz(ctx);
+            Display.Mode[] modes = d.getSupportedModes();
+            if (modes == null || modes.length == 0) return hz <= getMaxRefreshHz(ctx);
+            for (Display.Mode m : modes) {
+                if (Math.abs(m.getRefreshRate() - hz) < 1.5f) return true;
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    // ---- Resolution scale preference (50%..100% in 5% steps) ----
+    // Defaults match the pre-existing env defaults: 70% on budget / safe-mode
+    // devices, 100% elsewhere. Applied offscreen by the native renderer only;
+    // the surface size is never changed.
+
+    private static int sanitizeRenderScale(int pct) {
+        int clamped = Math.max(50, Math.min(100, pct));
+        return (int) (Math.round(clamped / 5.0) * 5);
+    }
+
+    public static int getDefaultRenderScale(Context ctx) {
+        return (isBudgetDevice(ctx) || isSafeUltraLowMode(ctx)) ? 70 : 100;
+    }
+
+    public static int getRenderScalePref(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        if (!sp.contains(KEY_RENDER_SCALE)) {
+            return getDefaultRenderScale(ctx);
+        }
+        return sanitizeRenderScale(sp.getInt(KEY_RENDER_SCALE, getDefaultRenderScale(ctx)));
+    }
+
+    /** Saves and returns the sanitized value (50..100, multiple of 5). */
+    public static int saveRenderScalePref(Context ctx, int pct) {
+        int clean = sanitizeRenderScale(pct);
+        prefs(ctx).edit().putInt(KEY_RENDER_SCALE, clean).apply();
+        return clean;
+    }
+
+    // ---- Render distance preference (2..16 chunks) ----
+    // An explicit slider choice is never clamped by the budget migration: it
+    // is exported as FREEDOM_RENDER_DISTANCE at startup. With no explicit
+    // choice, safe mode uses 4, a saved preset's own distance is followed,
+    // and the fallback is 5 on budget devices / 8 elsewhere.
+
+    private static int sanitizeRenderDistance(int chunks) {
+        return Math.max(2, Math.min(16, chunks));
+    }
+
+    public static int getDefaultRenderDistance(Context ctx) {
+        if (isSafeUltraLowMode(ctx)) return 4;
+        if (isBudgetDevice(ctx)) return 5;
+        return 8;
+    }
+
+    public static int getRenderDistancePref(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        if (sp.contains(KEY_RENDER_DISTANCE)) {
+            return sanitizeRenderDistance(
+                    sp.getInt(KEY_RENDER_DISTANCE, getDefaultRenderDistance(ctx)));
+        }
+        if (isSafeUltraLowMode(ctx)) {
+            return 4;
+        }
+        if (sp.contains(KEY_ACTIVE_PRESET)) {
+            int rd = presetRenderDistance(sp.getInt(KEY_ACTIVE_PRESET, -1));
+            if (rd > 0) return sanitizeRenderDistance(rd);
+        }
+        return getDefaultRenderDistance(ctx);
+    }
+
+    /** Saves and returns the sanitized value (2..16). */
+    public static int saveRenderDistancePref(Context ctx, int chunks) {
+        int clean = sanitizeRenderDistance(chunks);
+        prefs(ctx).edit().putInt(KEY_RENDER_DISTANCE, clean).apply();
+        return clean;
+    }
+
+    // ---- Quality-preset field tables (must match freedom_bridge.rs) ----
+    // Used to keep the scale / render-distance slider prefs in sync when a
+    // preset is applied live, so a restart never re-applies a stale slider
+    // value over the preset the player picked.
+
+    public static int presetRenderDistance(int preset) {
+        switch (preset) {
+            case PRESET_VERY_LOW: return 3;
+            case PRESET_LOW: return 4;
+            case PRESET_MEDIUM: return 5;
+            case PRESET_STANDARD: return 6;
+            case PRESET_HIGH: return 8;
+            case PRESET_VERY_HIGH: return 10;
+            case PRESET_ULTRA: return 12;
+            case PRESET_MAX: return 16;
+            case PRESET_VANILLA: return 12;
+            default: return -1;
+        }
+    }
+
+    public static int presetResolutionScale(int preset) {
+        switch (preset) {
+            case PRESET_VERY_LOW: return 50;
+            case PRESET_LOW: return 60;
+            case PRESET_MEDIUM: return 70;
+            case PRESET_STANDARD: return 80;
+            case PRESET_HIGH: return 90;
+            case PRESET_VERY_HIGH: return 100;
+            case PRESET_ULTRA: return 100;
+            case PRESET_MAX: return 100;
+            case PRESET_VANILLA: return 100;
+            default: return -1;
+        }
+    }
+
+    /** Syncs the slider prefs to a preset; the Vanilla preset also clears the saved shader. */
+    public static void syncPresetPrefs(Context ctx, int preset) {
+        if (preset < PRESET_VERY_LOW || preset > PRESET_VANILLA) return;
+        int scale = presetResolutionScale(preset);
+        if (scale > 0) saveRenderScalePref(ctx, scale);
+        int rd = presetRenderDistance(preset);
+        if (rd > 0) saveRenderDistancePref(ctx, rd);
+        if (preset == PRESET_VANILLA) {
+            saveActiveShader(ctx, "");
+            clearShaderPending(ctx);
+        }
     }
 
     public static String consumeCrashedShader(Context ctx) {
