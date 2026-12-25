@@ -324,7 +324,10 @@ public final class FreedomSecurityManager {
             final String serverName,
             final String serverAddress) {
         final Context appCtx = ctx.getApplicationContext();
-        Thread t = new Thread(new Runnable() {
+        // Phase 4: reuse the single low-priority playtime/activity executor
+        // instead of spawning a new thread for every server-activity event.
+        try {
+            sPlaytimeExec.execute(new Runnable() {
             @Override
             public void run() {
                 try {
@@ -352,10 +355,8 @@ public final class FreedomSecurityManager {
                     }
                 } catch (Throwable ignored) {}
             }
-        }, "freedom-activity-telemetry");
-        t.setPriority(Thread.MIN_PRIORITY);
-        t.setDaemon(true);
-        t.start();
+            });
+        } catch (Throwable ignored) {}
     }
 
     private static void flushPendingActivity(Context appCtx, String apiBase) {
