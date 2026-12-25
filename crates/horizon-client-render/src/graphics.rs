@@ -350,6 +350,26 @@ pub fn lod_distance_capped(distance: u32, info: &wgpu::AdapterInfo) -> u32 {
         distance
     }
 }
+/// P4-502: automatic far-LOD ring distance in chunks when the real render
+/// distance is 8 or below.
+pub const AUTO_LOD_DISTANCE: u32 = 14;
+/// Decides whether the automatic far-LOD ring applies. It never overrides a
+/// player's LOD Distance or a mod's far terrain, and it only applies when the
+/// real render distance is 8 chunks or less. The bool is whether reduced far
+/// detail should be used (true on 4 GB phones to stay inside the arena cap).
+pub fn auto_lod_ring(
+    real_distance: i32,
+    user_lod: u32,
+    mod_far: Option<u32>,
+    total_ram_mb: u64,
+) -> Option<(u32, bool)> {
+    if user_lod > 0 || mod_far.is_some() || real_distance > 8 {
+        return None;
+    }
+    let low_ram = total_ram_mb > 0 && total_ram_mb <= 4600;
+    Some((AUTO_LOD_DISTANCE, low_ram))
+}
+
 impl Graphics {
     /// `lod_distance` as far terrain uses it on this adapter.
     pub fn lod_distance_on(&self, info: &wgpu::AdapterInfo) -> u32 {
@@ -927,5 +947,19 @@ mod tests {
         assert_eq!(g.battery_limit(260, false, true), 30);
         assert_eq!(g.battery_limit(260, true, false), 30);
         assert_eq!(g.battery_limit(10, true, false), 10);
+    }
+
+    #[test]
+    fn auto_lod_ring_applies_only_upto_eight_chunks_and_never_overrides_user() {
+        // Real RD <= 8 gets the 14-chunk far ring.
+        assert_eq!(super::auto_lod_ring(6, 0, None, 6144), Some((14, false)));
+        assert_eq!(super::auto_lod_ring(8, 0, None, 6144), Some((14, false)));
+        // 4 GB phones use reduced far detail to stay within the arena budget.
+        assert_eq!(super::auto_lod_ring(6, 0, None, 4096), Some((14, true)));
+        // Real RD above 8 keeps the old far-detail behavior.
+        assert_eq!(super::auto_lod_ring(9, 0, None, 6144), None);
+        // The player's LOD Distance and a mod's far terrain always win.
+        assert_eq!(super::auto_lod_ring(6, 10, None, 6144), None);
+        assert_eq!(super::auto_lod_ring(6, 0, Some(32), 6144), None);
     }
 }

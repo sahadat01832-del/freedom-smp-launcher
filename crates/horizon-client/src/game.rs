@@ -15963,14 +15963,29 @@ impl Game<'_> {
     /// (`render.set-far-terrain`).
     fn far_terrain_choice(&self) -> (u32, bool) {
         let g = &self.settings.horizon;
-        let reduced = g.far_detail == horizon_client::graphics::FarDetail::Reduced;
+        let reduced = g.far_detail == horizon_client::graphics::FarDetail::Reduced
+            || horizon_client::governor::reduce_lod();
         if g.lod_distance > 0 {
             return (g.lod_distance, reduced);
         }
-        match self.mod_far_terrain() {
-            Some(f) => (f.distance, reduced || f.reduced),
-            None => (0, reduced),
+        if let Some(f) = self.mod_far_terrain() {
+            return (f.distance, reduced || f.reduced);
         }
+        // Phase 4 P4-502: automatic far-LOD ring when the real render distance
+        // is 8 chunks or less. 14 chunks of distant terrain fill the horizon;
+        // 4 GB phones use reduced far detail to stay inside the arena budget.
+        if horizon_client::freedom_bridge::auto_lod_enabled() {
+            let mod_far = self.mod_far_terrain().map(|f| f.distance);
+            if let Some((distance, low_ram)) = horizon_client::graphics::auto_lod_ring(
+                self.settings.render_distance,
+                g.lod_distance,
+                mod_far,
+                horizon_client::memory_governor::total_ram_mb(),
+            ) {
+                return (distance, reduced || low_ram);
+            }
+        }
+        (0, reduced)
     }
     /// LOD Distance as far terrain uses it (`graphics::lod_distance_capped`).
     fn lod_distance(&self) -> u32 {
@@ -18414,6 +18429,13 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // Phase 4 P4-601: per-frame sub-second frame governor, active only in
+        // live 3D gameplay. Non-persistent: overrides never touch options files.
+        let in_3d_gameplay = self.title.is_none()
+            && self.screen == Screen::Playing
+            && self.player.is_some()
+            && !self.singleplayer_paused();
+        horizon_client::governor::observe_frame(in_3d_gameplay);
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         #[cfg(target_os = "android")]
         self.android_apply_display_scale();

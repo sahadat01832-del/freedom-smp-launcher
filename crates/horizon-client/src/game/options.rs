@@ -501,7 +501,13 @@ impl Game<'_> {
                 || !horizon_client::freedom_bridge::target_budget_v2()
                 || horizon_client::freedom_bridge::active_preset()
                     >= horizon_client::freedom_bridge::PRESET_HIGH;
-            r.improved_transparency = s.improved_transparency && oit_budget_ok;
+            let gov = horizon_client::governor::overrides(
+                s.horizon.taa,
+                s.improved_transparency && oit_budget_ok,
+                s.particles,
+                s.horizon.resolution_scale,
+            );
+            r.improved_transparency = gov.oit;
             let effective_present = if !s.vsync
                 && s.horizon.present_mode == horizon_client::graphics::PresentMode::Fifo
             {
@@ -519,9 +525,9 @@ impl Game<'_> {
                 s.file.int("maxAnisotropyBit"),
             );
             super::freedom_apply_resolution_scale(
-                s.horizon.resolution_scale,
+                gov.resolution_scale,
                 s.horizon.fxaa,
-                s.horizon.taa,
+                gov.taa,
                 s.horizon.upscaling.ratio(),
                 self.title.is_some(),
                 r,

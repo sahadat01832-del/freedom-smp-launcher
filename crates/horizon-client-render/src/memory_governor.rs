@@ -16,6 +16,7 @@ pub const FLAG_GREEDY_MESH: &str = "FREEDOM_GREEDY_MESH";
 pub const FLAG_RENDER_THREAD: &str = "FREEDOM_RENDER_THREAD";
 pub const FLAG_FRAME_GOVERNOR: &str = "FREEDOM_FRAME_GOVERNOR";
 pub const FLAG_PIPELINE_CACHE: &str = "FREEDOM_PIPELINE_CACHE";
+pub const FLAG_AUTO_LOD: &str = "FREEDOM_AUTO_LOD";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Phase4Flags {
@@ -26,6 +27,7 @@ pub struct Phase4Flags {
     pub render_thread: bool,
     pub frame_governor: bool,
     pub pipeline_cache: bool,
+    pub auto_lod: bool,
 }
 
 /// Pure flag parser: `"1"`, `"true"`, `"on"` turn a flag on; `"0"`, `"false"`,
@@ -61,6 +63,7 @@ pub fn flags() -> &'static Phase4Flags {
         render_thread: env_flag(FLAG_RENDER_THREAD, false),
         frame_governor: env_flag(FLAG_FRAME_GOVERNOR, false),
         pipeline_cache: env_flag(FLAG_PIPELINE_CACHE, false),
+        auto_lod: env_flag(FLAG_AUTO_LOD, true),
     })
 }
 
@@ -71,7 +74,7 @@ pub fn target_budget_v2() -> bool {
 pub fn flags_summary() -> String {
     let f = flags();
     format!(
-        "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={}",
+        "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={},ALOD={}",
         u8::from(f.ui_zero_block),
         u8::from(f.target_budget_v2),
         u8::from(f.packed_terrain),
@@ -79,6 +82,7 @@ pub fn flags_summary() -> String {
         u8::from(f.render_thread),
         u8::from(f.frame_governor),
         u8::from(f.pipeline_cache),
+        u8::from(f.auto_lod),
     )
 }
 

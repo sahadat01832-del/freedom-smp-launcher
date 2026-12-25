@@ -323,11 +323,24 @@ pub fn target_budget_v2() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_TARGET_BUDGET_V2", true))
 }
 
+/// `FREEDOM_FRAME_GOVERNOR` (default off): sub-second EMA/p95 frame governor.
+pub fn frame_governor_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", false))
+}
+
+/// `FREEDOM_AUTO_LOD` (default on): automatic far-LOD ring when the real render
+/// distance is 8 chunks or less.
+pub fn auto_lod_enabled() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_AUTO_LOD", true))
+}
+
 /// Effective Phase 4 flags for diagnostics: `NAME=0|1` pairs.
 pub fn phase4_flags_summary() -> String {
     let flag = |name: &str, default: bool| u8::from(phase4_env_flag(name, default));
     format!(
-        "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={}",
+        "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={},ALOD={}",
         flag("FREEDOM_UI_ZERO_BLOCK", true),
         flag("FREEDOM_TARGET_BUDGET_V2", true),
         flag("FREEDOM_PACKED_TERRAIN", false),
@@ -335,6 +348,7 @@ pub fn phase4_flags_summary() -> String {
         flag("FREEDOM_RENDER_THREAD", false),
         flag("FREEDOM_FRAME_GOVERNOR", false),
         flag("FREEDOM_PIPELINE_CACHE", false),
+        flag("FREEDOM_AUTO_LOD", true),
     )
 }
 

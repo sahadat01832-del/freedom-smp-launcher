@@ -357,7 +357,9 @@ impl Game<'_> {
                 1.0,
             );
         }
-        self.particles.particle_level = self.settings.particles;
+        let particle_level =
+            horizon_client::governor::effective_particles(self.settings.particles);
+        self.particles.particle_level = particle_level;
         if let Some(e) = eye {
             self.particles.camera = e;
         }
@@ -443,7 +445,7 @@ impl Game<'_> {
                 let radius = self.settings.weather_radius.clamp(0, max_radius);
                 let diameter = 2 * radius + 1;
                 let raw_count = (0.225 * (diameter * diameter) as f32 * rain * rain) as i32
-                    / if self.settings.particles == 1 { 2 } else { 1 };
+                    / if particle_level == 1 { 2 } else { 1 };
                 let count = if cfg!(target_pointer_width = "32") {
                     raw_count.min(14)
                 } else if cfg!(target_os = "android") {
@@ -465,7 +467,7 @@ impl Game<'_> {
                     rain_position = Some([x, below, z]);
                     // The Minimal option stops at the first spot that rains (the
                     // rain sound still plays there).
-                    if self.settings.particles >= 2 {
+                    if particle_level >= 2 {
                         break;
                     }
                     let (bx, bz) = (random.next_double(), random.next_double());
