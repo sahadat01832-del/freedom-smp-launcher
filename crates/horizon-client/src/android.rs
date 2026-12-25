@@ -240,6 +240,42 @@ pub extern "system" fn freedom_native_get_inventory_json<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSyncPlayerBadges")]
+pub extern "system" fn freedom_native_sync_player_badges(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    json: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&json) {
+        let rust_s: String = s.into();
+        horizon_client::freedom_bridge::set_player_badges_json(&rust_s);
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetMapWaypoint")]
+pub extern "system" fn freedom_native_set_map_waypoint(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    name: jni::objects::JString<'_>,
+    x: jni::sys::jdouble,
+    z: jni::sys::jdouble,
+    clear: jni::sys::jboolean,
+) {
+    let n: String = env.get_string(&name).map(Into::into).unwrap_or_default();
+    horizon_client::freedom_bridge::set_map_waypoint(&n, x, z, clear != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetPlayerPosJson")]
+pub extern "system" fn freedom_native_get_player_pos_json<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_bridge::player_pos_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRequestVoiceCommand")]
 pub extern "system" fn freedom_native_request_voice_command(
     _env: jni::JNIEnv<'_>,

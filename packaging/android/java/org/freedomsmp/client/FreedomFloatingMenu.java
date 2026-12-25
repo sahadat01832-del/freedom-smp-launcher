@@ -73,6 +73,8 @@ public final class FreedomFloatingMenu {
         String getLiveDiagInfo();
         String getGpuDebugInfo();
         String getInventoryJson();
+        String getPlayerPosJson();
+        void onSetMapWaypoint(String name, double x, double z, boolean clear);
     }
 
     public static final int REQ_RECORD_AUDIO = 4401;
@@ -137,8 +139,9 @@ public final class FreedomFloatingMenu {
 
     private int activePreset;
     private int activeTier;
-    private int activeTab = 0; // 0=Voice, 1=Team+Players, 2=Shop, 3=Trade, 4=Graphics
+    private int activeTab = 0; // 0=Voice, 1=Team+Players, 2=Shop, 3=Trade, 4=Skins, 5=Graphics
     private final FreedomHubTabs.State hubState = new FreedomHubTabs.State();
+    private final FreedomMapOverlay mapOverlay;
     private final ExecutorService hubExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "freedom-hub-worker");
@@ -254,7 +257,7 @@ public final class FreedomFloatingMenu {
     private FrameLayout panelScrim;
     private LinearLayout panelCard;
     private LinearLayout contentContainer;
-    private TextView tabVoiceBtn, tabTeamBtn, tabShopBtn, tabTradeBtn, tabGfxBtn;
+    private TextView tabVoiceBtn, tabTeamBtn, tabShopBtn, tabTradeBtn, tabSkinsBtn, tabGfxBtn, mapToggleBtn;
     private TextView headerStatusView;
     private TextView footerStatusView;
     private TextView footerMicBtn;
@@ -320,6 +323,24 @@ public final class FreedomFloatingMenu {
         this.perfBoostFlags = getPerfBoostFlagsPref(activity);
         if (!this.activeShader.isEmpty()) {
             this.shaderRuntimeStatus = "Active (Native WGSL)";
+        }
+        this.mapOverlay = new FreedomMapOverlay(activity, new FreedomMapOverlay.Host() {
+            @Override public String getPlayerPosJson() {
+                try {
+                    String raw = callbacks.getPlayerPosJson();
+                    return raw != null ? raw : "{}";
+                } catch (Throwable ignored) {
+                    return "{}";
+                }
+            }
+            @Override public void onSetWaypoint(String name, double x, double z, boolean clear) {
+                try {
+                    callbacks.onSetMapWaypoint(name, x, z, clear);
+                } catch (Throwable ignored) {}
+            }
+        }, hubExec);
+        if (!this.currentUsername.isEmpty()) {
+            this.mapOverlay.setUsername(this.currentUsername);
         }
     }
 
@@ -415,7 +436,7 @@ public final class FreedomFloatingMenu {
     public void syncPerfBoostState(boolean enabled, int flags) {
         this.perfBoostEnabled = enabled;
         this.perfBoostFlags = flags & PERF_FLAGS_ALL;
-        if (panelOpen && activeTab == 4) {
+        if (panelOpen && activeTab == 5) {
             renderGraphicsTab();
         }
     }
@@ -424,7 +445,7 @@ public final class FreedomFloatingMenu {
         if (status != null && !status.isEmpty()) {
             this.shaderRuntimeStatus = status;
         }
-        if (panelOpen && activeTab == 4) {
+        if (panelOpen && activeTab == 5) {
             renderGraphicsTab();
         }
     }
@@ -597,8 +618,17 @@ public final class FreedomFloatingMenu {
     public void onShaderReverted() {
         activeShader = "";
         activePreset = FreedomGraphicsProbe.getSavedPreset(activity, activePreset);
-        if (panelOpen && activeTab == 4) {
+        if (panelOpen && activeTab == 5) {
             renderGraphicsTab();
+        }
+    }
+
+    public void onSkinPicked(Uri uri) {
+        if (uri == null || destroyed) return;
+        FreedomSkinsTab.handlePickedSkinUri(activity, uri, currentUsername, hubExec, ui);
+        if (panelOpen && activeTab == 4) {
+            lastTabRenderSig = "";
+            refreshActiveTab(lastState);
         }
     }
 
@@ -607,6 +637,7 @@ public final class FreedomFloatingMenu {
         stopAudioLoops();
         closePanelImmediate();
         detachOrbWindow();
+        if (mapOverlay != null) mapOverlay.onPause();
     }
 
     public void onResume() {
@@ -619,6 +650,7 @@ public final class FreedomFloatingMenu {
         if (voice != null && inMultiplayerSession && hasMicPermission()) {
             startAudioLoops();
         }
+        if (mapOverlay != null) mapOverlay.onResume();
     }
 
     public void onDestroy() {
@@ -629,6 +661,7 @@ public final class FreedomFloatingMenu {
         stopAudioLoops();
         closePanelImmediate();
         detachOrbWindow();
+        if (mapOverlay != null) mapOverlay.onDestroy();
         final NativeVoiceEngine eng = voice;
         voice = null;
         if (eng != null) {
@@ -687,6 +720,7 @@ public final class FreedomFloatingMenu {
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
+            if (mapOverlay != null) mapOverlay.setUsername(username);
         }
         // Automatically request microphone permission on server join if not yet granted
         if (!hasMicPermission() && !micPermRequested) {
@@ -762,6 +796,7 @@ public final class FreedomFloatingMenu {
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
+            if (mapOverlay != null) mapOverlay.setUsername(username);
         }
         if (!hasMicPermission()) {
             micPermRequested = true;
@@ -1172,16 +1207,44 @@ public final class FreedomFloatingMenu {
         brandRow.addView(title);
         sidebar.addView(brandRow);
 
+        ScrollView tabScroll = new ScrollView(activity);
+        tabScroll.setVerticalScrollBarEnabled(false);
+        LinearLayout tabList = new LinearLayout(activity);
+        tabList.setOrientation(LinearLayout.VERTICAL);
+
         tabVoiceBtn = makeTabButton("🎙️ Voice", 0);
         tabTeamBtn = makeTabButton("👥 Team", 1);
         tabShopBtn = makeTabButton("🛒 Shop", 2);
         tabTradeBtn = makeTabButton("🤝 Trade", 3);
-        tabGfxBtn = makeTabButton("⚡ Graphics", 4);
-        sidebar.addView(tabVoiceBtn, fullLp(4));
-        sidebar.addView(tabTeamBtn, fullLp(4));
-        sidebar.addView(tabShopBtn, fullLp(4));
-        sidebar.addView(tabTradeBtn, fullLp(4));
-        sidebar.addView(tabGfxBtn, fullLp(4));
+        tabSkinsBtn = makeTabButton("🎨 Skins", 4);
+        tabGfxBtn = makeTabButton("⚡ Graphics", 5);
+        tabList.addView(tabVoiceBtn, fullLp(3));
+        tabList.addView(tabTeamBtn, fullLp(3));
+        tabList.addView(tabShopBtn, fullLp(3));
+        tabList.addView(tabTradeBtn, fullLp(3));
+        tabList.addView(tabSkinsBtn, fullLp(3));
+        tabList.addView(tabGfxBtn, fullLp(3));
+
+        mapToggleBtn = new TextView(activity);
+        mapToggleBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        mapToggleBtn.setTextSize(11f);
+        mapToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        mapToggleBtn.setPadding(dp(10), dp(7), dp(8), dp(7));
+        mapToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mapOverlay != null) {
+                    mapOverlay.toggle();
+                    updateMapToggleStyle();
+                }
+            }
+        });
+        LinearLayout.LayoutParams mapLp = fullLp(8);
+        tabList.addView(mapToggleBtn, mapLp);
+        updateMapToggleStyle();
+
+        tabScroll.addView(tabList);
+        sidebar.addView(tabScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         bodyRow.addView(sidebar, new LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1306,9 +1369,9 @@ public final class FreedomFloatingMenu {
         TextView tv = new TextView(activity);
         tv.setText(label);
         tv.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        tv.setTextSize(11.5f);
+        tv.setTextSize(11f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(10), dp(9), dp(8), dp(9));
+        tv.setPadding(dp(10), dp(6), dp(8), dp(6));
         tv.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 activeTab = idx;
@@ -1328,8 +1391,20 @@ public final class FreedomFloatingMenu {
         return tv;
     }
 
+    private void updateMapToggleStyle() {
+        if (mapToggleBtn == null) return;
+        boolean on = mapOverlay != null && mapOverlay.isVisible();
+        mapToggleBtn.setText(on ? "🗺️ Map: ON" : "🗺️ Map");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(10));
+        bg.setColor(on ? COL_CYAN : 0xFF0F172A);
+        if (!on) bg.setStroke(dp(1), COL_BORDER);
+        mapToggleBtn.setBackground(bg);
+        mapToggleBtn.setTextColor(on ? 0xFF070B14 : COL_TEXT);
+    }
+
     private void styleTabs() {
-        TextView[] arr = {tabVoiceBtn, tabTeamBtn, tabShopBtn, tabTradeBtn, tabGfxBtn};
+        TextView[] arr = {tabVoiceBtn, tabTeamBtn, tabShopBtn, tabTradeBtn, tabSkinsBtn, tabGfxBtn};
         for (int i = 0; i < arr.length; i++) {
             if (arr[i] == null) continue;
             boolean sel = (i == activeTab);
@@ -1340,6 +1415,7 @@ public final class FreedomFloatingMenu {
             arr[i].setBackground(bg);
             arr[i].setTextColor(sel ? 0xFF070B14 : COL_TEXT);
         }
+        updateMapToggleStyle();
     }
 
     private void togglePanel() {
@@ -1398,6 +1474,7 @@ public final class FreedomFloatingMenu {
             panelCard.setAlpha(1f);
             updateOrbStatus(lastState);
             updateFooterMicBtn();
+            updateMapToggleStyle();
             refreshActiveTab(lastState);
 
             if (activeTab == 0 && !hasMicPermission() && !micPermRequested) {
@@ -1488,8 +1565,10 @@ public final class FreedomFloatingMenu {
             return "2:" + hubState.economyBalance + ":" + hubState.shopCategory + ":" + hubState.shopMode + ":" + hubState.shopQtyMult;
         } else if (tab == 3) {
             return "3:" + hubState.tradeSubTab + ":" + hubState.incomingTrades.size() + ":" + hubState.selectedTradeItems.size();
+        } else if (tab == 4) {
+            return "4:" + FreedomSkinsTab.getSelectedSkinId(activity) + ":" + FreedomSkinsTab.getSelectedModel(activity);
         }
-        return "4:" + activePreset + ":" + autoFpsTunerEnabled + ":" + perfBoostEnabled + ":" + perfBoostFlags + ":" + fpsEnabled;
+        return "5:" + activePreset + ":" + autoFpsTunerEnabled + ":" + perfBoostEnabled + ":" + perfBoostFlags + ":" + fpsEnabled;
     }
 
     private void updateOpenPanelInPlace(NativeVoiceEngine.EngineState st) {
@@ -1513,8 +1592,8 @@ public final class FreedomFloatingMenu {
                 }
             }
         }
-        // Never rebuild Shop, Trade or Graphics tabs on background voice poll ticks
-        if (activeTab == 2 || activeTab == 3 || activeTab == 4) return;
+        // Never rebuild Shop, Trade, Skins or Graphics tabs on background voice poll ticks
+        if (activeTab == 2 || activeTab == 3 || activeTab == 4 || activeTab == 5) return;
         String sig = computeTabRenderSig(activeTab, safeSt);
         if (!sig.equals(lastTabRenderSig)) {
             refreshActiveTab(safeSt);
@@ -1533,6 +1612,15 @@ public final class FreedomFloatingMenu {
             FreedomHubTabs.renderShopTab(activity, contentContainer, currentUsername, hubState, hubExec, ui, hubHost);
         } else if (activeTab == 3) {
             FreedomHubTabs.renderTradeTab(activity, contentContainer, currentUsername, hubState, hubExec, ui, hubHost);
+        } else if (activeTab == 4) {
+            FreedomSkinsTab.renderSkinsTab(activity, contentContainer, currentUsername, hubExec, ui, new Runnable() {
+                @Override public void run() {
+                    if (!destroyed && panelOpen && activeTab == 4) {
+                        lastTabRenderSig = "";
+                        refreshActiveTab(lastState);
+                    }
+                }
+            });
         } else {
             renderGraphicsTab();
         }

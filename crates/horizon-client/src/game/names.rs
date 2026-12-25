@@ -198,8 +198,29 @@ impl Game<'_> {
                 continue;
             }
             // getDisplayName: the name in the team's prefix, suffix and colour.
+            let freedom_badge = if player {
+                horizon_client::freedom_bridge::player_badge(&name)
+            } else {
+                None
+            };
             let member = if player {
-                Text::literal(&name)
+                if let Some(ref b) = freedom_badge {
+                    let ping_part = if b.ping_ms >= 0 {
+                        let pc = if b.ping_ms <= 80 {
+                            "§a"
+                        } else if b.ping_ms <= 160 {
+                            "§e"
+                        } else {
+                            "§c"
+                        };
+                        format!(" §7• {pc}{}ms", b.ping_ms)
+                    } else {
+                        String::new()
+                    };
+                    Text::literal(&format!("§b[Lv.{}] §f{}{ping_part}", b.level, name))
+                } else {
+                    Text::literal(&name)
+                }
             } else {
                 m.custom_name_text
                     .clone()
@@ -225,6 +246,15 @@ impl Game<'_> {
                 && let Some(score) = holder.and_then(|h| self.below_name_text(&h))
             {
                 lines.push((score.resolve_legacy(), 0.0));
+                lift = f64::from(9.0f32 * 1.15 * 0.025);
+            } else if player && let Some(ref b) = freedom_badge {
+                let team_part = if b.team.is_empty() {
+                    String::new()
+                } else {
+                    format!(" §7[§e{}§7]", b.team)
+                };
+                let badge_line = format!("§6{}c{team_part}", b.balance);
+                lines.push((Text::literal(&badge_line).resolve_legacy(), 0.0));
                 lift = f64::from(9.0f32 * 1.15 * 0.025);
             }
             lines.push((shown, lift));

@@ -44,6 +44,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSetAutoFpsTuner(boolean enabled);
     private native String nativeGetGpuDebugInfo();
     private native String nativeGetInventoryJson();
+    private native void nativeSyncPlayerBadges(String json);
+    private native void nativeSetMapWaypoint(String name, double x, double z, boolean clear);
+    private native String nativeGetPlayerPosJson();
     private native void nativeStartIntegrityProbe(String gameHome, String apkPath, String certSha256);
     private native String nativeGetIntegrityJson();
     private native String nativeComputeHandshakeHmac(
@@ -56,6 +59,14 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     public static String getFolderCopyProgress() {
         return sCopyFilesDone + "|" + sCopyFilesTotal + "|" + (sCopyCurrentFile != null ? sCopyCurrentFile : "");
+    }
+
+    /** Called from FreedomMapOverlay off-UI thread to push live player badges (Lv./Ping/Balance/Team) to Rust. */
+    public void syncPlayerBadgesFromJava(String json) {
+        if (json == null || json.isEmpty()) return;
+        try {
+            nativeSyncPlayerBadges(json);
+        } catch (Throwable ignored) {}
     }
 
     /** Called from Rust when a quality preset is chosen in the in-game launcher pages. */
@@ -285,6 +296,18 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         } catch (Throwable ignored) {}
                         return "[]";
                     }
+                    @Override public String getPlayerPosJson() {
+                        try {
+                            String json = nativeGetPlayerPosJson();
+                            if (json != null && !json.isEmpty()) return json;
+                        } catch (Throwable ignored) {}
+                        return "{}";
+                    }
+                    @Override public void onSetMapWaypoint(String name, double x, double z, boolean clear) {
+                        try {
+                            nativeSetMapWaypoint(name != null ? name : "", x, z, clear);
+                        } catch (Throwable ignored) {}
+                    }
                 },
                 freedomTier,
                 freedomPreset,
@@ -320,6 +343,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             String apkPath = getApplicationInfo() != null ? getApplicationInfo().sourceDir : "";
             nativeStartIntegrityProbe(getFilesDir().getAbsolutePath(), apkPath != null ? apkPath : "", certSha);
             org.freedomsmp.client.FreedomSecurityManager.startPeriodicCheckin(this, freedomUsername);
+            org.freedomsmp.client.FreedomSkinsTab.syncManualEventAsync(this);
         } catch (Throwable ignored) {}
     }
 
@@ -905,6 +929,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onActivityResult(int request, int result, android.content.Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == org.freedomsmp.client.FreedomSkinsTab.REQ_PICK_SKIN) {
+            if (result == -1 && data != null && data.getData() != null && freedomMenu != null) {
+                freedomMenu.onSkinPicked(data.getData());
+            }
+            return;
+        }
         if (request != 4101 && request != 4102 && request != 4103) return;
         try {
             android.net.Uri uri = (data == null) ? null : data.getData();

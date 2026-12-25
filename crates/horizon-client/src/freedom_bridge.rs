@@ -247,7 +247,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(21)
+        .unwrap_or(22)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -771,6 +771,114 @@ pub fn inventory_json() -> String {
             }
         })
         .unwrap_or_else(|| "[]".to_owned())
+}
+
+// ===== Phase 3: Player Head Badges (Lv./Ping/Balance/Team), Map Pos & Waypoint =====
+
+#[derive(Clone, Debug, Default)]
+pub struct PlayerBadge {
+    pub level: u32,
+    pub ping_ms: i32,
+    pub balance: i64,
+    pub team: String,
+}
+
+static PLAYER_BADGES: Mutex<Option<std::collections::HashMap<String, PlayerBadge>>> =
+    Mutex::new(None);
+
+pub fn set_player_badges_json(json: &str) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("profiles").and_then(|v| v.as_array()))
+        .or_else(|| val.get("players").and_then(|v| v.as_array()));
+    let Some(list) = arr else {
+        return;
+    };
+    let mut map = std::collections::HashMap::with_capacity(list.len());
+    for entry in list {
+        let Some(name) = entry.get("username").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let key = name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        map.insert(
+            key,
+            PlayerBadge {
+                level: entry.get("level").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 100) as u32,
+                ping_ms: entry.get("ping_ms").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
+                balance: entry.get("balance").and_then(|v| v.as_i64()).unwrap_or(0),
+                team: entry
+                    .get("team")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+            },
+        );
+    }
+    if let Ok(mut g) = PLAYER_BADGES.lock() {
+        *g = Some(map);
+    }
+}
+
+pub fn player_badge(username: &str) -> Option<PlayerBadge> {
+    let key = username.trim().to_ascii_lowercase();
+    PLAYER_BADGES
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&key).cloned()))
+}
+
+static PLAYER_POS_JSON: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
+    let json = format!(
+        "{{\"x\":{x:.2},\"y\":{y:.2},\"z\":{z:.2},\"yaw\":{yaw:.1},\"dimension\":\"{}\"}}",
+        dimension.replace('"', "")
+    );
+    if let Ok(mut g) = PLAYER_POS_JSON.lock() {
+        *g = json;
+    }
+}
+
+pub fn player_pos_json() -> String {
+    PLAYER_POS_JSON
+        .lock()
+        .ok()
+        .map(|g| if g.is_empty() { "{}".to_owned() } else { g.clone() })
+        .unwrap_or_else(|| "{}".to_owned())
+}
+
+#[derive(Clone, Debug)]
+pub struct MapWaypoint {
+    pub name: String,
+    pub x: f64,
+    pub z: f64,
+}
+
+static MAP_WAYPOINT: Mutex<Option<MapWaypoint>> = Mutex::new(None);
+
+pub fn set_map_waypoint(name: &str, x: f64, z: f64, clear: bool) {
+    if let Ok(mut g) = MAP_WAYPOINT.lock() {
+        *g = if clear || name.trim().is_empty() {
+            None
+        } else {
+            Some(MapWaypoint {
+                name: name.trim().to_owned(),
+                x,
+                z,
+            })
+        };
+    }
+}
+
+pub fn map_waypoint() -> Option<MapWaypoint> {
+    MAP_WAYPOINT.lock().ok().and_then(|g| g.clone())
 }
 
 // ==================== QUALITY PRESETS (VERY LOW .. MAX + VANILLA) ====================

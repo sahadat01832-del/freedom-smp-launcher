@@ -18350,6 +18350,20 @@ impl Game<'_> {
                             if in_3d_gameplay {
                                 horizon_client::freedom_bridge::tick_playtime_heartbeat();
                                 self.sync_freedom_inventory_snapshot();
+                                if let Some(ref p) = self.player {
+                                    let dim_str = match self.dim {
+                                        Dim::Overworld => "Overworld",
+                                        Dim::Nether => "Nether",
+                                        Dim::End => "End",
+                                    };
+                                    horizon_client::freedom_bridge::set_player_pos(
+                                        p.position.x,
+                                        p.position.y,
+                                        p.position.z,
+                                        self.yaw,
+                                        dim_str,
+                                    );
+                                }
                             }
                             let tuner_changed = freedom_auto_fps_tuner_tick(
                                 in_3d_gameplay,
