@@ -47,11 +47,49 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSyncPlayerBadges(String json);
     private native void nativeSetMapWaypoint(String name, double x, double z, boolean clear);
     private native String nativeGetPlayerPosJson();
+    private static native boolean nativeReadMapSnapshot(long[] out);
+    private native void nativeOnThermalStatus(int status);
+    private native void nativeOnUiStall(long elapsedMs);
     private native void nativeStartIntegrityProbe(String gameHome, String apkPath, String certSha256);
     private native String nativeGetIntegrityJson();
     private native String nativeComputeHandshakeHmac(
             String nonce, String username, int versionCode, String deviceHash,
             String certSha256, String dexSha256, String soSha256, String tamperFlags);
+
+    private static final java.util.concurrent.ExecutorService ACCOUNT_IO =
+            java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "freedom-account-io");
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+    /** Phase 4 feature flag lookup (same values Rust reads from the environment). */
+    public static boolean phase4Flag(String name, boolean fallback) {
+        try {
+            String v = System.getenv(name);
+            if (v == null) return fallback;
+            v = v.trim();
+            if (v.isEmpty()) return fallback;
+            if ("1".equals(v) || "true".equalsIgnoreCase(v) || "on".equalsIgnoreCase(v)) return true;
+            if ("0".equals(v) || "false".equalsIgnoreCase(v) || "off".equalsIgnoreCase(v)) return false;
+            return fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    /** Lock-free [x*1000, y*1000, z*1000, (dim<<32)|(yaw_tenths)] map snapshot. */
+    public static boolean readMapSnapshot(long[] out) {
+        if (out == null || out.length < 4) return false;
+        try {
+            return nativeReadMapSnapshot(out);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     public static void cancelFolderCopy() {
         sCancelFolderCopy = true;
@@ -133,6 +171,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
             boolean isSafeMode = org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(this);
             String backendOverride = org.freedomsmp.client.FreedomGraphicsProbe.getBackendOverride(this);
 
+            // Phase 4 safe Wave 1 defaults (never overwrite an external override).
+            android.system.Os.setenv("FREEDOM_UI_ZERO_BLOCK", "1", false);
+            android.system.Os.setenv("FREEDOM_TARGET_BUDGET_V2", "1", false);
             android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
             // Always disable fake HDR10 (PQ) on Android SDR surfaces.
             android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
@@ -222,6 +263,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         applyImmersiveFullscreen();
         applyHighRefreshRate(this,
                 org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
+        registerPhase4Monitors();
         freedomMenu = new org.freedomsmp.client.FreedomFloatingMenu(
                 this,
                 new org.freedomsmp.client.FreedomFloatingMenu.Callbacks() {
@@ -351,7 +393,57 @@ public final class HorizonActivity extends android.app.NativeActivity {
      * Writes/updates the first-launch offline username into Horizon's exact accounts.json
      * schema (`accounts`, `selected`, `offline`, `offline_selected`) before Rust starts.
      */
+    /** Registers thermal status (API 29+) and main-thread stall pulse when enabled. */
+    private void registerPhase4Monitors() {
+        if (!phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) return;
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                android.os.PowerManager pm =
+                        (android.os.PowerManager) getSystemService(android.content.Context.POWER_SERVICE);
+                if (pm != null) {
+                    pm.addThermalStatusListener(
+                            new android.os.PowerManager.OnThermalStatusChangedListener() {
+                                @Override public void onThermalStatusChanged(int status) {
+                                    try { nativeOnThermalStatus(status); } catch (Throwable ignored) {}
+                                }
+                            });
+                    try { nativeOnThermalStatus(pm.getCurrentThermalStatus()); } catch (Throwable ignored) {}
+                }
+            } catch (Throwable ignored) {}
+        }
+        try {
+            final android.view.Choreographer choreographer = android.view.Choreographer.getInstance();
+            final long[] lastNanos = new long[]{0L};
+            choreographer.postFrameCallback(new android.view.Choreographer.FrameCallback() {
+                @Override public void doFrame(long frameTimeNanos) {
+                    long previous = lastNanos[0];
+                    lastNanos[0] = frameTimeNanos;
+                    if (previous > 0L) {
+                        long gapMs = (frameTimeNanos - previous) / 1_000_000L;
+                        if (gapMs >= 200L) {
+                            try { nativeOnUiStall(gapMs); } catch (Throwable ignored) {}
+                        }
+                    }
+                    choreographer.postFrameCallback(this);
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
     private void syncHorizonAccountsJson(String username) {
+        if (username == null || !VALID_OFFLINE_USER.matcher(username).matches()) return;
+        if (phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)
+                && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            final String name = username;
+            ACCOUNT_IO.execute(new Runnable() {
+                @Override public void run() { syncHorizonAccountsJsonNow(name); }
+            });
+            return;
+        }
+        syncHorizonAccountsJsonNow(username);
+    }
+
+    private void syncHorizonAccountsJsonNow(String username) {
         if (username == null || !VALID_OFFLINE_USER.matcher(username).matches()) return;
         try {
             java.io.File filesDir = getFilesDir();

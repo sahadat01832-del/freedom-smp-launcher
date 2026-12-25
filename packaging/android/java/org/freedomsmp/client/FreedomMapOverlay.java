@@ -104,6 +104,7 @@ public final class FreedomMapOverlay {
     private WindowManager.LayoutParams compassParams;
     private int savedW, savedH;
     private long lastNetPushMs = 0L;
+    private final long[] snapshotBuf = new long[4];
 
     private final Runnable tickTask = new Runnable() {
         @Override public void run() {
@@ -116,7 +117,9 @@ public final class FreedomMapOverlay {
                 lastNetPushMs = now;
                 syncMapAndBadgesAsync();
             }
-            ui.postDelayed(this, 300L);
+            boolean zeroBlock = dev.horizon.android.HorizonActivity.phase4Flag(
+                    "FREEDOM_UI_ZERO_BLOCK", true);
+            ui.postDelayed(this, zeroBlock ? 200L : 300L);
         }
     };
 
@@ -187,6 +190,18 @@ public final class FreedomMapOverlay {
     }
 
     private void readLocalPos() {
+        // Phase 4: lock-free native snapshot instead of a JSON JNI round trip.
+        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+            if (!dev.horizon.android.HorizonActivity.readMapSnapshot(snapshotBuf)) return;
+            selfX = snapshotBuf[0] / 1000.0;
+            selfY = snapshotBuf[1] / 1000.0;
+            selfZ = snapshotBuf[2] / 1000.0;
+            int yawTenths = (int) (snapshotBuf[3] & 0xffffffffL);
+            selfYaw = yawTenths / 10f;
+            int dimCode = (int) (snapshotBuf[3] >> 32);
+            selfDim = dimCode == 1 ? "The Nether" : (dimCode == 2 ? "The End" : "Overworld");
+            return;
+        }
         try {
             String raw = host.getPlayerPosJson();
             if (raw == null || raw.length() < 5) return;

@@ -193,10 +193,51 @@ pub extern "system" fn freedom_native_get_live_diag_info<'local>(
     let gpu = horizon_client::gfx::freedom_active_gpu_debug();
     let fps = horizon_client::freedom_bridge::live_fps();
     let scale = horizon_client::freedom_bridge::live_render_scale_pct();
-    let summary = format!("{} | Scale {}% | {:.0} FPS", gpu, scale, fps);
+    let phase4 = horizon_client::gfx::freedom_phase4_diag();
+    let thermal = horizon_client::freedom_bridge::thermal_status();
+    let stall = horizon_client::freedom_bridge::take_ui_stall_ms();
+    let summary = format!(
+        "{} | Scale {}% | {:.0} FPS | {} | Thermal {} Stall {}ms",
+        gpu, scale, fps, phase4, thermal, stall
+    );
     env.new_string(summary)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeReadMapSnapshot")]
+pub extern "system" fn freedom_native_read_map_snapshot<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    out: jni::objects::JLongArray<'local>,
+) -> jni::sys::jboolean {
+    match horizon_client::freedom_bridge::map_snapshot() {
+        Some(snapshot) => {
+            if env.set_long_array_region(&out, 0, &snapshot).is_err() {
+                return 0;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnThermalStatus")]
+pub extern "system" fn freedom_native_on_thermal_status(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    status: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::set_thermal_status(status);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnUiStall")]
+pub extern "system" fn freedom_native_on_ui_stall(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    elapsed_ms: jni::sys::jlong,
+) {
+    horizon_client::freedom_bridge::note_ui_stall_ms(elapsed_ms);
 }
 
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetPerformanceBoost")]

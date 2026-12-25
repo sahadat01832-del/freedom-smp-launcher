@@ -5,7 +5,7 @@
 
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering},
 };
 
 /// Quality preset ladder used by the Android launcher, floating menu and the
@@ -291,6 +291,75 @@ pub fn set_live_render_scale_pct(pct: u32) {
 
 pub fn live_render_scale_pct() -> u32 {
     LIVE_RENDER_SCALE_PCT.load(Ordering::Relaxed)
+}
+
+/// Phase 4 flag parser (same rules as `memory_governor::parse_flag`).
+fn phase4_env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                true
+            } else if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                false
+            } else {
+                default
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+/// `FREEDOM_TARGET_BUDGET_V2` (default on): memory diet, target budget and
+/// reduced cache sizes on Android.
+pub fn target_budget_v2() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_TARGET_BUDGET_V2", true))
+}
+
+/// Effective Phase 4 flags for diagnostics: `NAME=0|1` pairs.
+pub fn phase4_flags_summary() -> String {
+    let flag = |name: &str, default: bool| u8::from(phase4_env_flag(name, default));
+    format!(
+        "UI={},TGT={},PKT={},GRD={},RTH={},GOV={},PIPE={}",
+        flag("FREEDOM_UI_ZERO_BLOCK", true),
+        flag("FREEDOM_TARGET_BUDGET_V2", true),
+        flag("FREEDOM_PACKED_TERRAIN", false),
+        flag("FREEDOM_GREEDY_MESH", false),
+        flag("FREEDOM_RENDER_THREAD", false),
+        flag("FREEDOM_FRAME_GOVERNOR", false),
+        flag("FREEDOM_PIPELINE_CACHE", false),
+    )
+}
+
+// Android thermal status (PowerManager.THERMAL_STATUS_*, 0 = none) and the
+// largest main-thread stall seen since the last read. Both feed the future
+// frame governor and the live diagnostics.
+static THERMAL_STATUS: AtomicI32 = AtomicI32::new(0);
+static UI_STALL_MS: AtomicI64 = AtomicI64::new(0);
+
+pub fn set_thermal_status(status: i32) {
+    THERMAL_STATUS.store(status.clamp(0, 6), Ordering::Relaxed);
+}
+
+pub fn thermal_status() -> i32 {
+    THERMAL_STATUS.load(Ordering::Relaxed)
+}
+
+pub fn note_ui_stall_ms(elapsed_ms: i64) {
+    if elapsed_ms > 0 {
+        UI_STALL_MS.fetch_max(elapsed_ms, Ordering::Relaxed);
+    }
+}
+
+pub fn take_ui_stall_ms() -> i64 {
+    UI_STALL_MS.swap(0, Ordering::AcqRel)
 }
 
 pub fn low_ram_budget_active() -> bool {
@@ -836,6 +905,25 @@ pub fn player_badge(username: &str) -> Option<PlayerBadge> {
 
 static PLAYER_POS_JSON: Mutex<String> = Mutex::new(String::new());
 
+// Lock-free position snapshot read by the Android map overlay (`nativeReadMapSnapshot`).
+// [x*1000, y*1000, z*1000, (dimension << 32) | (yaw_tenths as u32)].
+static MAP_X_MILLI: AtomicI64 = AtomicI64::new(0);
+static MAP_Y_MILLI: AtomicI64 = AtomicI64::new(0);
+static MAP_Z_MILLI: AtomicI64 = AtomicI64::new(0);
+static MAP_YAW_DIM: AtomicI64 = AtomicI64::new(0);
+static MAP_VALID: AtomicBool = AtomicBool::new(false);
+
+fn dimension_code(dimension: &str) -> i64 {
+    let lower = dimension.to_ascii_lowercase();
+    if lower.contains("nether") {
+        1
+    } else if lower.contains("end") {
+        2
+    } else {
+        0
+    }
+}
+
 pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
     let json = format!(
         "{{\"x\":{x:.2},\"y\":{y:.2},\"z\":{z:.2},\"yaw\":{yaw:.1},\"dimension\":\"{}\"}}",
@@ -844,6 +932,27 @@ pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
     if let Ok(mut g) = PLAYER_POS_JSON.lock() {
         *g = json;
     }
+    MAP_X_MILLI.store((x * 1000.0).round() as i64, Ordering::Relaxed);
+    MAP_Y_MILLI.store((y * 1000.0).round() as i64, Ordering::Relaxed);
+    MAP_Z_MILLI.store((z * 1000.0).round() as i64, Ordering::Relaxed);
+    let yaw_tenths = (yaw * 10.0).round() as i32;
+    let packed = (dimension_code(dimension) << 32) | i64::from(yaw_tenths as u32);
+    MAP_YAW_DIM.store(packed, Ordering::Relaxed);
+    MAP_VALID.store(true, Ordering::Release);
+}
+
+/// Lock-free snapshot for `nativeReadMapSnapshot(long[])`: returns `None` until
+/// the game publishes a position, else the 4 packed longs described above.
+pub fn map_snapshot() -> Option<[i64; 4]> {
+    if !MAP_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    Some([
+        MAP_X_MILLI.load(Ordering::Relaxed),
+        MAP_Y_MILLI.load(Ordering::Relaxed),
+        MAP_Z_MILLI.load(Ordering::Relaxed),
+        MAP_YAW_DIM.load(Ordering::Relaxed),
+    ])
 }
 
 pub fn player_pos_json() -> String {
@@ -1241,5 +1350,42 @@ mod tests {
         assert_eq!(leave.kind, "leave");
         assert_eq!(leave.session_id, join.session_id);
         assert!(take_playtime_event().is_none());
+    }
+
+    #[test]
+    fn map_snapshot_packs_position_yaw_and_dimension() {
+        set_player_pos(123.456, 64.0, -78.9, 90.0, "minecraft:the_nether");
+        let snap = map_snapshot().expect("snapshot after set_player_pos");
+        assert_eq!(snap[0], 123_456);
+        assert_eq!(snap[1], 64_000);
+        assert_eq!(snap[2], -78_900);
+        let yaw_tenths = (snap[3] & 0xffff_ffff) as i32;
+        assert_eq!(yaw_tenths, 900);
+        assert_eq!(snap[3] >> 32, 1, "nether dimension code");
+        set_player_pos(0.0, 0.0, 0.0, -45.0, "Overworld");
+        let snap = map_snapshot().expect("overworld snapshot");
+        assert_eq!((snap[3] & 0xffff_ffff) as i32, -450);
+        assert_eq!(snap[3] >> 32, 0);
+    }
+
+    #[test]
+    fn thermal_status_and_ui_stall_atomics_clamp_and_drain() {
+        set_thermal_status(3);
+        assert_eq!(thermal_status(), 3);
+        set_thermal_status(99);
+        assert_eq!(thermal_status(), 6);
+        let _ = take_ui_stall_ms();
+        note_ui_stall_ms(250);
+        note_ui_stall_ms(120);
+        assert_eq!(take_ui_stall_ms(), 250);
+        assert_eq!(take_ui_stall_ms(), 0, "stall value drains on read");
+    }
+
+    #[test]
+    fn phase4_flags_summary_has_all_seven_flags() {
+        let summary = phase4_flags_summary();
+        for key in ["UI=", "TGT=", "PKT=", "GRD=", "RTH=", "GOV=", "PIPE="] {
+            assert!(summary.contains(key), "missing {key} in {summary}");
+        }
     }
 }
