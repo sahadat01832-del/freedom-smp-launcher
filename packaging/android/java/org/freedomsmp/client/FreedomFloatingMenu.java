@@ -243,6 +243,12 @@ public final class FreedomFloatingMenu {
     private WindowManager wm;
     private WindowManager.LayoutParams orbParams;
     private boolean orbAttached = false;
+    private final Runnable orbDragApply = new Runnable() {
+        @Override public void run() {
+            if (orbParams == null || orbContainer == null || wm == null) return;
+            try { wm.updateViewLayout(orbContainer, orbParams); } catch (Throwable ignored) {}
+        }
+    };
 
     // Draggable 46dp Orb window
     private FrameLayout orbContainer;
@@ -607,12 +613,31 @@ public final class FreedomFloatingMenu {
     }
 
     private void detachOrbWindow() {
+        // Phase 4: hide the already-attached view instead of remove/add churn.
+        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)
+                && orbAttached && orbContainer != null) {
+            orbContainer.setVisibility(View.GONE);
+            return;
+        }
+        hardDetachOrbWindow();
+    }
+
+    private void hardDetachOrbWindow() {
         if (orbAttached && orbContainer != null && wm != null) {
             try {
                 wm.removeViewImmediate(orbContainer);
             } catch (Throwable ignored) {}
         }
         orbAttached = false;
+    }
+
+    private void hardDetachPanelWindow() {
+        if (panelAttached && panelScrim != null && wm != null) {
+            try {
+                wm.removeViewImmediate(panelScrim);
+            } catch (Throwable ignored) {}
+        }
+        panelAttached = false;
     }
 
     public void onShaderReverted() {
@@ -637,6 +662,10 @@ public final class FreedomFloatingMenu {
         stopAudioLoops();
         closePanelImmediate();
         detachOrbWindow();
+        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+            hardDetachPanelWindow();
+            hardDetachOrbWindow();
+        }
         if (mapOverlay != null) mapOverlay.onPause();
     }
 
@@ -661,6 +690,10 @@ public final class FreedomFloatingMenu {
         stopAudioLoops();
         closePanelImmediate();
         detachOrbWindow();
+        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+            hardDetachPanelWindow();
+            hardDetachOrbWindow();
+        }
         if (mapOverlay != null) mapOverlay.onDestroy();
         final NativeVoiceEngine eng = voice;
         voice = null;
@@ -975,6 +1008,7 @@ public final class FreedomFloatingMenu {
                 }
             }
         }, "freedom-voice-mic");
+        micThread.setDaemon(true);
         micThread.start();
 
         playThread = new Thread(new Runnable() {
@@ -1017,6 +1051,7 @@ public final class FreedomFloatingMenu {
                 }
             }
         }, "freedom-voice-play");
+        playThread.setDaemon(true);
         playThread.start();
     }
 
@@ -1029,8 +1064,12 @@ public final class FreedomFloatingMenu {
         playThread = null;
         if (mt != null) mt.interrupt();
         if (pt != null) pt.interrupt();
-        try { if (mt != null && mt != Thread.currentThread()) mt.join(250L); } catch (Throwable ignored) {}
-        try { if (pt != null && pt != Thread.currentThread()) pt.join(250L); } catch (Throwable ignored) {}
+        // Phase 4: non-blocking audio stop. Interrupt only; the daemon threads
+        // exit on their own instead of blocking the main thread for 500 ms.
+        if (!dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
+            try { if (mt != null && mt != Thread.currentThread()) mt.join(250L); } catch (Throwable ignored) {}
+            try { if (pt != null && pt != Thread.currentThread()) pt.join(250L); } catch (Throwable ignored) {}
+        }
     }
 
     private void buildOrbView() {
@@ -1102,7 +1141,8 @@ public final class FreedomFloatingMenu {
                                 DisplayMetrics dm = activity.getResources().getDisplayMetrics();
                                 orbParams.x = Math.max(0, Math.min(dm.widthPixels - dp(50), Math.round(startX + dx)));
                                 orbParams.y = Math.max(dp(8), Math.min(dm.heightPixels - dp(58), Math.round(startY + dy)));
-                                try { wm.updateViewLayout(orbContainer, orbParams); } catch (Throwable ignored) {}
+                                ui.removeCallbacks(orbDragApply);
+                                ui.post(orbDragApply);
                             }
                         }
                         return true;
@@ -1463,6 +1503,8 @@ public final class FreedomFloatingMenu {
             if (!panelAttached) {
                 wm.addView(panelScrim, panelParams);
                 panelAttached = true;
+            } else {
+                panelScrim.setVisibility(View.VISIBLE);
             }
             panelOpen = true;
             lastTabRenderSig = "";
@@ -1504,6 +1546,13 @@ public final class FreedomFloatingMenu {
     private void closePanelImmediate() {
         panelOpen = false;
         panelFocusable = false;
+        // Phase 4: keep the one attached overlay and hide it (no WindowManager
+        // remove/add transaction on every panel toggle).
+        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)
+                && panelAttached && panelScrim != null) {
+            panelScrim.setVisibility(View.GONE);
+            return;
+        }
         if (panelAttached && panelScrim != null && wm != null) {
             try {
                 wm.removeViewImmediate(panelScrim);
