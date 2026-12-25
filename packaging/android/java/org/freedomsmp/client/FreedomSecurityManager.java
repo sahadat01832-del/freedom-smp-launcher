@@ -57,6 +57,15 @@ public final class FreedomSecurityManager {
     private static final int READ_TIMEOUT_MS = 5000;
 
     private static final AtomicBoolean sPeriodicStarted = new AtomicBoolean(false);
+    private static final java.util.concurrent.ScheduledExecutorService sPlaytimeExec =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(new java.util.concurrent.ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "freedom-playtime-udp");
+                    t.setPriority(Thread.MIN_PRIORITY);
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
     private static volatile String sCachedDeviceHash = "";
     private static volatile String sCachedCertSha256 = "";
     private static volatile String sCachedDexSha256 = "";
@@ -359,6 +368,52 @@ public final class FreedomSecurityManager {
                     sp.edit().remove(KEY_PENDING_ACTIVITY).apply();
                 }
             }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Lightweight per-server playtime telemetry (join / 60s heartbeat / leave)
+     * over a single dedicated low-priority daemon thread (OP_PLAYTIME = 0x06).
+     */
+    public static void sendPlaytimeEventAsync(
+            final Context ctx,
+            final String eventKind,
+            final String username,
+            final String mode,
+            final String serverAddress,
+            final String sessionId,
+            final int elapsedSecs) {
+        if (ctx == null || eventKind == null || eventKind.isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        try {
+            sPlaytimeExec.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        JSONObject payload = new JSONObject();
+                        payload.put("event", eventKind);
+                        payload.put("username", username != null ? username : "");
+                        payload.put("device_hash", computeDeviceHash(appCtx));
+                        payload.put("device_model", deviceModelName());
+                        payload.put("launcher_version", BuildConfig.VERSION_NAME);
+                        payload.put("version_code", BuildConfig.VERSION_CODE);
+                        payload.put("mode", mode != null && !mode.isEmpty() ? mode : "mp");
+                        payload.put("server_address", serverAddress != null && !serverAddress.isEmpty() ? serverAddress : "Singleplayer");
+                        payload.put("server_name", serverAddress != null && !serverAddress.isEmpty() ? serverAddress : "Singleplayer");
+                        payload.put("session_id", sessionId != null ? sessionId : "");
+                        payload.put("elapsed_secs", Math.max(0, elapsedSecs));
+                        payload.put("timestamp", System.currentTimeMillis() / 1000L);
+
+                        String apiBase = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                                .getString(KEY_SECURITY_API_URL, DEFAULT_SECURITY_API_URL);
+                        if (apiBase == null || apiBase.trim().isEmpty()) apiBase = DEFAULT_SECURITY_API_URL;
+                        sendSecurityRequest(
+                                apiBase,
+                                FreedomSecurityUdpClient.OP_PLAYTIME,
+                                "/api/security/playtime",
+                                payload);
+                    } catch (Throwable ignored) {}
+                }
+            });
         } catch (Throwable ignored) {}
     }
 

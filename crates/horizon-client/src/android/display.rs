@@ -49,8 +49,10 @@ impl RenderScale {
 static REQUESTED_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
 #[cfg(target_os = "android")]
-pub fn set_scale(scale: RenderScale) {
-    REQUESTED_SCALE.store(scale.percent(), std::sync::atomic::Ordering::Relaxed);
+pub fn set_scale(_scale: RenderScale) {
+    // Freedom SMP scales the 3D world exclusively via wgpu offscreen WorldPost
+    // (never double-scaled with native set_render_size and never SurfaceHolder.setFixedSize).
+    REQUESTED_SCALE.store(100, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(target_os = "android")]

@@ -21,6 +21,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private int freedomPreset = 1;
     private String freedomUsername = "";
     private boolean insetsListenerAttached;
+    private final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private volatile boolean bootMarked = false;
+    private volatile boolean sessionHealthyMarked = false;
     private Runnable pendingFullscreenSync;
 
 
@@ -247,29 +250,17 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     @Override public void onSetRenderScale(int scalePct) {
                         int cleanScale = org.freedomsmp.client.FreedomGraphicsProbe
                                 .saveRenderScalePref(HorizonActivity.this, scalePct);
-                        try {
-                            android.system.Os.setenv(
-                                    "FREEDOM_DEFAULT_RENDER_SCALE", String.valueOf(cleanScale), true);
-                        } catch (Throwable ignored) {}
                         try { nativeSetRenderScale(cleanScale); } catch (Throwable ignored) {}
                     }
                     @Override public void onSetDisplayHz(int hz) {
                         int cleanHz = org.freedomsmp.client.FreedomGraphicsProbe
                                 .saveDisplayHzPref(HorizonActivity.this, hz);
-                        try {
-                            android.system.Os.setenv(
-                                    "FREEDOM_DISPLAY_HZ", String.valueOf(cleanHz), true);
-                        } catch (Throwable ignored) {}
                         applyHighRefreshRate(HorizonActivity.this, cleanHz);
                         try { nativeSetDisplayHz(cleanHz); } catch (Throwable ignored) {}
                     }
                     @Override public void onSetRenderDistance(int chunks) {
                         int cleanChunks = org.freedomsmp.client.FreedomGraphicsProbe
                                 .saveRenderDistancePref(HorizonActivity.this, chunks);
-                        try {
-                            android.system.Os.setenv(
-                                    "FREEDOM_RENDER_DISTANCE", String.valueOf(cleanChunks), true);
-                        } catch (Throwable ignored) {}
                         try { nativeSetRenderDistance(cleanChunks); } catch (Throwable ignored) {}
                     }
                     @Override public String getLiveDiagInfo() {
@@ -402,9 +393,13 @@ public final class HorizonActivity extends android.app.NativeActivity {
         // A genuine exit kills the process so every launch starts with fresh
         // native memory, no leaked Vulkan swapchain and no stale worker threads.
         // Rotation/config changes and recents-backgrounding keep the process.
+        if (pendingFullscreenSync != null) {
+            mainHandler.removeCallbacks(pendingFullscreenSync);
+            pendingFullscreenSync = null;
+        }
         if (isFinishing() && !isChangingConfigurations()) {
             final int pid = android.os.Process.myPid();
-            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            mainHandler.postDelayed(new Runnable() {
                 @Override public void run() {
                     android.os.Process.killProcess(pid);
                     Runtime.getRuntime().exit(0);
@@ -489,8 +484,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     /** Debounced (250 ms) re-apply after rotation/insets; never resizes the surface. */
     private void scheduleFullscreenSync() {
-        android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
-        if (pendingFullscreenSync != null) handler.removeCallbacks(pendingFullscreenSync);
+        if (pendingFullscreenSync != null) mainHandler.removeCallbacks(pendingFullscreenSync);
         pendingFullscreenSync = new Runnable() {
             @Override public void run() {
                 pendingFullscreenSync = null;
@@ -500,7 +494,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(HorizonActivity.this));
             }
         };
-        handler.postDelayed(pendingFullscreenSync, 250L);
+        mainHandler.postDelayed(pendingFullscreenSync, 250L);
     }
 
     @Override public void onTrimMemory(int level) {
@@ -525,14 +519,16 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     public void onNativeFrameRendered(int frameNum) {
-        if (frameNum >= 10) {
+        if (frameNum >= 10 && !bootMarked) {
+            bootMarked = true;
             org.freedomsmp.client.FreedomGraphicsProbe.markBootSucceeded(this);
             // Only the pending (crash-guard) marker is cleared once the boot
             // is proven healthy; the saved active shader pref intentionally
             // stays, so the shader is restored on the next relaunch.
             org.freedomsmp.client.FreedomGraphicsProbe.clearShaderPending(this);
         }
-        if (frameNum >= 60) {
+        if (frameNum >= 60 && !sessionHealthyMarked) {
+            sessionHealthyMarked = true;
             org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
         }
     }
@@ -573,16 +569,33 @@ public final class HorizonActivity extends android.app.NativeActivity {
         });
     }
 
-    public void onFreedomVoiceAuth(String username, String code, String host, int port) {
-        if (freedomMenu != null) {
-            freedomMenu.onAutoVoiceAuth(username, code, host, port);
-        }
+    public void onFreedomVoiceAuth(final String username, final String code, final String host, final int port) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing() && !isDestroyed() && freedomMenu != null) {
+                    freedomMenu.onAutoVoiceAuth(username, code, host, port);
+                }
+            }
+        });
     }
 
-    public void onFreedomServerJoined(String username) {
-        if (freedomMenu != null) {
-            freedomMenu.onServerJoined(username);
-        }
+    public void onFreedomServerJoined(final String username) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing() && !isDestroyed() && freedomMenu != null) {
+                    freedomMenu.onServerJoined(username);
+                }
+            }
+        });
+    }
+
+    public void onFreedomPlaytimeEvent(
+            String kind, String username, String mode, String serverAddr, String sessionId, int elapsedSecs) {
+        String activeUser = username != null ? username.trim() : "";
+        if (activeUser.isEmpty()) activeUser = freedomUsername != null ? freedomUsername.trim() : "";
+        if (activeUser.isEmpty()) activeUser = resolveFreedomUsername(null);
+        org.freedomsmp.client.FreedomSecurityManager.sendPlaytimeEventAsync(
+                this, kind, activeUser, mode, serverAddr, sessionId, elapsedSecs);
     }
 
     public void onFreedomServerActivity(String username, String serverName, String serverAddress) {
@@ -688,14 +701,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
         NativeMods.started(this);
         askModPermissions();
         try {
-            boolean pbOn = org.freedomsmp.client.FreedomFloatingMenu.isPerfBoostEnabledPref(this);
-            int pbFlags = org.freedomsmp.client.FreedomFloatingMenu.getPerfBoostFlagsPref(this);
-            nativeSetPerformanceBoost(pbOn, pbFlags);
             boolean tunerOn = org.freedomsmp.client.FreedomFloatingMenu.isAutoFpsTunerEnabledPref(this);
             nativeSetAutoFpsTuner(tunerOn);
-            nativeSetDisplayHz(org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
-            nativeSetRenderDistance(
-                    org.freedomsmp.client.FreedomGraphicsProbe.getRenderDistancePref(this));
         } catch (Throwable ignored) {}
     }
 

@@ -10602,22 +10602,47 @@ impl Game<'_> {
                     p.z + (q.z - p.z) * a,
                 )
             };
+            // Distance-cull shadow casters before expensive collision-shape lookups
+            // (massive FPS win in PvP & crowded bases on Mali-G52 / Adreno 610).
+            let max_shadow_dist = if horizon_client::freedom_bridge::safe_mode_active()
+                || horizon_client::freedom_bridge::low_ram_budget_active()
+            {
+                16.0
+            } else {
+                32.0
+            };
+            let max_shadow_d2 = max_shadow_dist * max_shadow_dist;
+            let in_shadow_range = |pos: glam::DVec3| -> bool {
+                let dx = pos.x - camera.x;
+                let dy = pos.y - camera.y;
+                let dz = pos.z - camera.z;
+                (dx * dx + dy * dy + dz * dz) <= max_shadow_d2
+            };
             let mut casters: Vec<(glam::DVec3, f32, f32)> =
-                horizon_client::shadows::mob_casters(&self.mobs, a).collect();
+                horizon_client::shadows::mob_casters(&self.mobs, a)
+                    .filter(|(pos, _, _)| in_shadow_range(*pos))
+                    .collect();
             let item = horizon_client::shadows::shadow_params("minecraft:item");
             casters.extend(
                 self.dropped
                     .iter()
-                    .map(|i| (lerp(i.previous, i.position), item.0, item.1)),
+                    .map(|i| (lerp(i.previous, i.position), item.0, item.1))
+                    .filter(|(pos, _, _)| in_shadow_range(*pos)),
             );
             let orb = horizon_client::shadows::shadow_params("minecraft:experience_orb");
             casters.extend(
                 self.orbs
                     .iter()
-                    .map(|o| (lerp(o.previous, o.position), orb.0, orb.1)),
+                    .map(|o| (lerp(o.previous, o.position), orb.0, orb.1))
+                    .filter(|(pos, _, _)| in_shadow_range(*pos)),
             );
             // Text, block and item displays (DisplayRenderer's shadow radius).
-            casters.extend(self.text_displays.values().filter_map(|d| d.shadow(a)));
+            casters.extend(
+                self.text_displays
+                    .values()
+                    .filter_map(|d| d.shadow(a))
+                    .filter(|(pos, _, _)| in_shadow_range(*pos)),
+            );
             for (pos, radius, strength) in casters {
                 horizon_client::shadows::shadow(
                     &self.world,
@@ -11845,6 +11870,9 @@ impl Game<'_> {
         self.streaming.sky_light = dim != Dim::Nether;
         self.streaming.nether_shading = dim == Dim::Nether;
         self.load_world_state();
+        if self.integrated.is_none() {
+            horizon_client::freedom_bridge::push_playtime_join("", true, "Singleplayer");
+        }
         Ok(())
     }
     /// Streaming and region storage for one dimension of a world.
@@ -12147,6 +12175,7 @@ impl Game<'_> {
             self.world_icon = None;
             return self.leave_server(None);
         }
+        horizon_client::freedom_bridge::push_playtime_leave();
         self.potions = Default::default();
         // The save screen has finished every write before releasing storage.
         self.session_lock = None;
@@ -18318,26 +18347,19 @@ impl Game<'_> {
                                 && self.screen == Screen::Playing
                                 && self.player.is_some()
                                 && !self.singleplayer_paused();
-                            // Respect the picked refresh rate (90/120 Hz, or
-                            // Auto/Uncapped = 0) even on budget devices: a
-                            // 60 FPS cap only stands when nothing higher or
-                            // Auto was explicitly selected.
-                            if in_3d_gameplay && self.settings.max_fps == 60 {
-                                match horizon_client::freedom_bridge::preferred_display_hz() {
-                                    Some(0) => self.settings.max_fps = 260,
-                                    Some(hz) if hz >= 90 => {
-                                        self.settings.max_fps = (hz as u32).min(260)
-                                    }
-                                    _ => {}
-                                }
+                            if in_3d_gameplay {
+                                horizon_client::freedom_bridge::tick_playtime_heartbeat();
                             }
-                            freedom_auto_fps_tuner_tick(
+                            let tuner_changed = freedom_auto_fps_tuner_tick(
                                 in_3d_gameplay,
                                 horizon_client::freedom_bridge::is_auto_fps_tuner_enabled(),
                                 self.fps,
                                 &mut self.settings,
                                 self.renderer.as_mut(),
                             );
+                            if tuner_changed {
+                                self.apply_settings();
+                            }
                         }
                         if self.options.frames.is_some_and(|f| self.frames >= f)
                             || self
@@ -18365,6 +18387,9 @@ impl Game<'_> {
     }
     /// The loop ended: close the pads' output, save the world, write the perf report.
     pub(super) fn shut_down(&mut self) {
+        horizon_client::freedom_bridge::push_playtime_leave();
+        #[cfg(target_os = "android")]
+        crate::android::freedom_tick_callbacks();
         self.pad_close_output();
         if let Err(e) = self.save_for_exit() {
             log::warn!("Horizon: failed to save the world on exit: {e}");
@@ -22296,6 +22321,7 @@ impl Game<'_> {
                 }
             }
         });
+        let mut dirty_settings = false;
         if let Some(preset) = horizon_client::freedom_bridge::take_pending_preset() {
             let cleared_shader = preset == horizon_client::freedom_bridge::PRESET_VANILLA;
             let scale = horizon_client::freedom_bridge::apply_graphics_preset(
@@ -22304,6 +22330,8 @@ impl Game<'_> {
             )
             .unwrap_or(self.settings.horizon.resolution_scale);
             if cleared_shader {
+                // Drain any seeded shader so PRESET_VANILLA is never immediately overridden.
+                let _ = horizon_client::freedom_bridge::take_pending_shader_pack();
                 self.native_shaders.picked.clear();
                 horizon_client::freedom_bridge::set_shader_runtime_status("OFF (Vanilla)");
             }
@@ -22336,7 +22364,7 @@ impl Game<'_> {
                 self.settings.render_distance,
                 self.settings.max_fps,
             );
-            let _ = self.settings.save(&Self::options_path());
+            dirty_settings = true;
         }
         if let Some(shader_name) = horizon_client::freedom_bridge::take_pending_shader_pack() {
             let trimmed = shader_name.trim().to_string();
@@ -22361,7 +22389,7 @@ impl Game<'_> {
                 }
                 self.native_shaders = native_shaders::NativeShaders::picking(&trimmed);
             }
-            let _ = self.settings.save(&Self::options_path());
+            dirty_settings = true;
         }
         if self.screen == Screen::Playing
             && self.player.is_some()
@@ -22377,9 +22405,9 @@ impl Game<'_> {
             let upload_throttle = enabled
                 && (flags & horizon_client::freedom_bridge::PERF_FLAG_UPLOAD_THROTTLE) != 0;
 
-            // Pillar 1: Keep CPU VisGraph BFS cave culling ON by default in ALL modes.
+            // Pillar 1: Keep CPU VisGraph BFS cave culling and entity culling ON by default.
             self.settings.horizon.cave_culling = if enabled { cave } else { true };
-            self.settings.horizon.entity_culling = leaf_entity;
+            self.settings.horizon.entity_culling = true;
             if enabled && leaf_entity {
                 self.settings.cutout_leaves = false;
                 self.settings.entity_shadows = false;
@@ -22419,7 +22447,7 @@ impl Game<'_> {
             }
             // Sync streaming/remesh for any lighting/leaf changes above.
             self.apply_settings();
-            let _ = self.settings.save(&Self::options_path());
+            dirty_settings = true;
         }
         if let Some(fps_on) = horizon_client::freedom_bridge::take_pending_fps_overlay() {
             self.settings.horizon.overlay = if fps_on {
@@ -22435,7 +22463,7 @@ impl Game<'_> {
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_present_mode(true, horizon_client::graphics::PresentMode::Fifo);
             }
-            let _ = self.settings.save(&Self::options_path());
+            dirty_settings = true;
         }
         if let Some(scale_pct) = horizon_client::freedom_bridge::take_pending_render_scale() {
             let clamped = scale_pct.clamp(50, 100);
@@ -22450,7 +22478,7 @@ impl Game<'_> {
                     renderer,
                 );
             }
-            let _ = self.settings.save(&Self::options_path());
+            dirty_settings = true;
         }
         if let Some(render_distance) = horizon_client::freedom_bridge::take_pending_render_distance()
         {
@@ -22459,7 +22487,7 @@ impl Game<'_> {
                 self.settings.render_distance = clamped;
                 // Sync streaming radius live so chunks load/unload now.
                 self.apply_settings();
-                let _ = self.settings.save(&Self::options_path());
+                dirty_settings = true;
             }
         }
         if let Some(hz) = horizon_client::freedom_bridge::take_pending_display_hz() {
@@ -22482,8 +22510,11 @@ impl Game<'_> {
                 renderer.set_present_mode(true, horizon_client::graphics::PresentMode::Fifo);
             }
             if changed {
-                let _ = self.settings.save(&Self::options_path());
+                dirty_settings = true;
             }
+        }
+        if dirty_settings {
+            let _ = self.settings.save(&Self::options_path());
         }
 
         // Strict Safe Mode + low-RAM chunk cap & out-of-range GPU/RAM eviction on <= 6 GB / budget devices
@@ -22592,7 +22623,7 @@ fn freedom_auto_fps_tuner_tick(
     instant_fps: f32,
     settings: &mut Settings,
     _renderer: Option<&mut Renderer>,
-) {
+) -> bool {
     static STATE: std::sync::OnceLock<std::sync::Mutex<FreedomAutoFpsState>> =
         std::sync::OnceLock::new();
     let lock = STATE.get_or_init(|| {
@@ -22606,7 +22637,7 @@ fn freedom_auto_fps_tuner_tick(
         })
     });
     let Ok(mut st) = lock.lock() else {
-        return;
+        return false;
     };
 
     if instant_fps > 0.5 {
@@ -22618,17 +22649,17 @@ fn freedom_auto_fps_tuner_tick(
         > horizon_client::freedom_bridge::PRESET_MEDIUM
     {
         st.reset();
-        return;
+        return false;
     }
     if !in_3d_gameplay || !enabled || instant_fps <= 1.0 {
         st.reset();
-        return;
+        return false;
     }
 
     let now = Instant::now();
     let entered = *st.world_entered_at.get_or_insert(now);
     if now.duration_since(entered) < Duration::from_secs(5) {
-        return;
+        return false;
     }
 
     st.ema_fps = if st.ema_fps <= 0.0 {
@@ -22637,6 +22668,7 @@ fn freedom_auto_fps_tuner_tick(
         st.ema_fps * 0.60 + instant_fps * 0.40
     };
 
+    let mut changed_rd = false;
     if st.ema_fps < 50.0 {
         st.high_fps_secs = 0;
         st.low_fps_secs = st.low_fps_secs.saturating_add(1);
@@ -22644,6 +22676,7 @@ fn freedom_auto_fps_tuner_tick(
             if settings.render_distance > 4 {
                 st.base_render_distance.get_or_insert(settings.render_distance);
                 settings.render_distance = settings.render_distance.saturating_sub(1).max(4);
+                changed_rd = true;
             } else if settings.entity_distance > 0.50 {
                 st.base_entity_distance.get_or_insert(settings.entity_distance);
                 settings.entity_distance = (settings.entity_distance - 0.25).max(0.50);
@@ -22667,6 +22700,7 @@ fn freedom_auto_fps_tuner_tick(
             } else if let Some(base_rd) = st.base_render_distance {
                 if settings.render_distance < base_rd {
                     settings.render_distance = (settings.render_distance + 1).min(base_rd);
+                    changed_rd = true;
                 }
                 if settings.render_distance >= base_rd {
                     st.base_render_distance = None;
@@ -22678,10 +22712,11 @@ fn freedom_auto_fps_tuner_tick(
         st.low_fps_secs = 0;
         st.high_fps_secs = 0;
     }
+    changed_rd
 }
 
-/// On Android, keep `world_post.scale == 1.0` for `<= 100%` scale so `world_post.target`
-/// stays `None` (ZERO offscreen copy and ZERO SurfaceHolder.setFixedSize swapchain thrash).
+/// Applies offscreen wgpu `WorldPost` resolution scaling (50%..200%).
+/// NEVER calls `SurfaceHolder.setFixedSize()` and never double-scales with `display::set_scale`.
 pub(crate) fn freedom_apply_resolution_scale(
     scale_pct: u32,
     fxaa: bool,

@@ -1084,6 +1084,7 @@ impl Game<'_> {
         if let Some(mut r) = self.remote.take() {
             r.session.disconnect();
         }
+        horizon_client::freedom_bridge::push_playtime_leave();
         super::lan::forget_sync_data();
         self.gui.atlas.object_skins.clear();
         self.server_packs_disconnect();
@@ -1802,6 +1803,11 @@ impl Game<'_> {
                         horizon_client::freedom_bridge::push_server_joined(&active_name);
                         let srv_addr = r.session.address.clone();
                         horizon_client::freedom_bridge::push_server_activity(&active_name, &srv_addr, &srv_addr);
+                        horizon_client::freedom_bridge::push_playtime_join(
+                            &active_name,
+                            self.integrated.is_some(),
+                            &srv_addr,
+                        );
                         // LevelLoadingScreen's line: no player name.
                         r.status = horizon_client::lang::get_or(
                             "multiplayer.downloadingTerrain",

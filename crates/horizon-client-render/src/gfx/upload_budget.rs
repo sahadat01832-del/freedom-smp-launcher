@@ -30,7 +30,11 @@ impl UploadBudget {
         frame_dt: Duration,
         interactive: bool,
     ) -> Self {
-        let mut budget = Self::with_wait(count_limit, byte_limit, mobile, wait);
+        let mut budget = if mobile {
+            Self::new(count_limit, byte_limit, true)
+        } else {
+            Self::with_wait(count_limit, byte_limit, false, wait)
+        };
         if mobile {
             let max_upload = if crate::android_runtime::gpu_batching() {
                 4 << 20

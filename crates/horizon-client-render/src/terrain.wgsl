@@ -459,6 +459,7 @@ fn freedom_apply_aerial_fog(rgb: vec3<f32>, in: TerrainOut, style: u32) -> vec3<
     // Smoothstep-shaped aerial perspective (one multiply chain, no pow):
     // near terrain stays clear, distance melts in progressively.
     let fs = f * f * (3.0 - 2.0 * f);
+    if fs <= 0.001 { return rgb; }
     let fog_tint = mix(globals.fog_color.rgb, globals.sky_color.rgb, select(0.28, 0.48, style == 2u));
     // Horizon band: a fragment seen looking nearly level (its direction to
     // the camera is near-horizontal) fades toward sky colour instead of fog
@@ -471,8 +472,7 @@ fn freedom_apply_aerial_fog(rgb: vec3<f32>, in: TerrainOut, style: u32) -> vec3<
     // The warm horizon tint stays on the sun's side: compare the horizontal
     // camera-to-fragment azimuth with the sun azimuth, squared to keep it
     // concentrated near the sun without a hard edge.
-    let sun_dir = select(vec3(0.0, 1.0, 0.0), normalize(globals.sun.xyz),
-        dot(globals.sun.xyz, globals.sun.xyz) > 1e-8);
+    let sun_dir = globals.sun.xyz;
     let fwd_xz = -to_cam.xz;
     let sun_face = clamp(dot(fwd_xz, sun_dir.xz)
         / (max(length(fwd_xz), 1e-4) * max(length(sun_dir.xz), 1e-4)) * 0.5 + 0.5, 0.0, 1.0);
@@ -513,7 +513,7 @@ fn freedom_dynamic_glow(pos: vec3<f32>, dist: f32) -> f32 {
 fn freedom_shade_terrain(in: TerrainOut, texel: vec4<f32>, base_rgb: vec3<f32>, style: u32) -> vec3<f32> {
     let raw_n = cross(dpdx(in.world_pos), dpdy(in.world_pos));
     let n = select(vec3(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
-    let sun_dir = select(vec3(0.0, 1.0, 0.0), normalize(globals.sun.xyz), dot(globals.sun.xyz, globals.sun.xyz) > 1e-8);
+    let sun_dir = globals.sun.xyz;
     let light_dir = select(-sun_dir, sun_dir, sun_dir.y >= -0.05);
 
     let wdot = dot(n, light_dir);
@@ -583,7 +583,8 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
     }
     let raw_n = cross(dpdx(in.world_pos), dpdy(in.world_pos));
     var n = select(vec3(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-10);
-    let view_dir = normalize(-in.world_pos);
+    let view_dir = select(vec3(0.0, 1.0, 0.0), normalize(-in.world_pos),
+        dot(in.world_pos, in.world_pos) > 1e-8);
     // Animated ripple normal: two cheap crossing triangle waves (fract
     // sawtooths folded by abs, so still no trig and no pow) travel over the
     // surface and bend the fresnel/specular below into moving shimmer.
@@ -608,7 +609,7 @@ fn freedom_shade_water(in: TerrainOut, texel: vec4<f32>, base_color: vec4<f32>, 
     let body = mix(base_color.rgb, water_tint * (0.65 + 0.42 * in.light_uv.x), 0.52);
 
     // Fast squaring specular highlight (ZERO pow())
-    let sun_dir = select(vec3(0.0, 1.0, 0.0), normalize(globals.sun.xyz), dot(globals.sun.xyz, globals.sun.xyz) > 1e-8);
+    let sun_dir = globals.sun.xyz;
     let light_dir = select(-sun_dir, sun_dir, sun_dir.y >= -0.05);
     let h = normalize(light_dir + view_dir);
     let s = max(dot(n, h), 0.0);

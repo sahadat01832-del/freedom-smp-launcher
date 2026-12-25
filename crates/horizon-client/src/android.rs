@@ -401,6 +401,32 @@ pub fn freedom_tick_callbacks() {
             Ok(())
         });
     }
+    for _ in 0..4 {
+        let Some(ev) = horizon_client::freedom_bridge::take_playtime_event() else {
+            break;
+        };
+        let _ = crate::platform::with_context(|env, activity| {
+            let jk = env.new_string(ev.kind)?;
+            let ju = env.new_string(&ev.username)?;
+            let jm = env.new_string(ev.mode)?;
+            let ja = env.new_string(&ev.server_address)?;
+            let js = env.new_string(&ev.session_id)?;
+            env.call_method(
+                activity,
+                "onFreedomPlaytimeEvent",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V",
+                &[
+                    (&jk).into(),
+                    (&ju).into(),
+                    (&jm).into(),
+                    (&ja).into(),
+                    (&js).into(),
+                    jni::objects::JValue::Int(ev.elapsed_secs as i32),
+                ],
+            )?;
+            Ok(())
+        });
+    }
     if let Some(user) = horizon_client::freedom_bridge::take_server_joined() {
         let _ = crate::platform::with_context(|env, activity| {
             let u = env.new_string(&user)?;

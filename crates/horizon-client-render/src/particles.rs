@@ -1087,8 +1087,10 @@ pub struct ParticleEngine {
     /// and cobweb models, resolved for the ground), one per model layer.
     pub item_sprites: HashMap<ParticleType, Vec<String>>,
 }
-/// `ParticleGroup.MAX_PARTICLES` (per render group; one group here).
-const MAX_PARTICLES: usize = 16384;
+/// `ParticleGroup.MAX_PARTICLES` (per render group; tightened on Android for PvP/base FPS).
+const MAX_PARTICLES: usize = if cfg!(target_os = "android") { 4096 } else { 16384 };
+const PARTICLE_SOFT_CAP: usize = (MAX_PARTICLES * 3) / 4;
+const PARTICLE_SOFT_SPAN: f32 = (MAX_PARTICLES - PARTICLE_SOFT_CAP) as f32;
 /// `ParticleLimit.SPORE_BLOSSOM`, the only limited particle.
 const SPORE_BLOSSOM_LIMIT: usize = 1000;
 impl ParticleEngine {
@@ -3333,8 +3335,8 @@ impl ParticleEngine {
             if size >= MAX_PARTICLES {
                 continue;
             }
-            if size >= 12288 {
-                let free = (MAX_PARTICLES - size) as f32 / 4096.0;
+            if size >= PARTICLE_SOFT_CAP {
+                let free = (MAX_PARTICLES - size) as f32 / PARTICLE_SOFT_SPAN;
                 if self.random.next_float() >= free * free {
                     continue;
                 }

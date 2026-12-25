@@ -285,7 +285,7 @@ public final class FreedomGraphicsProbe {
                 || r.contains("mali-g8") || r.contains("immortalis")) && sdkInt >= 30;
         boolean highAdreno = r.contains("adreno") && !adrenoOld;
         boolean highXclipse = r.contains("xclipse") && !r.contains("xclipse 5");
-        if (highMali || highAdreno || highXclipse || vulkanVersion >= VULKAN_1_1) {
+        if (highMali || highAdreno || highXclipse) {
             return TIER_1_VULKAN_FAST;
         }
         return TIER_3_GLES_STANDARD;

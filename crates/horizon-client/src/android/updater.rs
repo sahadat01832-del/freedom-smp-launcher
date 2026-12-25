@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Fallback when the app version env var is not set (unit tests, desktop).
-pub const CURRENT_VERSION: &str = "1.2.1";
+pub const CURRENT_VERSION: &str = "1.2.2";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
 
 /// The installed app's version name, set from BuildConfig.VERSION_NAME by the
@@ -194,7 +194,13 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
             let res = (|| -> Result<PathBuf, String> {
                 let updates_dir = home.join("updates");
                 std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
-                let apk_path = updates_dir.join(&info.asset_name);
+                // Reject path traversal or absolute paths in release asset_name.
+                let safe_name = std::path::Path::new(&info.asset_name)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('\\'))
+                    .ok_or_else(|| "Invalid update asset filename".to_owned())?;
+                let apk_path = updates_dir.join(safe_name);
 
                 let resp = ureq::get(&url)
                     .set("User-Agent", &format!("Freedom SMP-Android/{}", current_version()))
@@ -266,7 +272,7 @@ pub fn trigger_install(apk_path: &Path) {
             let path_str = apk_path.to_string_lossy().into_owned();
             let j_path = env.new_string(&path_str)?;
             let cls = env.get_object_class(activity)?;
-            let _ = env.call_static_method(
+            env.call_static_method(
                 &cls,
                 "installApk",
                 "(Landroid/content/Context;Ljava/lang/String;)V",
@@ -274,7 +280,7 @@ pub fn trigger_install(apk_path: &Path) {
                     jni::objects::JValue::Object(activity),
                     jni::objects::JValue::Object(&j_path.into()),
                 ],
-            );
+            )?;
             Ok(())
         });
     }

@@ -1711,7 +1711,10 @@ impl Streaming {
         // jobs went stale long before a worker reached them (#3629). What
         // stays dirty is asked for again, from the current centre, as
         // capacity frees; `requeue` then has a small queue to keep close.
-        let room = (self.threads.len() * 32).saturating_sub(self.meshing.len());
+        // Bound in-flight remesh queue tighter on Android so movement does not
+        // pile up stale 3x3 region snapshots and RAM pressure on budget phones.
+        let per_worker = if cfg!(target_os = "android") { 12 } else { 32 };
+        let room = (self.threads.len() * per_worker).saturating_sub(self.meshing.len());
         nearest_first(&mut candidates, room);
         for (_, x, z, sections) in candidates {
             let Some(region) = Self::region(world, x, z) else {

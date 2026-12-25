@@ -247,7 +247,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(19)
+        .unwrap_or(20)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -294,28 +294,33 @@ pub fn live_render_scale_pct() -> u32 {
 }
 
 pub fn low_ram_budget_active() -> bool {
-    std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1")
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1"))
 }
 
 pub fn safe_mode_active() -> bool {
-    std::env::var("FREEDOM_SAFE_MODE").as_deref() == Ok("1")
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("FREEDOM_SAFE_MODE").as_deref() == Ok("1"))
 }
 
-/// Parses `FREEDOM_PERF_BOOST` (`"1:15"` or `"0:0"` or `"1"`).
+/// Parses `FREEDOM_PERF_BOOST` (`"1:15"` or `"0:0"` or `"1"`). Cached once per process.
 pub fn perf_boost_env() -> Option<(bool, i32)> {
-    let raw = std::env::var("FREEDOM_PERF_BOOST").ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some((on_str, flags_str)) = trimmed.split_once(':') {
-        let enabled = on_str.trim() == "1" || on_str.trim().eq_ignore_ascii_case("true");
-        let flags = flags_str.trim().parse::<i32>().unwrap_or(15);
-        Some((enabled, flags))
-    } else {
-        let enabled = trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
-        Some((enabled, if enabled { 15 } else { 0 }))
-    }
+    static CACHED: std::sync::OnceLock<Option<(bool, i32)>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let raw = std::env::var("FREEDOM_PERF_BOOST").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((on_str, flags_str)) = trimmed.split_once(':') {
+            let enabled = on_str.trim() == "1" || on_str.trim().eq_ignore_ascii_case("true");
+            let flags = flags_str.trim().parse::<i32>().unwrap_or(15);
+            Some((enabled, flags))
+        } else {
+            let enabled = trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
+            Some((enabled, if enabled { 15 } else { 0 }))
+        }
+    })
 }
 
 pub fn max_chunks_cap() -> Option<i32> {
@@ -596,6 +601,152 @@ pub fn push_server_activity(username: &str, server_name: &str, server_address: &
 
 pub fn take_server_activity() -> Option<(String, String, String)> {
     SERVER_ACTIVITY.lock().ok().and_then(|mut g| g.take())
+}
+
+// ===== Per-Server Playtime Telemetry (join / 60s heartbeat / leave) =====
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaytimeEvent {
+    pub kind: &'static str, // "join" | "heartbeat" | "leave"
+    pub username: String,
+    pub mode: &'static str, // "mp" | "sp"
+    pub server_address: String,
+    pub session_id: String,
+    pub elapsed_secs: u32,
+}
+
+struct ActivePlaytimeSession {
+    username: String,
+    mode: &'static str,
+    server_address: String,
+    session_id: String,
+    started_at: std::time::Instant,
+    last_heartbeat_at: std::time::Instant,
+}
+
+static PLAYTIME_SESSION: Mutex<Option<ActivePlaytimeSession>> = Mutex::new(None);
+static PLAYTIME_EVENTS: Mutex<std::collections::VecDeque<PlaytimeEvent>> =
+    Mutex::new(std::collections::VecDeque::new());
+static PLAYTIME_SEQ: AtomicU32 = AtomicU32::new(1);
+
+fn enqueue_playtime_event(ev: PlaytimeEvent) {
+    if let Ok(mut q) = PLAYTIME_EVENTS.lock() {
+        while q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back(ev);
+    }
+}
+
+pub fn push_playtime_join(username: &str, is_singleplayer: bool, server_address: &str) {
+    let user = if username.trim().is_empty() {
+        current_username()
+    } else {
+        username.trim().to_owned()
+    };
+    if user.is_empty() {
+        return;
+    }
+    let mode = if is_singleplayer { "sp" } else { "mp" };
+    let addr = if is_singleplayer {
+        "Singleplayer".to_owned()
+    } else if server_address.trim().is_empty() {
+        "Unknown".to_owned()
+    } else {
+        server_address.trim().to_owned()
+    };
+    let now = std::time::Instant::now();
+    let seq = PLAYTIME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let session_id = format!("{unix_secs}-{seq}");
+    let mut prev_leave = None;
+    if let Ok(mut g) = PLAYTIME_SESSION.lock() {
+        if let Some(old) = g.as_ref() {
+            // Ignore duplicate join for the exact same active session/server.
+            if old.mode == mode && old.server_address == addr && old.username == user {
+                return;
+            }
+            let elapsed = now.duration_since(old.last_heartbeat_at).as_secs().min(3600) as u32;
+            prev_leave = Some(PlaytimeEvent {
+                kind: "leave",
+                username: old.username.clone(),
+                mode: old.mode,
+                server_address: old.server_address.clone(),
+                session_id: old.session_id.clone(),
+                elapsed_secs: elapsed,
+            });
+        }
+        *g = Some(ActivePlaytimeSession {
+            username: user.clone(),
+            mode,
+            server_address: addr.clone(),
+            session_id: session_id.clone(),
+            started_at: now,
+            last_heartbeat_at: now,
+        });
+    }
+    if let Some(ev) = prev_leave {
+        enqueue_playtime_event(ev);
+    }
+    enqueue_playtime_event(PlaytimeEvent {
+        kind: "join",
+        username: user,
+        mode,
+        server_address: addr,
+        session_id,
+        elapsed_secs: 0,
+    });
+}
+
+pub fn tick_playtime_heartbeat() {
+    let mut emit = None;
+    if let Ok(mut g) = PLAYTIME_SESSION.lock() {
+        if let Some(s) = g.as_mut() {
+            let now = std::time::Instant::now();
+            let delta = now.duration_since(s.last_heartbeat_at);
+            if delta >= std::time::Duration::from_secs(60) {
+                s.last_heartbeat_at = now;
+                let elapsed = delta.as_secs().min(3600) as u32;
+                let _ = s.started_at;
+                emit = Some(PlaytimeEvent {
+                    kind: "heartbeat",
+                    username: s.username.clone(),
+                    mode: s.mode,
+                    server_address: s.server_address.clone(),
+                    session_id: s.session_id.clone(),
+                    elapsed_secs: elapsed,
+                });
+            }
+        }
+    }
+    if let Some(ev) = emit {
+        enqueue_playtime_event(ev);
+    }
+}
+
+pub fn push_playtime_leave() {
+    let old = PLAYTIME_SESSION.lock().ok().and_then(|mut g| g.take());
+    if let Some(s) = old {
+        let elapsed = std::time::Instant::now()
+            .duration_since(s.last_heartbeat_at)
+            .as_secs()
+            .min(3600) as u32;
+        enqueue_playtime_event(PlaytimeEvent {
+            kind: "leave",
+            username: s.username,
+            mode: s.mode,
+            server_address: s.server_address,
+            session_id: s.session_id,
+            elapsed_secs: elapsed,
+        });
+    }
+}
+
+pub fn take_playtime_event() -> Option<PlaytimeEvent> {
+    PLAYTIME_EVENTS.lock().ok().and_then(|mut q| q.pop_front())
 }
 
 // ==================== QUALITY PRESETS (VERY LOW .. MAX + VANILLA) ====================
@@ -936,5 +1087,27 @@ mod tests {
         // Empty caller name resolves to the active launcher username, never "".
         push_server_activity("", "FreedomSMP", "play.example");
         assert_eq!(take_server_activity().map(|(u, _, _)| u), Some("Steve".to_owned()));
+    }
+
+    #[test]
+    fn playtime_join_dedup_and_leave_emit_in_order() {
+        while take_playtime_event().is_some() {}
+        push_playtime_leave();
+        while take_playtime_event().is_some() {}
+
+        push_playtime_join("Alex", false, "play.freedom.gg:25565");
+        // Duplicate join for the same active session should not emit twice.
+        push_playtime_join("Alex", false, "play.freedom.gg:25565");
+        let join = take_playtime_event().expect("join event");
+        assert_eq!(join.kind, "join");
+        assert_eq!(join.mode, "mp");
+        assert_eq!(join.username, "Alex");
+        assert!(take_playtime_event().is_none());
+
+        push_playtime_leave();
+        let leave = take_playtime_event().expect("leave event");
+        assert_eq!(leave.kind, "leave");
+        assert_eq!(leave.session_id, join.session_id);
+        assert!(take_playtime_event().is_none());
     }
 }

@@ -21,7 +21,7 @@ import javax.crypto.spec.SecretKeySpec;
  * Frame layout (request & response):
  *   [0..3]       ASCII magic "FSMP" (0x46, 0x53, 0x4D, 0x50)
  *   [4]          Protocol version = 0x01
- *   [5]          OpCode (request: 0x01..0x05; reply: reqOp | 0x80, or 0xFF on error)
+ *   [5]          OpCode (request: 0x01..0x06; reply: reqOp | 0x80, or 0xFF on error)
  *   [6..9]       4-byte big-endian reqId
  *   [10..11]     2-byte big-endian unsigned payload length (0..1150)
  *   [12..12+L-1] Compact UTF-8 JSON payload
@@ -36,6 +36,7 @@ public final class FreedomSecurityUdpClient {
     public static final byte OP_ACTIVITY = 0x03;
     public static final byte OP_TAMPER = 0x04;
     public static final byte OP_STATUS = 0x05;
+    public static final byte OP_PLAYTIME = 0x06;
     public static final byte OP_ERROR = (byte) 0xFF;
 
     public static final int HEADER_SIZE = 12;

@@ -345,11 +345,15 @@ impl Post {
                     view_formats: &[],
                 })
             };
-            // COPY_SRC: a native pack's material stage reads copies of them (`opaque_depth`,
-            // `opaque_color`).
-            let sampled = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC;
+            // COPY_SRC only when a native shader pack reads copies (`opaque_depth`,
+            // `opaque_color`). Skipping it on mobile preserves AFBC/UBWC tile compression.
+            let base = wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING;
+            let sampled = if always {
+                base | wgpu::TextureUsages::COPY_SRC
+            } else {
+                base
+            };
             let color = make_tex("Scaled world", size, self.format, sampled)
                 .create_view(&Default::default());
             // TEXTURE_BINDING: occlusion culling and TAA read it.
@@ -357,7 +361,7 @@ impl Post {
                 "Scaled world depth",
                 size,
                 wgpu::TextureFormat::Depth32Float,
-                sampled | wgpu::TextureUsages::COPY_SRC,
+                sampled,
             )
             .create_view(&Default::default());
             let group = self.bind(device, &color);

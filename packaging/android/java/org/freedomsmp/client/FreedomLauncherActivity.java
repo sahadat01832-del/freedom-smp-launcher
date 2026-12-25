@@ -63,6 +63,26 @@ public final class FreedomLauncherActivity extends Activity {
     private boolean configLoaded = false;
     private View splashRootView;
     private boolean securityLockedScreen = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final java.util.List<ObjectAnimator> splashAnimators = new java.util.ArrayList<>();
+    private Runnable splashGateRunnable;
+
+    private void cancelSplashAnimations() {
+        for (ObjectAnimator a : splashAnimators) {
+            try { a.cancel(); } catch (Throwable ignored) {}
+        }
+        splashAnimators.clear();
+        if (splashGateRunnable != null) {
+            mainHandler.removeCallbacks(splashGateRunnable);
+            splashGateRunnable = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelSplashAnimations();
+        super.onDestroy();
+    }
 
     @Override
     @SuppressWarnings("deprecation")
@@ -85,21 +105,32 @@ public final class FreedomLauncherActivity extends Activity {
     }
 
     private void continueNormalStartup() {
-        seedStarterSkinsOnce();
-        extractPreinstalledShadersOnce();
-        String crashedShader = FreedomGraphicsProbe.consumeCrashedShader(this);
-        if (crashedShader != null) {
-            Toast.makeText(this, "Switched to Universal GPU Mode for smooth graphics", Toast.LENGTH_SHORT).show();
-        }
-
-        currentProbe = FreedomGraphicsProbe.resolve(this);
-        if (currentProbe.tier == FreedomGraphicsProbe.TIER_5_UNSUPPORTED) {
-            showHardwareNoticeUi(currentProbe);
-            return;
-        }
-
         showLoadingUi("Connecting to Freedom SMP...");
-        fetchRemoteConfigAndProceed();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                seedStarterSkinsOnce();
+                extractPreinstalledShadersOnce();
+                final String crashedShader = FreedomGraphicsProbe.consumeCrashedShader(FreedomLauncherActivity.this);
+                final FreedomGraphicsProbe.ProbeResult resolved = FreedomGraphicsProbe.resolve(FreedomLauncherActivity.this);
+                mainHandler.post(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (crashedShader != null) {
+                            Toast.makeText(FreedomLauncherActivity.this,
+                                    "Switched to Universal GPU Mode for smooth graphics",
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                        currentProbe = resolved;
+                        if (currentProbe.tier == FreedomGraphicsProbe.TIER_5_UNSUPPORTED) {
+                            cancelSplashAnimations();
+                            showHardwareNoticeUi(currentProbe);
+                            return;
+                        }
+                        fetchRemoteConfigAndProceed();
+                    }
+                });
+            }
+        }, "freedom-launcher-init").start();
     }
 
     private void showLastCrashDialogUi(final String crashText) {
@@ -484,6 +515,7 @@ public final class FreedomLauncherActivity extends Activity {
             pulse.setStartDelay(i * 120L);
             pulse.setRepeatCount(ValueAnimator.INFINITE);
             pulse.start();
+            splashAnimators.add(pulse);
         }
         center.addView(eqRow, eqLp);
 
@@ -527,7 +559,7 @@ public final class FreedomLauncherActivity extends Activity {
                 .start();
 
         // 4) Complete 1.2s animation gate then crossfade (250ms) into Launcher Play screen
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+        splashGateRunnable = new Runnable() {
             @Override
             public void run() {
                 if (isFinishing() || isDestroyed()) return;
@@ -535,14 +567,19 @@ public final class FreedomLauncherActivity extends Activity {
                 if (configLoaded) {
                     if (splashRootView != null) {
                         splashRootView.animate().alpha(0f).setDuration(250).withEndAction(new Runnable() {
-                            @Override public void run() { handleRemoteConfigReady(); }
+                            @Override public void run() {
+                                cancelSplashAnimations();
+                                handleRemoteConfigReady();
+                            }
                         }).start();
                     } else {
+                        cancelSplashAnimations();
                         handleRemoteConfigReady();
                     }
                 }
             }
-        }, 1200);
+        };
+        mainHandler.postDelayed(splashGateRunnable, 1200);
     }
 
     private void showForcedUpdateUi(final FreedomRemoteConfig.Config cfg) {
@@ -841,11 +878,103 @@ public final class FreedomLauncherActivity extends Activity {
         });
 
         card.addView(inputRow);
+
+        // Clean, non-intrusive Terms of Service notice (no checkbox friction)
+        TextView tosLine = new TextView(this);
+        String tosFull = "By continuing, you agree to our Terms of Service";
+        android.text.SpannableString tosSpan = new android.text.SpannableString(tosFull);
+        int tosStart = tosFull.indexOf("Terms of Service");
+        if (tosStart >= 0) {
+            tosSpan.setSpan(new android.text.style.ForegroundColorSpan(0xFF38BDF8),
+                    tosStart, tosStart + "Terms of Service".length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            tosSpan.setSpan(new android.text.style.UnderlineSpan(),
+                    tosStart, tosStart + "Terms of Service".length(),
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        tosLine.setText(tosSpan);
+        tosLine.setTextColor(0xFF94A3B8);
+        tosLine.setTextSize(11f);
+        tosLine.setGravity(Gravity.CENTER);
+        tosLine.setPadding(dp(4), dp(12), dp(4), dp(2));
+        tosLine.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTermsOfServiceDialog(); }
+        });
+        card.addView(tosLine, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
         root.addView(card, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
         setContentView(scroll);
+    }
+
+    private void showTermsOfServiceDialog() {
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(18), dp(20), dp(16));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xF50B1120);
+        bg.setCornerRadius(dp(16));
+        bg.setStroke(dp(1), 0x8838BDF8);
+        box.setBackground(bg);
+
+        TextView title = new TextView(this);
+        title.setText("Terms of Service");
+        title.setTextColor(0xFFFBBF24);
+        title.setTextSize(16f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+
+        ScrollView sv = new ScrollView(this);
+        TextView body = new TextView(this);
+        body.setText(
+                "Welcome to Freedom SMP!\n\n"
+                        + "By playing through the Freedom SMP Launcher, you agree to these simple terms:\n\n"
+                        + "• We collect basic app, device performance, crash, and gameplay activity data "
+                        + "solely to improve game performance, stability, and your overall experience.\n"
+                        + "• We never access your personal files, photos, or passwords.\n"
+                        + "• Play fairly and respect other players on the server.\n"
+                        + "• You may stop using the launcher at any time."
+        );
+        body.setTextColor(0xFFE2E8F0);
+        body.setTextSize(12.5f);
+        body.setLineSpacing(dp(3), 1.0f);
+        body.setPadding(0, dp(10), 0, dp(14));
+        sv.addView(body);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                Math.min(dp(420), (int) (getResources().getDisplayMetrics().widthPixels * 0.85f)),
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        box.addView(sv, svLp);
+
+        Button closeBtn = new Button(this);
+        closeBtn.setText("Got It");
+        closeBtn.setTextColor(0xFF070B14);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setAllCaps(false);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(0xFFF59E0B);
+        btnBg.setCornerRadius(dp(10));
+        closeBtn.setBackground(btnBg);
+        closeBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
+        closeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        box.addView(closeBtn, bLp);
+
+        dialog.setContentView(box);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.show();
     }
 
     private void showHardwareNoticeUi(FreedomGraphicsProbe.ProbeResult probe) {

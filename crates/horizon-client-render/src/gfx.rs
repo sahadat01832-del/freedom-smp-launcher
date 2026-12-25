@@ -5781,8 +5781,12 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     /// Immediately releases unused GPU vertex/index arena pages, flat buffers,
     /// sorted index buffers, and completed staging uploads on Android memory pressure.
     pub fn trim_gpu_memory(&mut self, aggressive: bool) {
-        self.arena.trim();
+        // Compact first, flush queued copy commands, then trim emptied pages.
         self.compact_arena();
+        if let Some(copies) = self.take_section_copies() {
+            self.queue.submit([copies]);
+        }
+        self.arena.trim();
         self.sorted_indices.trim();
         if let Some(flat) = &mut self.flat {
             flat.trim(|page| self.arena.has_page(page));
