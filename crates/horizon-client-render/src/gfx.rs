@@ -710,6 +710,8 @@ pub struct Renderer {
     pub terrain_pass_draws: Option<[u32; 3]>,
     last_visible_sections: u32,
     last_total_sections: u32,
+    /// Camera position of the last frame, used by arena-budget eviction.
+    last_camera: Option<glam::DVec3>,
     translucent: wgpu::RenderPipeline,
     translucent_vanilla: wgpu::RenderPipeline,
     /// Flat section draws (`flat`), where multi-draw is emulated.
@@ -1353,14 +1355,23 @@ pub fn freedom_set_active_gpu_debug(summary: String) {
     }
 }
 
-pub fn freedom_active_gpu_debug() -> String {
-    FREEDOM_ACTIVE_GPU_DEBUG
-        .get()
-        .and_then(|m| m.lock().ok())
-        .map(|g| g.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Detecting GPU...".to_owned())
-}
+    pub fn freedom_active_gpu_debug() -> String {
+        FREEDOM_ACTIVE_GPU_DEBUG
+            .get()
+            .and_then(|m| m.lock().ok())
+            .map(|g| g.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Detecting GPU...".to_owned())
+    }
+
+    /// Phase 4 diagnostics: active flags and arena/pool/target memory.
+    pub fn freedom_phase4_diag() -> String {
+        format!(
+            "{}",
+            crate::memory_governor::telemetry_summary()
+        ) + " | Flags "
+            + &crate::memory_governor::flags_summary()
+    }
 
 /// Dynamically clamps requested wgpu::Limits to `adapter.limits()` so low-end
 /// Android GPUs (Mali-G31, PowerVR, Unisoc, Adreno 5xx/610, GLES 3.0) never
@@ -2010,6 +2021,12 @@ impl Renderer {
                 config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
             }
             config.format = surface_format(&caps.formats, config.format);
+            // Android: one frame of latency (keep Fifo). Two frames doubles the
+            // delay between input and the presented frame on a slow panel.
+            #[cfg(target_os = "android")]
+            {
+                config.desired_maximum_frame_latency = 1;
+            }
             config.view_formats = vec![config.format.remove_srgb_suffix()];
             // Screenshots copy the presented frame back from the swapchain.
             if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -2070,7 +2087,7 @@ impl Renderer {
                 width: size.width.clamp(1, max_side),
                 height: size.height.clamp(1, max_side),
                 present_mode: wgpu::PresentMode::Immediate,
-                desired_maximum_frame_latency: 2,
+                desired_maximum_frame_latency: if cfg!(target_os = "android") { 1 } else { 2 },
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![format],
                 color_space: wgpu::SurfaceColorSpace::default(),
@@ -3804,12 +3821,16 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         });
         let flat_wanted = flat::wanted(&adapter, &device);
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
-        let arena = arena::Arena::new(
+        let mut arena = arena::Arena::new(
             &device,
             std::mem::size_of::<TerrainVertex>() as u64,
             1 << 20,
             flat_wanted,
         );
+        let arena_budget = crate::memory_governor::terrain_arena_budget_bytes();
+        if arena_budget > 0 {
+            arena.set_byte_budget(arena_budget);
+        }
         // Sections as one index list per frame where multi-draw is emulated.
         let flat = flat_wanted.then(|| {
             let buffers = [Some(wgpu::VertexBufferLayout {
@@ -3983,6 +4004,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             terrain_pass_draws: None,
             last_visible_sections: 0,
             last_total_sections: 0,
+            last_camera: None,
             translucent,
             translucent_vanilla,
             flat_on: flat.is_some(),
@@ -5008,9 +5030,49 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     /// a search this starts runs on its worker while the frame is prepared,
     /// and `render` takes it if it has finished.
     pub fn start_occlusion(&mut self, camera: DVec3, distance: f32) {
+        self.last_camera = Some(camera);
         self.occlusion.update(camera, (distance / 16.0) as i32 + 2);
     }
+    /// Hard arena cap eviction: releases the resident section farthest from
+    /// the camera to free its vertex range for a new upload.
+    fn evict_farthest_section(&mut self, skip: SectionKey) -> bool {
+        let Some(camera) = self.last_camera else {
+            return false;
+        };
+        let mut worst: Option<(f64, SectionKey)> = None;
+        for key in self.sections.keys() {
+            if key == skip {
+                continue;
+            }
+            let dx = f64::from(key.0 * 16 + 8) - camera.x;
+            let dy = f64::from(key.1 * 16 + 8) - camera.y;
+            let dz = f64::from(key.2 * 16 + 8) - camera.z;
+            let distance = dx * dx + dy * dy + dz * dz;
+            if worst.is_none_or(|(best, _)| distance > best) {
+                worst = Some((distance, key));
+            }
+        }
+        let Some((_, key)) = worst else {
+            return false;
+        };
+        self.release_section(key);
+        self.set_detail(key, false);
+        log::debug!("Horizon: arena budget evicted section {key:?}");
+        true
+    }
     pub fn upload(&mut self, key: SectionKey, mesh: &SectionMesh) {
+        // Phase 4 hard arena cap: when the arena is at its byte budget (so a
+        // new page or grow would be refused), evict the farthest resident
+        // sections first to free range for this mesh.
+        if self.arena.byte_budget() != u64::MAX {
+            let mut evicted = 0;
+            while self.arena.bytes() >= self.arena.byte_budget() && evicted < 8 {
+                if !self.evict_farthest_section(key) {
+                    break;
+                }
+                evicted += 1;
+            }
+        }
         self.occlusion.set(key, mesh.visibility);
         let changed = if mesh.block_entities.is_empty() {
             self.block_entities.remove(&key).is_some()
@@ -5793,9 +5855,28 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         }
         if aggressive {
             self.oit = None;
+            // Phase 4 trim cascade: release TAA history, world target and the
+            // scaled frame target too (all are recreated on demand).
+            self.world_post.release_targets();
+            #[cfg(target_os = "android")]
+            if let Some(frame_scale) = &mut self.frame_scale {
+                frame_scale.release();
+            }
             self.invalidate_menu_blur();
             let _ = self.device.poll(wgpu::PollType::Poll);
         }
+        self.publish_phase4_telemetry();
+    }
+    /// Publishes arena, mesh-pool and render-target sizes for the Phase 4 diag.
+    fn publish_phase4_telemetry(&self) {
+        crate::memory_governor::publish_arena(self.arena.bytes());
+        let oit = self.oit.as_ref().map_or(0, |o| o.target_bytes());
+        let taa = self.world_post.target_bytes();
+        #[cfg(target_os = "android")]
+        let frame_scale = self.frame_scale.as_ref().map_or(0, |f| f.target_bytes());
+        #[cfg(not(target_os = "android"))]
+        let frame_scale = 0u64;
+        crate::memory_governor::publish_targets(oit, taa, frame_scale);
     }
 
     pub fn drop_shader_packs(&mut self) {
@@ -9251,6 +9332,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         self.visible = visible;
         self.visible_lods = visible_lods;
         self.shadow_visible = shadow_visible;
+        self.publish_phase4_telemetry();
         Ok(true)
     }
 }

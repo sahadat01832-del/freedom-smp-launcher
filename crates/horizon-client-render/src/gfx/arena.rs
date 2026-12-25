@@ -102,6 +102,8 @@ pub struct Arena {
     initial_capacity: u64,
     /// Soft growth ceiling; oversized individual meshes still use the hardware limit.
     growth_limit: u64,
+    /// Hard byte cap for the whole arena (`u64::MAX`: unlimited, legacy).
+    byte_budget: u64,
     usage: wgpu::BufferUsages,
     /// A page being emptied (`Arena::close`): nothing is placed in it.
     closing: Option<u32>,
@@ -166,12 +168,25 @@ impl Arena {
             page_limit,
             initial_capacity: capacity,
             growth_limit,
+            byte_budget: u64::MAX,
             usage,
             closing: None,
             spilled: false,
             #[cfg(test)]
             video_memory_full: false,
         }
+    }
+    /// Hard cap on the bytes of every page. `u64::MAX` keeps the legacy
+    /// unlimited growth; set from `memory_governor::terrain_arena_budget_bytes`.
+    pub fn set_byte_budget(&mut self, bytes: u64) {
+        self.byte_budget = bytes.max(1);
+    }
+    pub fn byte_budget(&self) -> u64 {
+        self.byte_budget
+    }
+    /// Whether adding `extra` bytes would exceed the hard cap.
+    fn exceeds_budget(&self, extra: u64) -> bool {
+        self.bytes().saturating_add(extra) > self.byte_budget
     }
     /// A buffer of `capacity` vertices in video memory or, when that is full
     /// and the device allows it, in system memory: Vulkan drivers fail an
@@ -284,6 +299,7 @@ impl Arena {
             let current = page.capacity;
             let grown = (current * 2).max(current + len).min(self.growth_limit);
             if (grown - current >= len || grown == self.growth_limit)
+                && !self.exceeds_budget((grown - current) * self.stride)
                 && self.grow(device, encoder, last, grown)
                 && let Some(start) = self.pages[last].as_mut().unwrap().free.take(len)
             {
@@ -298,6 +314,10 @@ impl Arena {
         .min(self.growth_limit)
         .max(len)
         .min(self.page_limit);
+        // The hard cap refuses a new page; existing free ranges were tried above.
+        if self.exceeds_budget(capacity * self.stride) {
+            return None;
+        }
         // A page just large enough when memory is short.
         let ((buffer, host), capacity) = match self.create(device, capacity) {
             Some(buffer) => (buffer, capacity),

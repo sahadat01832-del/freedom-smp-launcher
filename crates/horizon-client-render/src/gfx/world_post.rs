@@ -427,6 +427,25 @@ impl Post {
         self.target.as_ref().map(|t| t.size)
     }
 
+    /// Drops the world colour/depth target and both TAA history textures
+    /// (called on aggressive Android memory trim; recreated on the next frame).
+    pub fn release_targets(&mut self) {
+        self.target = None;
+        self.taa_previous = None;
+    }
+
+    /// Bytes of the current world target and TAA history (4 B/px colour +
+    /// 4 B/px depth, plus 2 x 8 B/px TAA history at the output size).
+    pub fn target_bytes(&self) -> u64 {
+        let Some(target) = &self.target else { return 0 };
+        let pixels = u64::from(target.size[0]) * u64::from(target.size[1]);
+        let mut bytes = pixels * 8;
+        if let Some(history) = &target.taa {
+            bytes += u64::from(history.size[0]) * u64::from(history.size[1]) * 16;
+        }
+        bytes
+    }
+
     /// Bindings that copy (or anti-alias) `view` onto the screen in `finish_with`.
     pub fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {

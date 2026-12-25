@@ -23,12 +23,21 @@ impl Faces {
             }
         });
         #[cfg(target_os = "android")]
-        let faces =
-            if crate::android_runtime::graphics_api() == crate::graphics::GraphicsApi::OpenGl {
-                faces.reduced(256)
+        let faces = {
+            let gl = crate::android_runtime::graphics_api()
+                == crate::graphics::GraphicsApi::OpenGl;
+            let budget = crate::memory_governor::target_budget_v2();
+            if gl || budget {
+                // GL always used 256; Phase 4 also caps Vulkan faces at 512
+                // (4x less CPU/GPU panorama memory on mobile).
+                faces.reduced(if budget { 512 } else { 256 })
             } else {
                 faces
-            };
+            }
+        };
+        crate::memory_governor::publish_panorama(
+            u64::from(faces.size) * u64::from(faces.size) * 4 * 6,
+        );
         faces
     }
 

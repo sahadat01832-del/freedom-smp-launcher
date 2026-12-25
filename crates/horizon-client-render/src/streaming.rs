@@ -298,6 +298,7 @@ impl MeshPool {
     fn take(&mut self) -> SectionMesh {
         let mesh = self.meshes.pop().unwrap_or_default();
         self.bytes -= mesh.capacity_bytes();
+        crate::memory_governor::publish_pool(self.bytes as u64);
         mesh
     }
     /// A rejected mesh is dropped by the caller, after releasing the lock.
@@ -316,6 +317,7 @@ impl MeshPool {
         mesh.clear();
         self.bytes += bytes;
         self.meshes.push(mesh);
+        crate::memory_governor::publish_pool(self.bytes as u64);
         None
     }
 }
@@ -1413,8 +1415,14 @@ impl Streaming {
                     .dirty_sections
                     .retain_columns(|x, z| !far.contains(&(x, z)));
             }
-            // Drop far proto chunks that are not checked out.
-            let (center, r4) = (self.center, i64::from(self.radius + 4));
+            // Drop far proto chunks that are not checked out. Phase 4 keeps
+            // only radius + 2 (legacy radius + 4) with the target budget on.
+            let reach = if crate::memory_governor::target_budget_v2() {
+                2
+            } else {
+                4
+            };
+            let (center, r4) = (self.center, i64::from(self.radius + reach));
             let ranges = self.ranges();
             let far: Vec<(i32, i32)> = self
                 .protos

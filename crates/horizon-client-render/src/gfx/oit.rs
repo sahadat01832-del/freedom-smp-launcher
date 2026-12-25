@@ -502,6 +502,22 @@ impl Oit {
         }
     }
 
+    /// Bytes of every OIT target currently allocated (rough diagnostic).
+    pub fn target_bytes(&self) -> u64 {
+        let Some(t) = &self.targets else { return 0 };
+        let pixels = u64::from(t.size[0]) * u64::from(t.size[1]);
+        // bounds (Rgba32Float 16B) + culled (16B) + 2 coefficients (Rgba16Float 8B
+        // each) + accumulated (8B) = 56 B/pixel; optional depth textures 4 B/px.
+        let mut bytes = pixels * 56;
+        if t.terrain_depth.is_some() {
+            bytes += pixels * 4;
+        }
+        if t.cloud_depth.is_some() {
+            bytes += pixels * 4;
+        }
+        bytes
+    }
+
     /// The pipeline the terrain's translucent layer draws with in `stage`.
     pub fn terrain(&self, stage: Stage) -> &wgpu::RenderPipeline {
         &self.terrain[stage as usize]

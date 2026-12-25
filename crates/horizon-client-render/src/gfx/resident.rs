@@ -61,6 +61,10 @@ impl<T> Resident<T> {
     pub fn values(&self) -> impl Iterator<Item = &T> {
         self.items.iter().map(|(_, v)| v)
     }
+    /// Every resident section's key (for memory-budget eviction).
+    pub fn keys(&self) -> impl Iterator<Item = SectionKey> + '_ {
+        self.items.iter().map(|(k, _)| *k)
+    }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.items.iter_mut().map(|(_, v)| v)
     }

@@ -257,6 +257,15 @@ pub fn sound_cache_budget() -> usize {
     cache_budgets(CACHE_BUDGET_MIB.load(Ordering::Relaxed)).1
 }
 fn cache_budgets(mib: u32) -> (usize, usize) {
+    if mib == 0 {
+        #[cfg(target_os = "android")]
+        if crate::memory_governor::target_budget_v2() {
+            let (mesh, sound) = crate::memory_governor::cache_budget_split(
+                crate::memory_governor::total_ram_mb(),
+            );
+            return (mesh << 20, sound << 20);
+        }
+    }
     let bytes = if mib == 0 { 80 } else { mib.min(1024) } as usize * (1 << 20);
     (bytes / 5, bytes - bytes / 5)
 }

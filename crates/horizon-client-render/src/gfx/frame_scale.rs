@@ -46,6 +46,20 @@ impl FrameScale {
         self.target.as_ref().expect("frame target").0.clone()
     }
 
+    /// Drops the intermediate frame target (recreated on the next scaled frame).
+    pub(super) fn release(&mut self) {
+        self.target = None;
+    }
+
+    /// Bytes of the intermediate frame target (4 B/px).
+    pub(super) fn target_bytes(&self) -> u64 {
+        self.target
+            .as_ref()
+            .map_or(0, |(texture, _)| {
+                u64::from(texture.width()) * u64::from(texture.height()) * 4
+            })
+    }
+
     pub(super) fn present(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::Texture) {
         if let Some((_, group)) = &self.target {
             let view = output.create_view(&wgpu::TextureViewDescriptor {
