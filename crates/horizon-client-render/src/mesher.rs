@@ -4,7 +4,9 @@
 //! cardinal shading, tint sources, block offsets; see `lighting`). Fluids
 //! follow `FluidRenderer` (see `fluid`).
 mod fluid;
+pub(crate) mod greedy;
 mod lighting;
+pub(crate) mod packed;
 mod sides;
 use crate::{
     assets::{Assets, RenderAssets},
@@ -1303,6 +1305,7 @@ impl Mesher<'_> {
             }
         }
         out.finish_sprite_layers();
+        greedy::maybe_merge(&mut out.solid);
         out
     }
     /// `BlockColors` tint source `index`, or `None` for an untinted (-1) layer.

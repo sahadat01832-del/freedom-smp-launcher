@@ -178,7 +178,11 @@ fn sample_lightmap(sky: f32, block: f32) -> vec4<f32> {
 // integer below 2^24, so it decodes exactly), 1/32 per block for distant
 // terrain tiles (TerrainVertex::tiled). A fading tile negates it past its
 // dither code (gfx/lod.rs's `instance`): the step is the fraction either way.
-fn terrain_uv(packed: vec2<u32>, w: f32) -> vec2<f32> {
+fn terrain_uv(packed: vec2<u32>, w: f32, color: vec4<f32>) -> vec2<f32> {
+    let alpha = u32(round(clamp(color.a, 0.0, 1.0) * 255.0));
+    if (alpha >> 4u) >= 14u {
+        return vec2<f32>(packed) / 32.0;
+    }
     return vec2<f32>(packed) * instance_step(w);
 }
 // A whole section's step (a power of two) carries its fade-in in the mantissa's 23 bits, as
@@ -205,7 +209,7 @@ fn fade_code(w: f32) -> u32 {
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 fn opaque_quad(layer: u32, w: f32) -> bool {
@@ -221,7 +225,7 @@ fn left_out() -> TerrainOut {
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
     if !opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 @vertex fn vs_terrain_cutout(
@@ -229,7 +233,7 @@ fn left_out() -> TerrainOut {
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
     if opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 // Flat section draws (gfx/flat.rs): one draw per arena page over the frame's

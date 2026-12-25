@@ -268,7 +268,44 @@ fn sample_lightmap(sky: f32, block: f32) -> vec4<f32> {
 // integer below 2^24, so it decodes exactly), 1/32 per block for distant
 // terrain tiles (TerrainVertex::tiled). A fading tile negates it past its
 // dither code (gfx/lod.rs's `instance`): the step is the fraction either way.
-fn terrain_uv(packed: vec2<u32>, w: f32) -> vec2<f32> {
+// P4-401 packed terrain vertex decode (12 bytes, three u32 words).
+// Layout matches mesher/packed.rs: word0 = x,y,z 10 bits at 1/16 block with
+// +8 bias; word1 = u,v 12 bits (section 1/2048 unit, tiled 1/32 block) and
+// tint palette index in bits 24..32; word2 = layer 14 bits, opaque bit 14,
+// sky light / 4 in bits 15..21, block light / 4 in bits 21..27.
+struct PackedTerrainVertex {
+    pos: vec3<f32>,
+    uv: vec2<f32>,
+    layer: u32,
+    light: vec2<u32>,
+    tint_index: u32,
+};
+fn decode_packed_terrain_vertex(w0: u32, w1: u32, w2: u32, tiled: bool) -> PackedTerrainVertex {
+    let x = f32(w0 & 0x3FFu) / 16.0 - 8.0;
+    let y = f32((w0 >> 10u) & 0x3FFu) / 16.0 - 8.0;
+    let z = f32((w0 >> 20u) & 0x3FFu) / 16.0 - 8.0;
+    let u_raw = f32(w1 & 0xFFFu);
+    let v_raw = f32((w1 >> 12u) & 0xFFFu);
+    let uv = select(vec2<f32>(u_raw, v_raw) / 2048.0,
+        vec2<f32>(u_raw, v_raw) / 32.0, tiled);
+    let layer = (w2 & 0x3FFFu) | (((w2 >> 14u) & 1u) << 15u);
+    let sky = ((w2 >> 15u) & 0x3Fu) * 4u;
+    let block = ((w2 >> 21u) & 0x3Fu) * 4u;
+    var decoded: PackedTerrainVertex;
+    decoded.pos = vec3<f32>(x, y, z);
+    decoded.uv = uv;
+    decoded.layer = layer;
+    decoded.light = vec2<u32>(sky, block);
+    decoded.tint_index = (w1 >> 24u) & 0xFFu;
+    return decoded;
+}
+fn terrain_uv(packed: vec2<u32>, w: f32, color: vec4<f32>) -> vec2<f32> {
+    // P4-402 greedy merged quads mark their alpha high nibble with 14 and
+    // store block UVs at 32 steps per block (TerrainVertex::tiled).
+    let alpha = u32(round(clamp(color.a, 0.0, 1.0) * 255.0));
+    if (alpha >> 4u) >= 14u {
+        return vec2<f32>(packed) / 32.0;
+    }
     return vec2<f32>(packed) * instance_step(w);
 }
 // A whole section's step (a power of two) carries its fade-in in the mantissa's 23 bits, as
@@ -295,7 +332,7 @@ fn fade_code(w: f32) -> u32 {
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 // Flat section draws (gfx/flat.rs): one draw per arena page over the frame's
@@ -309,7 +346,7 @@ fn fade_code(w: f32) -> u32 {
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>
 ) -> TerrainOut {
     let origin = slot_origins[block_slots[vertex >> 8u]];
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 fn opaque_quad(layer: u32, w: f32) -> bool {
@@ -325,7 +362,7 @@ fn left_out() -> TerrainOut {
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
     if !opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 @vertex fn vs_terrain_cutout(
@@ -333,7 +370,7 @@ fn left_out() -> TerrainOut {
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> TerrainOut {
     if opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 @vertex fn vs_terrain_flat_opaque(
@@ -343,7 +380,7 @@ fn left_out() -> TerrainOut {
 ) -> TerrainOut {
     let origin = slot_origins[block_slots[vertex >> 8u]];
     if !opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 @vertex fn vs_terrain_flat_cutout(
@@ -353,7 +390,7 @@ fn left_out() -> TerrainOut {
 ) -> TerrainOut {
     let origin = slot_origins[block_slots[vertex >> 8u]];
     if opaque_quad(layer, origin.w) { return left_out(); }
-    return terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+    return terrain_vertex(position, terrain_uv(uv, origin.w, color), layer, color, light, origin.xyz,
         origin.w);
 }
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
