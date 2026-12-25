@@ -52,8 +52,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     let sky = f32(light.x);
     let light_norm = min(vec2(block, sky) / 240.0, vec2(1.0));
     let pos = horizon_vertex_move(VertexInput(position + origin, uv,
-        horizon_sprite_material(layer & 0x7fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid),
-        position, horizon_sprite_tags(layer & 0x7fffu), emission));
+        horizon_sprite_material(layer & 0x7fffu), light_norm, vec4(color.rgb, 1.0), face, u32(fluid)));
     var out: HorizonMaterialOut;
     out.clip = horizon_terrain_globals.view_proj * vec4(pos, 1.0);
     out.uv = uv;
@@ -73,7 +72,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
     @location(5) origin: vec4<f32>) -> HorizonMaterialOut {
-    return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w), layer,
+    return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w, color), layer,
         color, light, origin.xyz);
 }
 @vertex fn horizon_material_vs_flat(
@@ -82,7 +81,7 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>
 ) -> HorizonMaterialOut {
     let origin = horizon_terrain_slot_origins[horizon_terrain_block_slots[vertex >> 8u]];
-    return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w), layer,
+    return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w, color), layer,
         color, light, origin.xyz);
 }
 // The prelude's `block_normal_map` and `block_specular_map`: the resource packs' LabPBR maps
@@ -106,6 +105,13 @@ fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
 }
 fn horizon_block_sprite_size() -> vec2<f32> {
     return vec2<f32>(textureDimensions(horizon_terrain_sprites).xy);
+}
+// Aliases expected by horizon-shader-api's composed MATERIAL_HELPERS.
+fn horizon_block_sample(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
+    return horizon_block_sprite(uv, layer, lod);
+}
+fn horizon_block_size() -> vec2<f32> {
+    return horizon_block_sprite_size();
 }
 fn horizon_block_pbr_present() -> bool {
     return textureDimensions(horizon_pbr_normals).x > 1u;
@@ -239,6 +245,12 @@ fn vertex_shim(material_source: &str, vertex_stage: Option<&CheckedStage>) -> St
         out += &horizon_shader_api::inputs::VERTEX_INPUT.wgsl();
     }
     if let Some(vs) = vertex_stage {
+        // `stages::compose` already embeds `vertex.wgsl` inside `material_source`
+        // for `StageKind::Material`; never emit a duplicate `fn vertex(...)`.
+        if material_source.contains("fn vertex(") {
+            out += "fn horizon_vertex_move(input: VertexInput) -> vec3<f32> { return vertex(input); }\n";
+            return out;
+        }
         let api = if material_source.contains("0.2 prelude") {
             horizon_shader_api::Api::V0_2
         } else {
@@ -472,9 +484,8 @@ mod tests {
             [material]\nfile = \"material.wgsl\"\n\
             [[options]]\nid = \"waving_plants\"\nname = \"Waving Plants\"\ntype = \"bool\"\ndefault = true\n\
             [[options]]\nid = \"wind_speed\"\nname = \"Wind Speed\"\ntype = \"float\"\ndefault = 1.0\nmin = 0.0\nmax = 4.0\n";
-        let common = "const WAVE_AMP: f32 = 0.05;\n";
+        let common = "const WAVE_AMP: f32 = 0.05;\noverride wind_speed: f32 = 1.0;\n";
         let vertex = "override waving_plants: bool = true;\n\
-            override wind_speed: f32 = 1.0;\n\
             fn plant_sway(p: vec3<f32>) -> vec3<f32> {\n    \
                 return p + vec3<f32>(sin(frame.time * wind_speed) * WAVE_AMP, 0.0, 0.0);\n\
             }\n\
@@ -484,8 +495,7 @@ mod tests {
                 }\n    \
                 return plant_sway(input.position);\n\
             }\n";
-        let material = "override wind_speed: f32 = 1.0;\n\
-            fn material(input: MaterialInput) -> Surface {\n    \
+        let material = "fn material(input: MaterialInput) -> Surface {\n    \
                 return Surface(input.albedo * clamp(wind_speed, 0.5, 1.5));\n\
             }\n";
         let files = [
@@ -574,6 +584,48 @@ mod tests {
         assert_eq!(
             present_constants(&module, &[("gain".into(), 1.5), ("other".into(), 1.0)]),
             [("gain", 1.5)]
+        );
+    }
+
+    #[test]
+    fn all_22_builtin_hshader_packs_compile_and_validate() {
+        let mut failures = Vec::new();
+        for (id, _, _, _) in horizon_shader_api::all_horizon_shader_packs() {
+            let Some(pack) = horizon_shader_api::builtin_shader_pack(id) else {
+                failures.push(format!("{id}: missing builtin_shader_pack"));
+                continue;
+            };
+            let report = match horizon_shader_api::check(&pack) {
+                Ok(r) => r,
+                Err(p) => {
+                    failures.push(format!("{id}: check failed: {p:?}"));
+                    continue;
+                }
+            };
+            if let Some(mat) = report.stages.iter().find(|s| s.kind == StageKind::Material) {
+                let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
+                let tags = pack.manifest.sprite_tags(std::iter::empty());
+                let materials = pack.manifest.sprite_materials(std::iter::empty());
+                match module(mat, vertex, &tags, &materials, report.material_fog) {
+                    Ok(m) => {
+                        if let Err(e) = naga::valid::Validator::new(
+                            naga::valid::ValidationFlags::all(),
+                            naga::valid::Capabilities::all(),
+                        )
+                        .validate(&m)
+                        {
+                            failures.push(format!("{id}: naga validate failed: {e:?}"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{id}: {e}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} builtin .hshader pack(s) failed native_material compilation:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
         );
     }
 }

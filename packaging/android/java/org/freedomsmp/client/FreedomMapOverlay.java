@@ -713,7 +713,7 @@ public final class FreedomMapOverlay {
 
         TextView zIn = makeChip("+", COL_CYAN);
         zIn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { zoom = Math.min(4.0f, zoom * 1.3f); if (canvas != null) canvas.invalidate(); }
+            @Override public void onClick(View v) { zoom = Math.min(8.0f, zoom * 1.3f); if (canvas != null) canvas.invalidate(); }
         });
         bar.addView(zIn);
         TextView zOut = makeChip("−", COL_CYAN);
@@ -818,14 +818,22 @@ public final class FreedomMapOverlay {
         private final RectF dstRect = new RectF();
         MapCanvasView(Context ctx) { super(ctx); }
 
+        private float effectiveZoom(int w, int h) {
+            if (!fullscreen || w <= 0 || h <= 0) return zoom;
+            float fit = Math.min(w / (float) TEX_SIZE, h / (float) TEX_SIZE);
+            return Math.max(zoom, fit);
+        }
+
         @Override public boolean onTouchEvent(MotionEvent ev) {
             if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
-                float cx = getWidth() / 2f;
-                float cy = getHeight() / 2f;
+                int w = getWidth(), h = getHeight();
+                float z = effectiveZoom(w, h);
+                float cx = w / 2f;
+                float cy = h / 2f;
                 float dy = ev.getY() - cy;
-                if (mode3d) dy = (ev.getY() - cy - (TEX_SIZE * 0.54f - 64f) * zoom) / ISO_TILT_Y;
-                double wx = selfX + (ev.getX() - cx) / zoom;
-                double wz = selfZ + dy / zoom;
+                if (mode3d) dy = (ev.getY() - cy - (TEX_SIZE * 0.54f - 64f) * z) / ISO_TILT_Y;
+                double wx = selfX + (ev.getX() - cx) / z;
+                double wz = selfZ + dy / z;
                 promptNewWaypoint(wx, wz);
                 return true;
             }
@@ -835,30 +843,33 @@ public final class FreedomMapOverlay {
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
+            float z = effectiveZoom(w, h);
             float cx = w / 2f, cy = h / 2f;
             float yScale = mode3d ? ISO_TILT_Y : 1.0f;
-            float isoOffsetY = mode3d ? (TEX_SIZE * 0.54f - 64f) * zoom : 0f;
+            float isoOffsetY = mode3d ? (TEX_SIZE * 0.54f - 64f) * z : 0f;
             float relief = lastReliefScale;
 
             // Background void
             paint.setColor(0xFF0A1220);
             c.drawRect(0, 0, w, h, paint);
 
+            boolean hasDst = false;
             if (hasRealTerrain) {
-                // Draw zoomed crop with UNIFORM aspect ratio (`zoom` px per texel on both X and Y)
+                // Draw zoomed crop with UNIFORM aspect ratio (`z` px per texel on both X and Y)
                 // so chunk borders, remote players, waypoints, and tap-to-pin match terrain 1:1.
-                float halfW = (w / 2f) / zoom;
-                float halfH = (h / 2f) / zoom;
+                float halfW = (w / 2f) / z;
+                float halfH = (h / 2f) / z;
                 int srcL = Math.max(0, (int) Math.floor(64f - halfW));
                 int srcR = Math.min(TEX_SIZE, (int) Math.ceil(64f + halfW));
                 int srcT = Math.max(0, (int) Math.floor(64f - halfH));
                 int srcB = Math.min(TEX_SIZE, (int) Math.ceil(64f + halfH));
                 srcRect.set(srcL, srcT, srcR, srcB);
                 dstRect.set(
-                        cx + (srcL - 64f) * zoom,
-                        cy + (srcT - 64f) * zoom,
-                        cx + (srcR - 64f) * zoom,
-                        cy + (srcB - 64f) * zoom);
+                        cx + (srcL - 64f) * z,
+                        cy + (srcT - 64f) * z,
+                        cx + (srcR - 64f) * z,
+                        cy + (srcB - 64f) * z);
+                hasDst = true;
                 synchronized (bmpLock) {
                     Bitmap activeBmp = mode3d ? terrain3dBmp : terrain2dBmp;
                     if (!activeBmp.isRecycled()) {
@@ -874,26 +885,29 @@ public final class FreedomMapOverlay {
                 paint.setTextAlign(Paint.Align.LEFT);
             }
 
-            // Optional subtle chunk border overlay (16-block lines, exact uniform alignment)
-            if (showChunkBorders && hasRealTerrain) {
-                paint.setColor(0x2EFFFFFF);
-                paint.setStrokeWidth(1f);
-                float step = 16f * zoom;
+            // Optional subtle chunk border overlay clipped STRICTLY inside the real terrain rect
+            if (showChunkBorders && hasDst) {
+                float step = 16f * z;
                 if (step >= 10f) {
-                    float offX = cx + (float) (((Math.floor(selfX / 16.0) * 16.0) - selfX) * zoom);
-                    while (offX > 0) offX -= step;
-                    for (float gx = offX; gx < w; gx += step) c.drawLine(gx, 0, gx, h, paint);
+                    c.save();
+                    c.clipRect(dstRect);
+                    paint.setColor(0x2EFFFFFF);
+                    paint.setStrokeWidth(1f);
+                    float offX = cx + (float) (((Math.floor(selfX / 16.0) * 16.0) - selfX) * z);
+                    while (offX > dstRect.left) offX -= step;
+                    for (float gx = offX; gx < dstRect.right; gx += step) c.drawLine(gx, dstRect.top, gx, dstRect.bottom, paint);
                     float stepZ = step * yScale;
-                    float offZ = cy + isoOffsetY + (float) (((Math.floor(selfZ / 16.0) * 16.0) - selfZ) * zoom * yScale);
-                    while (offZ > 0) offZ -= stepZ;
-                    for (float gy = offZ; gy < h; gy += stepZ) c.drawLine(0, gy, w, gy, paint);
+                    float offZ = cy + isoOffsetY + (float) (((Math.floor(selfZ / 16.0) * 16.0) - selfZ) * z * yScale);
+                    while (offZ > dstRect.top) offZ -= stepZ;
+                    for (float gy = offZ; gy < dstRect.bottom; gy += stepZ) c.drawLine(dstRect.left, gy, dstRect.right, gy, paint);
+                    c.restore();
                 }
             }
 
             // Waypoint pin (elevated stalk in 3D mode)
             if (wpActive) {
-                float wx = cx + (float) ((wpX - selfX) * zoom);
-                float wy = cy + isoOffsetY + (float) ((wpZ - selfZ) * zoom * yScale);
+                float wx = cx + (float) ((wpX - selfX) * z);
+                float wy = cy + isoOffsetY + (float) ((wpZ - selfZ) * z * yScale);
                 if (mode3d) {
                     paint.setColor(0xAAFBBF24);
                     paint.setStrokeWidth(dp(activity, 1));
@@ -909,11 +923,11 @@ public final class FreedomMapOverlay {
             // Remote players (elevated 3D stalks using EXACT same reliefScale as rasterizeIsometric3D!)
             for (MapPlayer mp : remotePlayers) {
                 if (mp.name.equalsIgnoreCase(selfName)) continue;
-                float px = cx + (float) ((mp.x - selfX) * zoom);
-                float py = cy + isoOffsetY + (float) ((mp.z - selfZ) * zoom * yScale);
+                float px = cx + (float) ((mp.x - selfX) * z);
+                float py = cy + isoOffsetY + (float) ((mp.z - selfZ) * z * yScale);
                 if (px < -12 || px > w + 12 || py < -12 || py > h + 12) continue;
                 if (mode3d) {
-                    float elev = (float) ((mp.y - terrainBaseY) * relief * zoom);
+                    float elev = (float) ((mp.y - terrainBaseY) * relief * z);
                     paint.setColor(0x9910B981);
                     paint.setStrokeWidth(1.5f);
                     c.drawLine(px, py, px, py - elev, paint);
@@ -929,7 +943,7 @@ public final class FreedomMapOverlay {
             // Local player directional arrow (Minecraft yaw: 0=South/+Z, -90=East/+X, 180=North/-Z)
             // With arrow tip drawn at (0, +r) = South, Canvas.rotate(+selfYaw) points accurately!
             float selfPy = mode3d
-                    ? cy + isoOffsetY - (float) ((selfY - terrainBaseY) * relief * zoom)
+                    ? cy + isoOffsetY - (float) ((selfY - terrainBaseY) * relief * z)
                     : cy;
             c.save();
             c.translate(cx, selfPy);
