@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(25)
+        .unwrap_or(26)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before

@@ -15,6 +15,7 @@ const HISTORY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 struct WorldTarget {
     size: [u32; 2],
+    copy_src: bool,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     group: wgpu::BindGroup,
@@ -324,11 +325,11 @@ impl Post {
         }
         let (size, output) = self.sizes(window);
         let history_size = self.taa_on.then_some(output);
-        if self
-            .target
-            .as_ref()
-            .is_none_or(|t| t.size != size || t.taa.as_ref().map(|h| h.size) != history_size)
-        {
+        if self.target.as_ref().is_none_or(|t| {
+            t.size != size
+                || t.taa.as_ref().map(|h| h.size) != history_size
+                || t.copy_src != always
+        }) {
             let make_tex = |label, size: [u32; 2], format, usage| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -411,6 +412,7 @@ impl Post {
             self.taa_this_frame.jitter[2] = 1.0;
             self.target = Some(WorldTarget {
                 size,
+                copy_src: always,
                 color,
                 depth,
                 group,
