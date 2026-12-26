@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(26)
+        .unwrap_or(27)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -330,10 +330,10 @@ pub fn target_budget_v2() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_TARGET_BUDGET_V2", true))
 }
 
-/// `FREEDOM_FRAME_GOVERNOR` (default on in v1.5.0): sub-second EMA/p95 frame governor.
+/// `FREEDOM_FRAME_GOVERNOR` (default OFF in v1.7.0 — 100% manual graphics control).
 pub fn frame_governor_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", true))
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", false))
 }
 
 /// `FREEDOM_RENDER_THREAD` (honestly default off until dedicated ANativeWindow
@@ -360,7 +360,7 @@ pub fn phase4_flags_summary() -> String {
         flag("FREEDOM_PACKED_TERRAIN", false),
         flag("FREEDOM_GREEDY_MESH", true),
         flag("FREEDOM_RENDER_THREAD", false),
-        flag("FREEDOM_FRAME_GOVERNOR", true),
+        flag("FREEDOM_FRAME_GOVERNOR", false),
         flag("FREEDOM_PIPELINE_CACHE", true),
         flag("FREEDOM_AUTO_LOD", true),
     )
@@ -548,17 +548,30 @@ pub fn take_voice_command() -> bool {
     PENDING_VOICE_COMMAND.swap(false, Ordering::AcqRel)
 }
 
-/// Allowlisted 1-tap shortcuts (`home`, `spawn`, `sethome`, `voice`, `hub`, `lobby`).
+/// Allowlisted 1-tap shortcuts (`home`, `spawn`, `sethome`, `voice`, `hub`, `lobby`)
+/// plus strictly validated waypoint teleports (`tp @s <int> <int|~> <int>`).
 pub fn queue_quick_command(cmd: &str) {
-    let clean = cmd.trim().trim_start_matches('/').to_ascii_lowercase();
-    if matches!(
-        clean.as_str(),
+    let clean = cmd.trim().trim_start_matches('/').to_owned();
+    let lower = clean.to_ascii_lowercase();
+    let allowed = matches!(
+        lower.as_str(),
         "home" | "spawn" | "sethome" | "voice" | "hub" | "lobby"
-    ) {
+    ) || is_safe_waypoint_tp(&lower);
+    if allowed {
         if let Ok(mut g) = PENDING_QUICK_COMMAND.lock() {
-            *g = Some(clean);
+            *g = Some(lower);
         }
     }
+}
+
+fn is_safe_waypoint_tp(lower: &str) -> bool {
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    if parts.len() != 5 || parts[0] != "tp" || parts[1] != "@s" {
+        return false;
+    }
+    let ok_coord = |s: &str| s == "~" || s.parse::<i32>().is_ok_and(|v| v.abs() <= 30_000_000);
+    let ok_y = |s: &str| s == "~" || s.parse::<i32>().is_ok_and(|v| (-64..=512).contains(&v));
+    ok_coord(parts[2]) && ok_y(parts[3]) && ok_coord(parts[4])
 }
 
 pub fn take_quick_command() -> Option<String> {
@@ -1057,6 +1070,9 @@ static VISUAL_POLISH_FLAGS: AtomicU32 = AtomicU32::new(POLISH_ALL);
 struct MinimapSnapshot {
     argb: Vec<u32>,
     height: Vec<i16>,
+    origin_x: i32,
+    origin_z: i32,
+    dim_code: u8,
     seq: u32,
     cave: bool,
 }
@@ -1078,6 +1094,17 @@ pub fn is_freedom_minimap_active() -> bool {
 }
 
 pub fn publish_minimap_snapshot(argb: &[u32], height: &[i16], cave: bool) {
+    publish_minimap_snapshot_with_meta(argb, height, cave, 0, 0, 0);
+}
+
+pub fn publish_minimap_snapshot_with_meta(
+    argb: &[u32],
+    height: &[i16],
+    cave: bool,
+    origin_x: i32,
+    origin_z: i32,
+    dim_code: u8,
+) {
     if argb.len() != MINIMAP_TEX_LEN || height.len() != MINIMAP_TEX_LEN {
         return;
     }
@@ -1087,12 +1114,18 @@ pub fn publish_minimap_snapshot(argb: &[u32], height: &[i16], cave: bool) {
         if let Some(existing) = g.as_mut() {
             existing.argb.copy_from_slice(argb);
             existing.height.copy_from_slice(height);
+            existing.origin_x = origin_x;
+            existing.origin_z = origin_z;
+            existing.dim_code = dim_code;
             existing.seq = seq;
             existing.cave = cave;
         } else {
             *g = Some(MinimapSnapshot {
                 argb: argb.to_vec(),
                 height: height.to_vec(),
+                origin_x,
+                origin_z,
+                dim_code,
                 seq,
                 cave,
             });
@@ -1103,6 +1136,16 @@ pub fn publish_minimap_snapshot(argb: &[u32], height: &[i16], cave: bool) {
 /// Copies the latest 128x128 ARGB + heightmap buffers into caller-owned slices.
 /// Returns `seq | (cave ? 0x4000_0000 : 0)`, or `0` if no terrain snapshot is ready yet.
 pub fn copy_minimap_snapshot(out_argb: &mut [i32], out_height: &mut [i16]) -> i32 {
+    copy_minimap_snapshot_with_meta(out_argb, out_height, None)
+}
+
+/// Same as `copy_minimap_snapshot`, plus exact `[origin_x, origin_z, dim_code, tag]` metadata
+/// matching `minimap.rs::compose(view)` so persistent world-map stitching has zero smear.
+pub fn copy_minimap_snapshot_with_meta(
+    out_argb: &mut [i32],
+    out_height: &mut [i16],
+    out_meta: Option<&mut [i64; 4]>,
+) -> i32 {
     if out_argb.len() < MINIMAP_TEX_LEN || out_height.len() < MINIMAP_TEX_LEN {
         return 0;
     }
@@ -1122,6 +1165,12 @@ pub fn copy_minimap_snapshot(out_argb: &mut [i32], out_height: &mut [i16]) -> i3
     }
     if snap.cave {
         tag |= 0x4000_0000;
+    }
+    if let Some(meta) = out_meta {
+        meta[0] = i64::from(snap.origin_x);
+        meta[1] = i64::from(snap.origin_z);
+        meta[2] = i64::from(snap.dim_code);
+        meta[3] = i64::from(tag);
     }
     tag as i32
 }
@@ -1539,5 +1588,17 @@ mod tests {
         for key in ["UI=", "TGT=", "PKT=", "GRD=", "RTH=", "GOV=", "PIPE="] {
             assert!(summary.contains(key), "missing {key} in {summary}");
         }
+        assert!(summary.contains("GOV=0"), "frame governor must default OFF in v1.7.0: {summary}");
+    }
+
+    #[test]
+    fn quick_command_allows_safe_tp_and_rejects_injection() {
+        let _ = take_quick_command();
+        queue_quick_command("/tp @s 120 64 -45");
+        assert_eq!(take_quick_command().as_deref(), Some("tp @s 120 64 -45"));
+        queue_quick_command("tp @a 0 100 0");
+        assert!(take_quick_command().is_none());
+        queue_quick_command("op Steve");
+        assert!(take_quick_command().is_none());
     }
 }

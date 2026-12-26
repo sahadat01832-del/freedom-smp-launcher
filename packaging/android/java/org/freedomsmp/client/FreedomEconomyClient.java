@@ -1,13 +1,7 @@
 package org.freedomsmp.client;
 
 import android.content.Context;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONArray;
@@ -16,12 +10,11 @@ import org.json.JSONObject;
 /**
  * Dedicated client for Freedom SMP Economy, 112-Item Shop, Pay, Online Players + Live Ping,
  * and Atomic P2P Trade (90s expiry, up to 3 counter-offer rounds).
- * Strictly runs off the UI thread with bounded HTTP reads and clean fallback handling.
+ * Routes transparently over signed chunked FSMP UDP OP_API_PROXY (0x07) when configured
+ * with a `udp://` Playit tunnel, or direct HTTP when on LAN. Strictly runs off the UI thread.
  */
 public final class FreedomEconomyClient {
-    private static final int CONNECT_TIMEOUT_MS = 4000;
-    private static final int READ_TIMEOUT_MS = 5000;
-    private static final int MAX_BODY_CHARS = 512 * 1024;
+    private static final int TIMEOUT_MS = 5000;
 
     public static final String[] CATEGORIES = {
         "All",
@@ -150,7 +143,7 @@ public final class FreedomEconomyClient {
             req.put("requester", requester != null ? requester : "");
             req.put("target", target != null ? target : "");
             req.put("mode", "tpahere".equalsIgnoreCase(mode) ? "tpahere" : "tpa");
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/send", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/features/tpa/send", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -163,10 +156,9 @@ public final class FreedomEconomyClient {
             String u = URLEncoder.encode(username.trim(), "UTF-8");
             String d = URLEncoder.encode(FreedomSecurityManager.computeDeviceHash(ctx), "UTF-8");
             String t = URLEncoder.encode(FreedomSecurityManager.getSessionToken(ctx), "UTF-8");
-            String url = FreedomSecurityManager.getPublicHttpBaseUrl(ctx)
-                    + "/api/features/tpa/inbox?username=" + u + "&device_hash=" + d;
-            if (!t.isEmpty()) url += "&session_token=" + t;
-            String body = httpGet(url);
+            String path = "/api/features/tpa/inbox?username=" + u + "&device_hash=" + d;
+            if (!t.isEmpty()) path += "&session_token=" + t;
+            String body = FreedomSecurityManager.apiGet(ctx, path, TIMEOUT_MS);
             if (body == null || body.isEmpty()) return out;
             JSONObject obj = new JSONObject(body);
             JSONArray arr = obj.optJSONArray("incoming");
@@ -191,7 +183,7 @@ public final class FreedomEconomyClient {
             JSONObject req = baseAuthPayload(ctx, username);
             req.put("tpa_id", tpaId != null ? tpaId : "");
             req.put("action", action != null ? action : "deny");
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/tpa/respond", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/features/tpa/respond", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -223,8 +215,7 @@ public final class FreedomEconomyClient {
         if (!forceRefresh && !sCachedCatalog.isEmpty() && (now - sCatalogFetchedAtMs) < 120_000L) {
             return sCachedCatalog;
         }
-        String base = FreedomSecurityManager.getPublicHttpBaseUrl(ctx);
-        String body = httpGet(base + "/api/economy/catalog");
+        String body = FreedomSecurityManager.apiGet(ctx, "/api/economy/catalog", TIMEOUT_MS);
         if (body == null || body.isEmpty()) return sCachedCatalog;
         try {
             JSONObject obj = new JSONObject(body);
@@ -253,7 +244,7 @@ public final class FreedomEconomyClient {
     public static long fetchBalance(Context ctx, String username) {
         try {
             JSONObject req = baseAuthPayload(ctx, username);
-            String resp = httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/balance", req);
+            String resp = FreedomSecurityManager.apiPost(ctx, "/api/economy/balance", req, TIMEOUT_MS);
             if (resp != null && !resp.isEmpty()) {
                 return new JSONObject(resp).optLong("balance", 0L);
             }
@@ -266,7 +257,7 @@ public final class FreedomEconomyClient {
             JSONObject req = baseAuthPayload(ctx, username);
             req.put("item_id", itemId);
             req.put("qty_mult", qtyMult);
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/buy", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/buy", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -277,7 +268,7 @@ public final class FreedomEconomyClient {
             JSONObject req = baseAuthPayload(ctx, username);
             req.put("item_id", itemId);
             req.put("qty", qty);
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/sell", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/sell", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -289,7 +280,7 @@ public final class FreedomEconomyClient {
             req.put("from", fromUser);
             req.put("to", toUser);
             req.put("amount", amount);
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/pay", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/pay", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -297,7 +288,7 @@ public final class FreedomEconomyClient {
 
     public static List<OnlineEntry> fetchOnlinePlayers(Context ctx) {
         List<OnlineEntry> out = new ArrayList<>();
-        String body = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/online");
+        String body = FreedomSecurityManager.apiGet(ctx, "/api/economy/online", TIMEOUT_MS);
         if (body == null || body.isEmpty()) return out;
         try {
             JSONObject obj = new JSONObject(body);
@@ -327,7 +318,7 @@ public final class FreedomEconomyClient {
             req.put("buyer", buyer);
             req.put("items", items);
             req.put("price", price);
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/trade/send", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/trade/send", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -340,10 +331,9 @@ public final class FreedomEconomyClient {
             String u = URLEncoder.encode(username != null ? username : "", "UTF-8");
             String d = URLEncoder.encode(FreedomSecurityManager.computeDeviceHash(ctx), "UTF-8");
             String t = URLEncoder.encode(FreedomSecurityManager.getSessionToken(ctx), "UTF-8");
-            String url = FreedomSecurityManager.getPublicHttpBaseUrl(ctx)
-                    + "/api/economy/trade/inbox?username=" + u + "&device_hash=" + d;
-            if (!t.isEmpty()) url += "&session_token=" + t;
-            String body = httpGet(url);
+            String path = "/api/economy/trade/inbox?username=" + u + "&device_hash=" + d;
+            if (!t.isEmpty()) path += "&session_token=" + t;
+            String body = FreedomSecurityManager.apiGet(ctx, path, TIMEOUT_MS);
             if (body == null || body.isEmpty()) return new InboxResult(false, incoming, outgoing);
             JSONObject obj = new JSONObject(body);
             parseOffers(obj.optJSONArray("incoming"), incoming);
@@ -360,7 +350,7 @@ public final class FreedomEconomyClient {
             req.put("trade_id", tradeId);
             req.put("action", action);
             if (counterPrice > 0L) req.put("counter_price", counterPrice);
-            return parseApiResult(httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/economy/trade/respond", req));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/trade/respond", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }
@@ -420,62 +410,4 @@ public final class FreedomEconomyClient {
         }
     }
 
-    private static String httpGet(String urlStr) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
-                return readBounded(conn);
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-        return null;
-    }
-
-    private static String httpPost(String urlStr, JSONObject payload) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) {
-                os.write(bytes);
-                os.flush();
-            }
-            int code = conn.getResponseCode();
-            if (code >= 200 && code < 500) {
-                return readBounded(conn, code >= 400);
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-        return null;
-    }
-
-    private static String readBounded(HttpURLConnection conn) throws Exception {
-        return readBounded(conn, false);
-    }
-
-    private static String readBounded(HttpURLConnection conn, boolean errorStream) throws Exception {
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(
-                errorStream ? conn.getErrorStream() : conn.getInputStream(), StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            char[] buf = new char[4096];
-            int n;
-            while ((n = br.read(buf)) > 0 && sb.length() < MAX_BODY_CHARS) {
-                sb.append(buf, 0, Math.min(n, MAX_BODY_CHARS - sb.length()));
-            }
-            return sb.toString();
-        }
-    }
 }

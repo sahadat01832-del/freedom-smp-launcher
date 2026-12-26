@@ -85,6 +85,7 @@ public final class FreedomFloatingMenu {
         void onSetMapWaypoint(String name, double x, double z, boolean clear);
         void onSetMinimapActive(boolean active);
         int copyMinimapPixels(int[] outArgb, short[] outHeight);
+        int copyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta);
         void onSetVisualPolish(int flags);
         void onSetNameplateHud(boolean enabled);
         void onSendQuickCommand(String cmd);
@@ -101,6 +102,7 @@ public final class FreedomFloatingMenu {
     private static final String KEY_SHOW_ORB = "show_floating_orb";
     private static final String KEY_PERF_BOOST = "ultra_perf_boost_enabled";
     private static final String KEY_AUTO_FPS_TUNER = "auto_fps_tuner_enabled";
+    private static final String KEY_AUTO_FPS_RESET_V170 = "auto_fps_tuner_reset_v170";
     private static final String KEY_TARGET_FPS = "target_fps_cap";
     private static final String KEY_PERF_FLAGS = "ultra_perf_boost_flags";
     public static final int PERF_FLAG_CAVE_CULLING = 1;
@@ -412,6 +414,12 @@ public final class FreedomFloatingMenu {
             @Override public int copyMinimapPixels(int[] outArgb, short[] outHeight) {
                 try { return callbacks.copyMinimapPixels(outArgb, outHeight); } catch (Throwable ignored) { return 0; }
             }
+            @Override public int copyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta) {
+                try { return callbacks.copyMinimapSnapshot(outArgb, outHeight, outMeta); } catch (Throwable ignored) { return 0; }
+            }
+            @Override public void onSendQuickCommand(String cmd) {
+                try { callbacks.onSendQuickCommand(cmd); } catch (Throwable ignored) {}
+            }
         }, hubExec);
         if (!this.currentUsername.isEmpty()) {
             this.mapOverlay.setUsername(this.currentUsername);
@@ -430,8 +438,15 @@ public final class FreedomFloatingMenu {
 
     public static boolean isAutoFpsTunerEnabledPref(Context ctx) {
         if (ctx == null) return false;
-        boolean defOn = FreedomGraphicsProbe.isBudgetDevice(ctx);
-        return ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_FPS_TUNER, defOn);
+        SharedPreferences sp = ctx.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(KEY_AUTO_FPS_RESET_V170, false)) {
+            sp.edit()
+                    .putBoolean(KEY_AUTO_FPS_TUNER, false)
+                    .putBoolean(KEY_AUTO_FPS_RESET_V170, true)
+                    .apply();
+            return false;
+        }
+        return sp.getBoolean(KEY_AUTO_FPS_TUNER, false);
     }
 
     /** FPS cap values offered in the Graphics tab (30/40/45/60/70/90/120). */
@@ -2804,8 +2819,8 @@ public final class FreedomFloatingMenu {
                 perfBoostEnabled = false;
                 perfBoostFlags = PERF_FLAGS_ALL;
                 savePerfBoostPref(activity, false, PERF_FLAGS_ALL);
-                autoFpsTunerEnabled = FreedomGraphicsProbe.isBudgetDevice(activity);
-                saveAutoFpsTunerPref(activity, autoFpsTunerEnabled);
+                autoFpsTunerEnabled = false;
+                saveAutoFpsTunerPref(activity, false);
                 saveTargetFpsPref(activity, 60);
                 callbacks.onApplyShader("");
                 activeShader = "";

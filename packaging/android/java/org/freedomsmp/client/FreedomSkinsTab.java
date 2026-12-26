@@ -400,7 +400,10 @@ public final class FreedomSkinsTab {
                     body.put("model", model);
                     body.put("skin_id", skinId);
                     body.put("png_b64", Base64.encodeToString(bytes, Base64.NO_WRAP));
-                    httpPost(FreedomSecurityManager.getPublicHttpBaseUrl(ctx) + "/api/features/skin/set", body);
+                    String res = FreedomSecurityManager.apiPost(ctx, "/api/features/skin/set", body, 6000);
+                    if (res == null) {
+                        android.util.Log.d("FreedomSkins", "Skin cloud sync skipped/offline (applied locally)");
+                    }
                 } catch (Throwable ignored) {}
             }
         });
@@ -415,7 +418,7 @@ public final class FreedomSkinsTab {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    String raw = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(appCtx) + "/api/features/event/active");
+                    String raw = FreedomSecurityManager.apiGet(appCtx, "/api/features/event/active", 5000);
                     if (raw == null || raw.isEmpty()) return;
                     JSONObject obj = new JSONObject(raw);
                     boolean active = obj.optBoolean("active", false);
@@ -509,45 +512,6 @@ public final class FreedomSkinsTab {
         return bos.toByteArray();
     }
 
-    private static String httpGet(String urlStr) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(5000);
-            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    StringBuilder sb = new StringBuilder();
-                    String line;
-                    while ((line = br.readLine()) != null && sb.length() < 65536) sb.append(line);
-                    return sb.toString();
-                }
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-        return null;
-    }
-
-    private static void httpPost(String urlStr, JSONObject body) {
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(urlStr).openConnection();
-            conn.setRequestMethod("POST");
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(5000);
-            conn.setDoOutput(true);
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            byte[] b = body.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = conn.getOutputStream()) { os.write(b); os.flush(); }
-            conn.getResponseCode();
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
-    }
-
     private static void renderAchievementsCard(
             final Activity activity,
             LinearLayout container,
@@ -608,8 +572,7 @@ public final class FreedomSkinsTab {
             @Override public void run() {
                 try {
                     String u = URLEncoder.encode(username.trim(), "UTF-8");
-                    String raw = httpGet(FreedomSecurityManager.getPublicHttpBaseUrl(appCtx)
-                            + "/api/features/profile?username=" + u);
+                    String raw = FreedomSecurityManager.apiGet(appCtx, "/api/features/profile?username=" + u, 5000);
                     if (raw == null || raw.isEmpty()) return;
                     JSONObject o = new JSONObject(raw);
                     if (!o.optBoolean("ok", false)) return;

@@ -631,15 +631,112 @@ public final class FreedomSecurityManager {
         return lease != null ? lease.optString("session_token", "") : "";
     }
 
-    /** Maps udp://host:port or http(s)://host:port to the public HTTP Economy/Trade base URL. */
-    public static String getPublicHttpBaseUrl(Context ctx) {
+    /** Returns the raw configured API endpoint (`udp://host:port` or `http(s)://host:port`). */
+    public static String getRawApiBaseUrl(Context ctx) {
         String raw = DEFAULT_SECURITY_API_URL;
         if (ctx != null) {
             raw = ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .getString(KEY_SECURITY_API_URL, DEFAULT_SECURITY_API_URL);
         }
         if (raw == null || raw.trim().isEmpty()) raw = DEFAULT_SECURITY_API_URL;
-        raw = stripTrailingSlash(raw.trim());
+        return stripTrailingSlash(raw.trim());
+    }
+
+    /**
+     * Unified GET helper: transparently tunnels `/api/*` requests through signed chunked
+     * FSMP OP_API_PROXY (0x07) when the configured endpoint is `udp://`, or uses direct
+     * HTTP/HTTPS when on LAN.
+     */
+    public static String apiGet(Context ctx, String pathAndQuery, int timeoutMs) {
+        if (pathAndQuery == null || pathAndQuery.isEmpty()) return null;
+        String base = getRawApiBaseUrl(ctx);
+        FreedomSecurityUdpClient.UdpEndpoint udp = FreedomSecurityUdpClient.parseUdpUrl(base);
+        if (udp != null) {
+            int qIdx = pathAndQuery.indexOf('?');
+            String path = qIdx >= 0 ? pathAndQuery.substring(0, qIdx) : pathAndQuery;
+            String query = qIdx >= 0 ? pathAndQuery.substring(qIdx + 1) : "";
+            FreedomSecurityUdpClient.ApiResponse res = FreedomSecurityUdpClient.apiProxy(
+                    udp.host, udp.port, "GET", path, query, "", DEFAULT_HANDSHAKE_SECRET);
+            if (res != null && res.status >= 200 && res.status < 300) {
+                return res.body;
+            }
+            return null;
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(base + pathAndQuery).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
+                return readHttpBounded(conn, false, 262_144);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    /**
+     * Unified POST helper: transparently tunnels `/api/*` requests through signed chunked
+     * FSMP OP_API_PROXY (0x07) when the configured endpoint is `udp://`, or uses direct
+     * HTTP/HTTPS when on LAN. Returns response body for HTTP 200..499, else null.
+     */
+    public static String apiPost(Context ctx, String path, JSONObject payload, int timeoutMs) {
+        if (path == null || path.isEmpty()) return null;
+        String bodyStr = payload != null ? payload.toString() : "{}";
+        String base = getRawApiBaseUrl(ctx);
+        FreedomSecurityUdpClient.UdpEndpoint udp = FreedomSecurityUdpClient.parseUdpUrl(base);
+        if (udp != null) {
+            FreedomSecurityUdpClient.ApiResponse res = FreedomSecurityUdpClient.apiProxy(
+                    udp.host, udp.port, "POST", path, "", bodyStr, DEFAULT_HANDSHAKE_SECRET);
+            if (res != null && res.status >= 200 && res.status < 500) {
+                return res.body;
+            }
+            return null;
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(base + path).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            byte[] bytes = bodyStr.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+                os.flush();
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 500) {
+                return readHttpBounded(conn, code >= 400, 262_144);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private static String readHttpBounded(HttpURLConnection conn, boolean errorStream, int maxChars) throws Exception {
+        InputStream is = errorStream ? conn.getErrorStream() : conn.getInputStream();
+        if (is == null) return "";
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            char[] buf = new char[4096];
+            int n;
+            while ((n = br.read(buf)) > 0 && sb.length() < maxChars) {
+                sb.append(buf, 0, Math.min(n, maxChars - sb.length()));
+            }
+            return sb.toString();
+        }
+    }
+
+    /** Maps udp://host:port or http(s)://host:port to the public HTTP Economy/Trade base URL. */
+    public static String getPublicHttpBaseUrl(Context ctx) {
+        String raw = getRawApiBaseUrl(ctx);
         if (raw.startsWith("udp://")) {
             return "http://" + raw.substring("udp://".length());
         }

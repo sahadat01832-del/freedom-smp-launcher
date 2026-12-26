@@ -356,6 +356,45 @@ pub extern "system" fn freedom_native_copy_minimap_pixels<'local>(
     })
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeCopyMinimapSnapshot")]
+pub extern "system" fn freedom_native_copy_minimap_snapshot<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+    out_argb: jni::objects::JIntArray<'local>,
+    out_height: jni::objects::JShortArray<'local>,
+    out_meta: jni::objects::JLongArray<'local>,
+) -> jni::sys::jint {
+    use std::cell::RefCell;
+    const LEN: usize = horizon_client::freedom_bridge::MINIMAP_TEX_LEN;
+    thread_local! {
+        static SCRATCH: RefCell<(Vec<i32>, Vec<i16>)> =
+            RefCell::new((vec![0i32; LEN], vec![0i16; LEN]));
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (argb_buf, height_buf) = &mut *guard;
+        let mut meta = [0i64; 4];
+        let tag = horizon_client::freedom_bridge::copy_minimap_snapshot_with_meta(
+            argb_buf,
+            height_buf,
+            Some(&mut meta),
+        );
+        if tag == 0 {
+            return 0;
+        }
+        if env.set_int_array_region(&out_argb, 0, argb_buf).is_err() {
+            return 0;
+        }
+        if env.set_short_array_region(&out_height, 0, height_buf).is_err() {
+            return 0;
+        }
+        if env.set_long_array_region(&out_meta, 0, &meta).is_err() {
+            return 0;
+        }
+        tag
+    })
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetVisualPolish")]
 pub extern "system" fn freedom_native_set_visual_polish(
     _env: jni::JNIEnv<'_>,

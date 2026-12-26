@@ -628,4 +628,92 @@ mod tests {
             failures.join("\n---\n")
         );
     }
+
+    #[test]
+    fn all_22_bundled_hshader_files_parse_check_and_naga_validate() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/android/gradle-assets/shaderpacks");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hshader"))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths.len(),
+            22,
+            "expected 22 bundled .hshader files in {}",
+            dir.display()
+        );
+        let mut failures = Vec::new();
+        for path in &paths {
+            let label = path.file_name().unwrap_or_default().to_string_lossy();
+            let pack = match Pack::read(path) {
+                Ok(p) => p,
+                Err(e) => {
+                    failures.push(format!("{label}: Pack::read failed: {e}"));
+                    continue;
+                }
+            };
+            let report = match check(&pack) {
+                Ok(r) => r,
+                Err(p) => {
+                    failures.push(format!("{label}: check failed: {p:?}"));
+                    continue;
+                }
+            };
+            // Validate every individual stage returned by check() with Naga.
+            for stage in &report.stages {
+                if stage.kind == StageKind::Material {
+                    continue;
+                }
+                match naga::front::wgsl::parse_str(&stage.source) {
+                    Ok(m) => {
+                        if let Err(e) = naga::valid::Validator::new(
+                            naga::valid::ValidationFlags::all(),
+                            naga::valid::Capabilities::all(),
+                        )
+                        .validate(&m)
+                        {
+                            failures.push(format!(
+                                "{label} ({}): naga validate failed: {e:?}",
+                                stage.file
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        failures.push(format!(
+                            "{label} ({}): wgsl parse failed: {}",
+                            stage.file,
+                            e.emit_to_string(&stage.source)
+                        ));
+                    }
+                }
+            }
+            if let Some(mat) = report.stages.iter().find(|s| s.kind == StageKind::Material) {
+                let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
+                let tags = pack.manifest.sprite_tags(std::iter::empty());
+                let materials = pack.manifest.sprite_materials(std::iter::empty());
+                match module(mat, vertex, &tags, &materials, report.material_fog) {
+                    Ok(m) => {
+                        if let Err(e) = naga::valid::Validator::new(
+                            naga::valid::ValidationFlags::all(),
+                            naga::valid::Capabilities::all(),
+                        )
+                        .validate(&m)
+                        {
+                            failures.push(format!("{label} (material): naga validate failed: {e:?}"));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{label} (material): {e}")),
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} bundled .hshader file(s) failed validation:\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
 }

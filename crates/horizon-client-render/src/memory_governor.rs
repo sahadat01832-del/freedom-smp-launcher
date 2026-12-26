@@ -63,7 +63,7 @@ pub fn flags() -> &'static Phase4Flags {
         packed_terrain: env_flag(FLAG_PACKED_TERRAIN, false),
         greedy_mesh: env_flag(FLAG_GREEDY_MESH, true),
         render_thread: env_flag(FLAG_RENDER_THREAD, false),
-        frame_governor: env_flag(FLAG_FRAME_GOVERNOR, true),
+        frame_governor: env_flag(FLAG_FRAME_GOVERNOR, false),
         pipeline_cache: env_flag(FLAG_PIPELINE_CACHE, true),
         auto_lod: env_flag(FLAG_AUTO_LOD, true),
     })

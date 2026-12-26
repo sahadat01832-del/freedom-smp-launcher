@@ -222,6 +222,15 @@ fn global() -> &'static Mutex<Governor> {
 /// is on. Drains the stall pulse so a single stall counts once.
 pub fn observe_frame(in_gameplay: bool) -> bool {
     if !enabled() {
+        // Ensure stale stall signals or a previously elevated level never affect graphics.
+        let _ = crate::freedom_bridge::take_ui_stall_ms();
+        if let Some(lock) = GLOBAL.get()
+            && let Ok(mut gov) = lock.lock()
+            && gov.level != 0
+        {
+            gov.level = 0;
+            gov.calm_since_ms = None;
+        }
         return false;
     }
     let now = Instant::now();
@@ -375,5 +384,32 @@ mod tests {
         assert_eq!(o.fps_cap, Some(30));
         assert!(o.reduce_lod);
         // No field touches render_distance: the ladder never lowers it.
+    }
+
+    #[test]
+    fn disabled_governor_never_alters_settings_under_stress() {
+        // Default in v1.7.0 is OFF (100% manual control).
+        assert!(!enabled());
+        crate::freedom_bridge::set_thermal_status(6); // THERMAL_STATUS_SHUTDOWN
+        crate::freedom_bridge::note_ui_stall_ms(500);
+        for _ in 0..30 {
+            assert!(!observe_frame(true));
+        }
+        let o = overrides(true, true, 0, 100);
+        assert_eq!(
+            o,
+            Overrides {
+                taa: true,
+                oit: true,
+                particles: 0,
+                reduce_lod: false,
+                resolution_scale: 100,
+                fps_cap: None,
+            }
+        );
+        assert_eq!(effective_particles(0), 0);
+        assert_eq!(effective_particles(1), 1);
+        assert!(!reduce_lod());
+        crate::freedom_bridge::set_thermal_status(0);
     }
 }

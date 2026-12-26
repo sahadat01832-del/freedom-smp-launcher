@@ -1,5 +1,7 @@
 package org.freedomsmp.client;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
@@ -11,8 +13,11 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONObject;
 
 /**
  * Binary UDP "game-packet" transport (FSMP v1) for the Freedom SMP Security Hub API.
@@ -37,7 +42,29 @@ public final class FreedomSecurityUdpClient {
     public static final byte OP_TAMPER = 0x04;
     public static final byte OP_STATUS = 0x05;
     public static final byte OP_PLAYTIME = 0x06;
+    public static final byte OP_API_PROXY = 0x07;
     public static final byte OP_ERROR = (byte) 0xFF;
+
+    public static final int PROXY_SUB_REQ_CHUNK = 0x01;
+    public static final int PROXY_SUB_RESP_CHUNK = 0x02;
+    public static final int PROXY_SUB_REQ_RESEND = 0x03;
+    public static final int PROXY_SUB_REQ_ACK = 0x04;
+    public static final int PROXY_FLAG_GZIP = 0x01;
+    public static final int PROXY_CHUNK_HEADER_LEN = 10;
+    public static final int PROXY_MAX_CHUNK_DATA = 1150 - PROXY_CHUNK_HEADER_LEN;
+    public static final int PROXY_MAX_CHUNKS = 128;
+    public static final int PROXY_MAX_COMPRESSED_BYTES = 131_072;
+    public static final int PROXY_MAX_RAW_BYTES = 262_144;
+
+    public static final class ApiResponse {
+        public final int status;
+        public final String body;
+
+        public ApiResponse(int status, String body) {
+            this.status = status;
+            this.body = body != null ? body : "";
+        }
+    }
 
     public static final int HEADER_SIZE = 12;
     public static final int HMAC_SIZE = 16;
@@ -98,26 +125,37 @@ public final class FreedomSecurityUdpClient {
         }
     }
 
-    /**
-     * Builds a signed FSMP v1 binary frame.
-     * Throws IllegalArgumentException if UTF-8 payload exceeds MAX_PAYLOAD_BYTES (1150).
-     */
-    public static byte[] buildFrame(byte opCode, int reqId, String jsonPayload, String secret) {
-        byte[] payload = (jsonPayload != null ? jsonPayload : "{}").getBytes(StandardCharsets.UTF_8);
-        if (payload.length > MAX_PAYLOAD_BYTES) {
-            throw new IllegalArgumentException(
-                    "FSMP UDP payload exceeds max " + MAX_PAYLOAD_BYTES + " bytes: " + payload.length);
+    public static final class ParsedBinaryFrame {
+        public final byte opCode;
+        public final int reqId;
+        public final byte[] payload;
+
+        public ParsedBinaryFrame(byte opCode, int reqId, byte[] payload) {
+            this.opCode = opCode;
+            this.reqId = reqId;
+            this.payload = payload;
         }
-        int bodyLen = HEADER_SIZE + payload.length;
+    }
+
+    /**
+     * Builds a signed FSMP v1 binary frame from raw payload bytes.
+     */
+    public static byte[] buildBinaryFrame(byte opCode, int reqId, byte[] payload, String secret) {
+        byte[] data = payload != null ? payload : new byte[0];
+        if (data.length > MAX_PAYLOAD_BYTES) {
+            throw new IllegalArgumentException(
+                    "FSMP UDP payload exceeds max " + MAX_PAYLOAD_BYTES + " bytes: " + data.length);
+        }
+        int bodyLen = HEADER_SIZE + data.length;
         byte[] frame = new byte[bodyLen + HMAC_SIZE];
         System.arraycopy(MAGIC, 0, frame, 0, 4);
         frame[4] = VERSION;
         frame[5] = opCode;
         ByteBuffer.wrap(frame, 6, 4).order(ByteOrder.BIG_ENDIAN).putInt(reqId);
-        frame[10] = (byte) ((payload.length >>> 8) & 0xFF);
-        frame[11] = (byte) (payload.length & 0xFF);
-        if (payload.length > 0) {
-            System.arraycopy(payload, 0, frame, HEADER_SIZE, payload.length);
+        frame[10] = (byte) ((data.length >>> 8) & 0xFF);
+        frame[11] = (byte) (data.length & 0xFF);
+        if (data.length > 0) {
+            System.arraycopy(data, 0, frame, HEADER_SIZE, data.length);
         }
         byte[] tag = computeHmac16(frame, 0, bodyLen, secret);
         System.arraycopy(tag, 0, frame, bodyLen, HMAC_SIZE);
@@ -125,35 +163,38 @@ public final class FreedomSecurityUdpClient {
     }
 
     /**
-     * Parses and verifies an FSMP v1 reply frame using constant-time HMAC comparison.
-     * Returns null if magic, version, reqId, length, opcode, or HMAC is invalid.
+     * Builds a signed FSMP v1 binary frame.
+     * Throws IllegalArgumentException if UTF-8 payload exceeds MAX_PAYLOAD_BYTES (1150).
      */
-    public static ParsedFrame parseAndVerifyReply(
+    public static byte[] buildFrame(byte opCode, int reqId, String jsonPayload, String secret) {
+        byte[] payload = (jsonPayload != null ? jsonPayload : "{}").getBytes(StandardCharsets.UTF_8);
+        return buildBinaryFrame(opCode, reqId, payload, secret);
+    }
+
+    /**
+     * Parses and verifies an FSMP v1 binary reply frame using constant-time HMAC comparison.
+     */
+    public static ParsedBinaryFrame parseAndVerifyBinaryReply(
             byte[] packet, int length, byte expectedRequestOp, int expectedReqId, String secret) {
         if (packet == null || length < HEADER_SIZE + HMAC_SIZE || length > MAX_FRAME_BYTES) {
             return null;
         }
-        // 1. Magic "FSMP"
         if (packet[0] != MAGIC[0] || packet[1] != MAGIC[1]
                 || packet[2] != MAGIC[2] || packet[3] != MAGIC[3]) {
             return null;
         }
-        // 2. Version 0x01
         if (packet[4] != VERSION) {
             return null;
         }
-        // 3. Reply opcode must be (requestOp | 0x80) or 0xFF (error)
         byte replyOp = packet[5];
         byte expectedReplyOp = (byte) (expectedRequestOp | 0x80);
         if (replyOp != expectedReplyOp && replyOp != OP_ERROR) {
             return null;
         }
-        // 4. Exact reqId match
         int replyReqId = ByteBuffer.wrap(packet, 6, 4).order(ByteOrder.BIG_ENDIAN).getInt();
         if (replyReqId != expectedReqId) {
             return null;
         }
-        // 5. Payload length bounds and exact frame size match
         int payloadLen = ((packet[10] & 0xFF) << 8) | (packet[11] & 0xFF);
         if (payloadLen > MAX_PAYLOAD_BYTES) {
             return null;
@@ -162,14 +203,25 @@ public final class FreedomSecurityUdpClient {
         if (length != bodyLen + HMAC_SIZE) {
             return null;
         }
-        // 6. Constant-time 16-byte truncated HMAC-SHA256 verification
         byte[] expectedTag = computeHmac16(packet, 0, bodyLen, secret);
         byte[] receivedTag = Arrays.copyOfRange(packet, bodyLen, bodyLen + HMAC_SIZE);
         if (!MessageDigest.isEqual(expectedTag, receivedTag)) {
             return null;
         }
-        String json = new String(packet, HEADER_SIZE, payloadLen, StandardCharsets.UTF_8);
-        return new ParsedFrame(replyOp, replyReqId, json);
+        byte[] payload = Arrays.copyOfRange(packet, HEADER_SIZE, HEADER_SIZE + payloadLen);
+        return new ParsedBinaryFrame(replyOp, replyReqId, payload);
+    }
+
+    /**
+     * Parses and verifies an FSMP v1 reply frame using constant-time HMAC comparison.
+     * Returns null if magic, version, reqId, length, opcode, or HMAC is invalid.
+     */
+    public static ParsedFrame parseAndVerifyReply(
+            byte[] packet, int length, byte expectedRequestOp, int expectedReqId, String secret) {
+        ParsedBinaryFrame bin = parseAndVerifyBinaryReply(packet, length, expectedRequestOp, expectedReqId, secret);
+        if (bin == null) return null;
+        String json = new String(bin.payload, StandardCharsets.UTF_8);
+        return new ParsedFrame(bin.opCode, bin.reqId, json);
     }
 
     /**
@@ -230,6 +282,264 @@ public final class FreedomSecurityUdpClient {
             return null;
         }
         return null;
+    }
+
+    /**
+     * Sends a chunked, optionally gzip-compressed HTTP-style API request over the signed
+     * FSMP v1 UDP tunnel (OP_API_PROXY = 0x07). Supports payloads up to 128 KB compressed
+     * (256 KB uncompressed) with per-chunk upload ACKs and selective response resend pulls.
+     */
+    public static ApiResponse apiProxy(
+            String host,
+            int port,
+            String method,
+            String path,
+            String query,
+            String body,
+            String secret) {
+        if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535 || path == null || path.isEmpty()) {
+            return null;
+        }
+        byte[] rawEnvelope;
+        try {
+            JSONObject env = new JSONObject();
+            env.put("m", method != null ? method.trim().toUpperCase(java.util.Locale.ROOT) : "GET");
+            env.put("p", path);
+            env.put("q", query != null ? query : "");
+            env.put("b", body != null ? body : "");
+            rawEnvelope = env.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        }
+        if (rawEnvelope.length > PROXY_MAX_RAW_BYTES) return null;
+
+        byte[] gz = null;
+        if (rawEnvelope.length > 200) {
+            try { gz = gzipBytes(rawEnvelope); } catch (Throwable ignored) {}
+        }
+        boolean useGz = gz != null && gz.length < rawEnvelope.length;
+        byte[] payload = useGz ? gz : rawEnvelope;
+        if (payload.length > PROXY_MAX_COMPRESSED_BYTES) return null;
+        int chunkTotal = (payload.length + PROXY_MAX_CHUNK_DATA - 1) / PROXY_MAX_CHUNK_DATA;
+        if (chunkTotal <= 0 || chunkTotal > PROXY_MAX_CHUNKS) return null;
+
+        int reqId = RNG.nextInt();
+        int flags = useGz ? PROXY_FLAG_GZIP : 0;
+        byte[][] reqFrames = new byte[chunkTotal][];
+        for (int i = 0; i < chunkTotal; i++) {
+            int start = i * PROXY_MAX_CHUNK_DATA;
+            int len = Math.min(PROXY_MAX_CHUNK_DATA, payload.length - start);
+            byte[] p = new byte[PROXY_CHUNK_HEADER_LEN + len];
+            p[0] = (byte) PROXY_SUB_REQ_CHUNK;
+            p[1] = (byte) flags;
+            p[2] = (byte) ((i >>> 8) & 0xFF);
+            p[3] = (byte) (i & 0xFF);
+            p[4] = (byte) ((chunkTotal >>> 8) & 0xFF);
+            p[5] = (byte) (chunkTotal & 0xFF);
+            p[6] = (byte) ((payload.length >>> 24) & 0xFF);
+            p[7] = (byte) ((payload.length >>> 16) & 0xFF);
+            p[8] = (byte) ((payload.length >>> 8) & 0xFF);
+            p[9] = (byte) (payload.length & 0xFF);
+            System.arraycopy(payload, start, p, PROXY_CHUNK_HEADER_LEN, len);
+            reqFrames[i] = buildBinaryFrame(OP_API_PROXY, reqId, p, secret);
+        }
+
+        InetAddress address;
+        try {
+            address = InetAddress.getByName(host.trim());
+        } catch (Throwable err) {
+            return null;
+        }
+
+        byte[][] respChunks = null;
+        int respChunkTotal = -1;
+        int respTotalLen = -1;
+        int respFlags = 0;
+        int respReceived = 0;
+        boolean[] acked = new boolean[chunkTotal];
+
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setReceiveBufferSize(128 * 1024);
+            byte[] recvBuf = new byte[MAX_FRAME_BYTES + 64];
+
+            // Upload request chunks (per-chunk ACK + retry for multi-chunk requests like skins).
+            if (chunkTotal > 1) {
+                for (int i = 0; i < chunkTotal; i++) {
+                    boolean chunkDone = acked[i] || respChunkTotal > 0;
+                    for (int attempt = 0; attempt < MAX_ATTEMPTS && !chunkDone; attempt++) {
+                        socket.send(new DatagramPacket(reqFrames[i], reqFrames[i].length, address, port));
+                        long deadline = System.currentTimeMillis() + 650L;
+                        while (true) {
+                            long rem = deadline - System.currentTimeMillis();
+                            if (rem <= 0L) break;
+                            socket.setSoTimeout((int) rem);
+                            DatagramPacket rp = new DatagramPacket(recvBuf, recvBuf.length);
+                            try {
+                                socket.receive(rp);
+                            } catch (SocketTimeoutException te) {
+                                break;
+                            }
+                            ParsedBinaryFrame bf = parseAndVerifyBinaryReply(
+                                    rp.getData(), rp.getLength(), OP_API_PROXY, reqId, secret);
+                            if (bf == null || bf.payload.length < 2) continue;
+                            if (bf.opCode == OP_ERROR) return null;
+                            int sub = bf.payload[0] & 0xFF;
+                            if (sub == PROXY_SUB_REQ_ACK && bf.payload.length >= 6) {
+                                int aIdx = ((bf.payload[2] & 0xFF) << 8) | (bf.payload[3] & 0xFF);
+                                if (aIdx >= 0 && aIdx < chunkTotal) acked[aIdx] = true;
+                                if (aIdx == i) { chunkDone = true; break; }
+                            } else if (sub == PROXY_SUB_RESP_CHUNK && bf.payload.length > PROXY_CHUNK_HEADER_LEN) {
+                                int ct = ((bf.payload[4] & 0xFF) << 8) | (bf.payload[5] & 0xFF);
+                                int tl = ((bf.payload[6] & 0xFF) << 24)
+                                        | ((bf.payload[7] & 0xFF) << 16)
+                                        | ((bf.payload[8] & 0xFF) << 8)
+                                        | (bf.payload[9] & 0xFF);
+                                int ci = ((bf.payload[2] & 0xFF) << 8) | (bf.payload[3] & 0xFF);
+                                if (ct > 0 && ct <= PROXY_MAX_CHUNKS && tl > 0 && tl <= PROXY_MAX_COMPRESSED_BYTES && ci < ct) {
+                                    if (respChunks == null) {
+                                        respChunks = new byte[ct][];
+                                        respChunkTotal = ct;
+                                        respTotalLen = tl;
+                                        respFlags = bf.payload[1] & 0xFF;
+                                    }
+                                    if (respChunks[ci] == null && ct == respChunkTotal && tl == respTotalLen) {
+                                        respChunks[ci] = Arrays.copyOfRange(bf.payload, PROXY_CHUNK_HEADER_LEN, bf.payload.length);
+                                        respReceived++;
+                                    }
+                                    chunkDone = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!chunkDone) return null;
+                    if (respChunkTotal > 0 && respReceived >= respChunkTotal) break;
+                }
+            } else {
+                socket.send(new DatagramPacket(reqFrames[0], reqFrames[0].length, address, port));
+            }
+
+            // Receive all response chunks with selective resend pulls (up to 4 rounds).
+            for (int round = 0; round < 4 && (respChunkTotal <= 0 || respReceived < respChunkTotal); round++) {
+                if (round > 0) {
+                    if (respChunkTotal <= 0) {
+                        for (byte[] rf : reqFrames) {
+                            socket.send(new DatagramPacket(rf, rf.length, address, port));
+                            if (reqFrames.length > 1) {
+                                try { Thread.sleep(3L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return null; }
+                            }
+                        }
+                    } else {
+                        int missing = 0;
+                        for (int i = 0; i < respChunkTotal && missing < 64; i++) {
+                            if (respChunks[i] == null) missing++;
+                        }
+                        if (missing > 0) {
+                            byte[] pull = new byte[2 + missing * 2];
+                            pull[0] = (byte) PROXY_SUB_REQ_RESEND;
+                            pull[1] = (byte) missing;
+                            int wp = 2;
+                            for (int i = 0; i < respChunkTotal && wp < pull.length; i++) {
+                                if (respChunks[i] == null) {
+                                    pull[wp++] = (byte) ((i >>> 8) & 0xFF);
+                                    pull[wp++] = (byte) (i & 0xFF);
+                                }
+                            }
+                            byte[] pullFrame = buildBinaryFrame(OP_API_PROXY, reqId, pull, secret);
+                            socket.send(new DatagramPacket(pullFrame, pullFrame.length, address, port));
+                        }
+                    }
+                }
+                long idleMs = (respChunkTotal <= 0) ? 1000L : 500L;
+                long deadline = System.currentTimeMillis() + idleMs;
+                while (respChunkTotal <= 0 || respReceived < respChunkTotal) {
+                    long rem = deadline - System.currentTimeMillis();
+                    if (rem <= 0L) break;
+                    socket.setSoTimeout((int) rem);
+                    DatagramPacket rp = new DatagramPacket(recvBuf, recvBuf.length);
+                    try {
+                        socket.receive(rp);
+                    } catch (SocketTimeoutException te) {
+                        break;
+                    }
+                    ParsedBinaryFrame bf = parseAndVerifyBinaryReply(
+                            rp.getData(), rp.getLength(), OP_API_PROXY, reqId, secret);
+                    if (bf == null || bf.payload.length < 2) continue;
+                    if (bf.opCode == OP_ERROR) return null;
+                    if ((bf.payload[0] & 0xFF) != PROXY_SUB_RESP_CHUNK || bf.payload.length <= PROXY_CHUNK_HEADER_LEN) {
+                        continue;
+                    }
+                    int ct = ((bf.payload[4] & 0xFF) << 8) | (bf.payload[5] & 0xFF);
+                    int tl = ((bf.payload[6] & 0xFF) << 24)
+                            | ((bf.payload[7] & 0xFF) << 16)
+                            | ((bf.payload[8] & 0xFF) << 8)
+                            | (bf.payload[9] & 0xFF);
+                    int ci = ((bf.payload[2] & 0xFF) << 8) | (bf.payload[3] & 0xFF);
+                    if (ct <= 0 || ct > PROXY_MAX_CHUNKS || tl <= 0 || tl > PROXY_MAX_COMPRESSED_BYTES || ci >= ct) {
+                        continue;
+                    }
+                    if (respChunks == null) {
+                        respChunks = new byte[ct][];
+                        respChunkTotal = ct;
+                        respTotalLen = tl;
+                        respFlags = bf.payload[1] & 0xFF;
+                    }
+                    if (ct == respChunkTotal && tl == respTotalLen && respChunks[ci] == null) {
+                        respChunks[ci] = Arrays.copyOfRange(bf.payload, PROXY_CHUNK_HEADER_LEN, bf.payload.length);
+                        respReceived++;
+                        deadline = System.currentTimeMillis() + 500L;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
+
+        if (respChunks == null || respReceived < respChunkTotal || respTotalLen <= 0) {
+            return null;
+        }
+        byte[] joined = new byte[respTotalLen];
+        int pos = 0;
+        for (int i = 0; i < respChunkTotal; i++) {
+            byte[] part = respChunks[i];
+            if (part == null || pos + part.length > joined.length) return null;
+            System.arraycopy(part, 0, joined, pos, part.length);
+            pos += part.length;
+        }
+        if (pos != respTotalLen) return null;
+
+        try {
+            byte[] plain = ((respFlags & PROXY_FLAG_GZIP) != 0)
+                    ? gunzipBounded(joined, PROXY_MAX_RAW_BYTES)
+                    : joined;
+            JSONObject obj = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+            return new ApiResponse(obj.optInt("s", 200), obj.optString("b", ""));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static byte[] gzipBytes(byte[] raw) throws IOException {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        try (GZIPOutputStream gz = new GZIPOutputStream(bos)) {
+            gz.write(raw);
+        }
+        return bos.toByteArray();
+    }
+
+    private static byte[] gunzipBounded(byte[] compressed, int maxBytes) throws IOException {
+        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            int n;
+            while ((n = gz.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IOException("Gzip output exceeds limit");
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        }
     }
 
     public static byte[] computeHmac16(byte[] data, int offset, int length, String secret) {

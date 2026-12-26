@@ -49,6 +49,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native String nativeGetPlayerPosJson();
     private native void nativeSetMinimapActive(boolean active);
     private native int nativeCopyMinimapPixels(int[] outArgb, short[] outHeight);
+    private native int nativeCopyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta);
     private native void nativeSetVisualPolish(int flags);
     private native void nativeSetNameplateHud(boolean enabled);
     private native void nativeSendQuickCommand(String cmd);
@@ -365,6 +366,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     }
                     @Override public int copyMinimapPixels(int[] outArgb, short[] outHeight) {
                         try { return nativeCopyMinimapPixels(outArgb, outHeight); } catch (Throwable ignored) { return 0; }
+                    }
+                    @Override public int copyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta) {
+                        try { return nativeCopyMinimapSnapshot(outArgb, outHeight, outMeta); } catch (Throwable ignored) { return 0; }
                     }
                     @Override public void onSetVisualPolish(int flags) {
                         try { nativeSetVisualPolish(flags); } catch (Throwable ignored) {}

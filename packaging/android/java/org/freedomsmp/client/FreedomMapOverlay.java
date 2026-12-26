@@ -5,39 +5,35 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
-import android.graphics.Rect;
-import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.text.InputType;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
@@ -45,39 +41,43 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * REAL Live 2D & 3D Terrain Satellite Map backed by Horizon's minimap.rs chunk renderer.
- * - Background thread copies 128x128 vanilla MapColor ARGB pixels + heightmap via zero-alloc JNI.
- * - 2D Mode: renders actual live Minecraft terrain bitmap, water depth, cave mode, chunk borders,
- *   remote players (only with has_pos=true), waypoints, and directional player arrow.
- * - 3D Mode: renders a TRUE tilted height-extruded isometric relief terrain rasterizer with
- *   directional slope shading, extruded cliff/side walls, and elevated 3D player/waypoint pins.
- * - Master HUD toggle supported cleanly via setMasterHidden(boolean).
+ * Xaero-Style Persistent World Map + Crisp Corner Minimap backed by Horizon's real `minimap.rs`
+ * terrain renderer + `FreedomWorldMapStore` (512x512 persistent region cache, 0% extra server CPU).
+ *
+ * - Mode A (Corner Minimap): top-right draggable S/M/L square/circle HUD, North-Lock or
+ *   Rotate-With-Player, live coords + Y + N/E/S/W rim labels, nearby online players,
+ *   directional waypoint edge arrows, 1-tap expands to Fullscreen World Map.
+ * - Mode B (Fullscreen World Map): Google-Maps-style 1-finger pan + 2-finger pinch-zoom
+ *   (0.25x..8x), Surface/Cave toggle, Chunk Grid, multi-waypoint create/edit/delete/toggle/TP,
+ *   and live online players fetched via OP_API_PROXY (0x07) off the UI thread.
  */
 public final class FreedomMapOverlay {
-    public static final int TEX_SIZE = 128;
+    public static final int TEX_SIZE = FreedomWorldMapStore.TEX_SIZE;
     private static final int TEX_LEN = TEX_SIZE * TEX_SIZE;
-    private static final short HEIGHT_EMPTY = Short.MIN_VALUE;
+    private static final String PREFS = "freedom_map_prefs";
+    private static final String KEY_CHUNK_BORDERS = "chunk_borders";
+    private static final String KEY_MM_ROTATE = "mm_rotate";
+    private static final String KEY_MM_ROUND = "mm_round";
+    private static final String KEY_MM_SIZE = "mm_size"; // 0=S(110dp), 1=M(145dp), 2=L(185dp)
+    private static final int[] MM_SIZES_DP = {110, 145, 185};
+    private static final String[] MM_SIZE_LABELS = {"S", "M", "L"};
+
+    private static final int COL_BG = 0xEA070B14;
+    private static final int COL_GOLD = 0xFFF59E0B;
+    private static final int COL_CYAN = 0xFF38BDF8;
+    private static final int COL_EMERALD = 0xFF10B981;
+    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_MUTED = 0xFF94A3B8;
 
     public interface Host {
         String getPlayerPosJson();
         void onSetWaypoint(String name, double x, double z, boolean clear);
         void onSetMinimapActive(boolean active);
         int copyMinimapPixels(int[] outArgb, short[] outHeight);
+        int copyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta);
+        void onSendQuickCommand(String cmd);
     }
-
-    private static final String PREFS = "freedom_map_prefs";
-    private static final String KEY_WP_NAME = "wp_name";
-    private static final String KEY_WP_X = "wp_x";
-    private static final String KEY_WP_Z = "wp_z";
-    private static final String KEY_WP_SET = "wp_set";
-    private static final String KEY_CHUNK_BORDERS = "chunk_borders";
-
-    private static final int COL_BG = 0xE6070B14;
-    private static final int COL_GOLD = 0xFFF59E0B;
-    private static final int COL_CYAN = 0xFF38BDF8;
-    private static final int COL_EMERALD = 0xFF10B981;
-    private static final int COL_ROSE = 0xFFF43F5E;
-    private static final int COL_TEXT = 0xFFF1F5F9;
 
     private static final class MapPlayer {
         final String name;
@@ -93,8 +93,7 @@ public final class FreedomMapOverlay {
     private final WindowManager wm;
     private final Host host;
     private final ExecutorService exec;
-    // Dedicated fast thread for zero-alloc minimap terrain pulls so HTTP timeouts
-    // on `hubExec` never stall the live satellite map on "Waiting for live chunks...".
+    private final FreedomWorldMapStore store;
     private final ExecutorService terrainExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "freedom-map-terrain");
@@ -108,67 +107,77 @@ public final class FreedomMapOverlay {
     private boolean masterHidden = false;
     private boolean attached = false;
     private boolean compassAttached = false;
-    private boolean mode3d = false;
     private boolean fullscreen = false;
     private boolean showChunkBorders = true;
-    private volatile boolean isCaveLayer = false;
+    private boolean mmRotate = false;
+    private boolean mmRound = false;
+    private int mmSizeIdx = 1; // M (145dp)
+    private boolean viewCave = false;
+    private volatile boolean autoCaveDetected = false;
+    private boolean manualLayerOverride = false;
     private volatile boolean hasRealTerrain = false;
-    private float zoom = 1.5f; // screen px per block
-    private float opacity = 0.92f;
-    private int mapWdp = 204;
-    private int mapHdp = 160;
+
+    // Fullscreen camera state (world coords + screen px/block)
+    private double camX = 0.0, camZ = 0.0;
+    private float fsZoom = 1.5f;
+    private float mmZoom = 1.0f;
     private String selfName = "";
     private double selfX = 0, selfY = 64, selfZ = 0;
     private float selfYaw = 0f;
+    private int selfDimCode = 0;
     private String selfDim = "Overworld";
-    private String wpName = "";
-    private double wpX = 0, wpZ = 0;
-    private boolean wpActive = false;
+    private List<FreedomWorldMapStore.Waypoint> waypoints;
     private volatile List<MapPlayer> remotePlayers = new ArrayList<>();
 
-    // Preallocated zero-churn terrain buffers (touched ONLY on exec thread except swapped Bitmap upload)
     private final int[] rawArgb = new int[TEX_LEN];
     private final short[] rawHeight = new short[TEX_LEN];
-    private final int[] isoArgb = new int[TEX_LEN];
-    private final Bitmap terrain2dBmp = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888);
-    private final Bitmap terrain3dBmp = Bitmap.createBitmap(TEX_SIZE, TEX_SIZE, Bitmap.Config.ARGB_8888);
-    private final Object bmpLock = new Object();
-    private static final float ISO_TILT_Y = 0.72f;
+    private final long[] metaBuf = new long[4];
+    private final long[] snapshotBuf = new long[4];
     private volatile int lastTerrainSeq = 0;
-    private volatile int terrainBaseY = 64;
-    private volatile float lastReliefScale = 0.55f;
     private volatile boolean terrainPullInFlight = false;
     private long lastTerrainPullMs = 0L;
     private long lastNetPushMs = 0L;
+    private long lastBadgePushMs = 0L;
     private long lastAttachWarnMs = 0L;
-    private final long[] snapshotBuf = new long[4];
 
     private FrameLayout root;
+    private LinearLayout fsToolbar;
+    private FrameLayout fsControls;
+    private TextView mmFooter;
+    private TextView layerBtn, gridBtn, rotBtn, shapeBtn, sizeBtn, wpBtn, playersBtn;
     private MapCanvasView canvas;
     private WindowManager.LayoutParams params;
+    private int cornerX = -1, cornerY = -1;
     private TextView compassPill;
     private WindowManager.LayoutParams compassParams;
-    private TextView modeBadge;
-    private int savedW, savedH;
+    private ScaleGestureDetector scaleDetector;
+    private GestureDetector gestureDetector;
+
+    private final Runnable invalidateUi = new Runnable() {
+        @Override public void run() {
+            if (visible && canvas != null) canvas.invalidate();
+        }
+    };
 
     private final Runnable tickTask = new Runnable() {
         @Override public void run() {
-            if ((!visible && !wpActive) || masterHidden) return;
+            boolean hasTarget = activeTargetWaypoint() != null;
+            if ((!visible && !hasTarget) || masterHidden) return;
             if (visible && !attached) ensureAttached();
-            if (wpActive && !compassAttached) ensureCompassAttached();
+            if (hasTarget && !compassAttached && !fullscreen) ensureCompassAttached();
             readLocalPos();
             updateCompassPill();
             long now = System.currentTimeMillis();
-            if (visible && !terrainPullInFlight && (now - lastTerrainPullMs) >= 180L) {
+            if (visible && !terrainPullInFlight && (now - lastTerrainPullMs) >= 200L) {
                 lastTerrainPullMs = now;
                 pullRealTerrainAsync();
             }
             if (visible && canvas != null) canvas.invalidate();
-            if (now - lastNetPushMs >= 1500L) {
+            if (now - lastNetPushMs >= 2500L) {
                 lastNetPushMs = now;
-                syncMapAndBadgesAsync();
+                syncMapAsync(now - lastBadgePushMs >= 10_000L);
             }
-            ui.postDelayed(this, visible ? 100L : 200L);
+            ui.postDelayed(this, visible ? (fullscreen ? 120L : 140L) : 250L);
         }
     };
 
@@ -177,19 +186,33 @@ public final class FreedomMapOverlay {
         this.wm = activity.getWindowManager();
         this.host = host;
         this.exec = exec;
+        this.store = new FreedomWorldMapStore(activity);
         SharedPreferences sp = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        this.wpActive = sp.getBoolean(KEY_WP_SET, false);
-        this.wpName = sp.getString(KEY_WP_NAME, "Home");
-        this.wpX = Double.longBitsToDouble(sp.getLong(KEY_WP_X, 0L));
-        this.wpZ = Double.longBitsToDouble(sp.getLong(KEY_WP_Z, 0L));
         this.showChunkBorders = sp.getBoolean(KEY_CHUNK_BORDERS, true);
+        this.mmRotate = sp.getBoolean(KEY_MM_ROTATE, false);
+        this.mmRound = sp.getBoolean(KEY_MM_ROUND, false);
+        this.mmSizeIdx = Math.max(0, Math.min(2, sp.getInt(KEY_MM_SIZE, 1)));
+        this.waypoints = store.loadWaypoints();
+        pushTargetWaypointToRust();
+        setupGestures();
     }
 
     public void setUsername(String u) {
         if (u != null && !u.trim().isEmpty()) selfName = u.trim();
     }
 
+    public void setServerKey(String key) {
+        store.setServerKey(key);
+        waypoints = store.loadWaypoints();
+        pushTargetWaypointToRust();
+    }
+
     public boolean isVisible() { return visible; }
+
+    public void openFullscreen() {
+        if (!visible) show();
+        if (!fullscreen) toggleFullscreen();
+    }
 
     public void setMasterHidden(boolean hidden) {
         if (this.masterHidden == hidden) return;
@@ -203,11 +226,11 @@ public final class FreedomMapOverlay {
                 if (root != null) root.setVisibility(View.VISIBLE);
                 ensureAttached();
             }
-            if (wpActive) {
+            if (activeTargetWaypoint() != null && !fullscreen) {
                 if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
                 ensureCompassAttached();
             }
-            if (visible || wpActive) {
+            if (visible || activeTargetWaypoint() != null) {
                 ui.removeCallbacks(tickTask);
                 ui.post(tickTask);
             }
@@ -226,7 +249,7 @@ public final class FreedomMapOverlay {
         if (!masterHidden) {
             ensureAttached();
             if (root != null) root.setVisibility(View.VISIBLE);
-            if (wpActive) {
+            if (activeTargetWaypoint() != null && !fullscreen) {
                 ensureCompassAttached();
                 if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
             }
@@ -237,16 +260,19 @@ public final class FreedomMapOverlay {
 
     public void hide() {
         visible = false;
+        fullscreen = false;
         try { host.onSetMinimapActive(false); } catch (Throwable ignored) {}
+        store.flushDirtyAsync();
         if (root != null && attached) root.setVisibility(View.GONE);
         detachMap();
-        if (!wpActive) {
+        if (activeTargetWaypoint() == null) {
             ui.removeCallbacks(tickTask);
             detachCompass();
         }
     }
 
     public void onPause() {
+        store.flushDirtyAsync();
         detachMap();
         detachCompass();
         ui.removeCallbacks(tickTask);
@@ -258,10 +284,10 @@ public final class FreedomMapOverlay {
             try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
             ensureAttached();
             if (root != null) root.setVisibility(View.VISIBLE);
-            if (wpActive) ensureCompassAttached();
+            if (activeTargetWaypoint() != null && !fullscreen) ensureCompassAttached();
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
-        } else if (wpActive) {
+        } else if (activeTargetWaypoint() != null) {
             ensureCompassAttached();
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
@@ -275,10 +301,7 @@ public final class FreedomMapOverlay {
         detachMap();
         detachCompass();
         try { terrainExec.shutdownNow(); } catch (Throwable ignored) {}
-        synchronized (bmpLock) {
-            if (!terrain2dBmp.isRecycled()) terrain2dBmp.recycle();
-            if (!terrain3dBmp.isRecycled()) terrain3dBmp.recycle();
-        }
+        store.destroy();
     }
 
     private void readLocalPos() {
@@ -288,8 +311,8 @@ public final class FreedomMapOverlay {
                 selfY = snapshotBuf[1] / 1000.0;
                 selfZ = snapshotBuf[2] / 1000.0;
                 selfYaw = ((int) (snapshotBuf[3] & 0xffffffffL)) / 10.0f;
-                int dimCode = (int) (snapshotBuf[3] >> 32);
-                selfDim = dimCode == 1 ? "Nether" : (dimCode == 2 ? "End" : "Overworld");
+                selfDimCode = (int) (snapshotBuf[3] >> 32);
+                selfDim = selfDimCode == 1 ? "Nether" : (selfDimCode == 2 ? "End" : "Overworld");
                 return;
             }
             String raw = host.getPlayerPosJson();
@@ -301,6 +324,8 @@ public final class FreedomMapOverlay {
                 selfZ = o.optDouble("z", selfZ);
                 selfYaw = (float) o.optDouble("yaw", selfYaw);
                 selfDim = o.optString("dimension", selfDim);
+                String low = selfDim.toLowerCase(Locale.ROOT);
+                selfDimCode = low.contains("nether") ? 1 : (low.contains("end") ? 2 : 0);
             }
         } catch (Throwable ignored) {}
     }
@@ -310,36 +335,37 @@ public final class FreedomMapOverlay {
         terrainExec.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    int tag = host.copyMinimapPixels(rawArgb, rawHeight);
-                    if (tag == 0) {
-                        return;
+                    int tag = host.copyMinimapSnapshot(rawArgb, rawHeight, metaBuf);
+                    int originX;
+                    int originZ;
+                    int dimCode;
+                    if (tag != 0) {
+                        originX = (int) metaBuf[0];
+                        originZ = (int) metaBuf[1];
+                        dimCode = (int) metaBuf[2];
+                    } else {
+                        tag = host.copyMinimapPixels(rawArgb, rawHeight);
+                        if (tag == 0) return;
+                        originX = (int) Math.floor(selfX + 0.5 - TEX_SIZE / 2.0);
+                        originZ = (int) Math.floor(selfZ + 0.5 - TEX_SIZE / 2.0);
+                        dimCode = selfDimCode;
                     }
                     int seq = tag & 0x3fffffff;
                     boolean cave = (tag & 0x40000000) != 0;
-                    if (seq == lastTerrainSeq && hasRealTerrain && !mode3d) {
-                        return;
-                    }
+                    if (seq == lastTerrainSeq && hasRealTerrain) return;
                     lastTerrainSeq = seq;
-                    isCaveLayer = cave;
-                    // Rasterize TRUE 3D height-extruded isometric relief terrain off the UI thread.
-                    rasterizeIsometric3D();
-                    synchronized (bmpLock) {
-                        if (!terrain2dBmp.isRecycled()) {
-                            terrain2dBmp.setPixels(rawArgb, 0, TEX_SIZE, 0, 0, TEX_SIZE, TEX_SIZE);
-                        }
-                        if (!terrain3dBmp.isRecycled()) {
-                            terrain3dBmp.setPixels(isoArgb, 0, TEX_SIZE, 0, 0, TEX_SIZE, TEX_SIZE);
-                        }
-                    }
+                    autoCaveDetected = cave;
+                    boolean stamped = store.stampSnapshot(originX, originZ, rawArgb, rawHeight, dimCode, cave);
                     hasRealTerrain = true;
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            if (visible && canvas != null) canvas.invalidate();
-                            if (modeBadge != null) {
-                                modeBadge.setText(mode3d ? (isCaveLayer ? "3D CAVE" : "3D LIVE") : (isCaveLayer ? "2D CAVE" : "2D LIVE"));
+                    if (stamped || !manualLayerOverride) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (!manualLayerOverride) viewCave = autoCaveDetected;
+                                updateToolbarLabels();
+                                if (visible && canvas != null) canvas.invalidate();
                             }
-                        }
-                    });
+                        });
+                    }
                 } catch (Throwable t) {
                     Log.w("FreedomMap", "pullRealTerrain failed: " + t.getMessage());
                 } finally {
@@ -347,97 +373,6 @@ public final class FreedomMapOverlay {
                 }
             }
         });
-    }
-
-    /**
-     * Back-to-front height-extruded tilted isometric terrain rasterizer using REAL
-     * Minecraft MapColor pixels + per-column heightmap (mountains, trees, buildings, cliffs).
-     */
-    private void rasterizeIsometric3D() {
-        // Subtle atmospheric sky-to-horizon backdrop (no harsh black bars)
-        for (int py = 0; py < TEX_SIZE; py++) {
-            float t = py / (float) (TEX_SIZE - 1);
-            int br = Math.round(14 + 6 * t);
-            int bg = Math.round(24 + 12 * t);
-            int bb = Math.round(44 + 18 * t);
-            int rowCol = 0xFF000000 | (br << 16) | (bg << 8) | bb;
-            int off = py * TEX_SIZE;
-            for (int px = 0; px < TEX_SIZE; px++) {
-                isoArgb[off + px] = rowCol;
-            }
-        }
-        // Compute reference base elevation from valid columns so relief centers cleanly
-        long sum = 0L;
-        int cnt = 0;
-        int minH = Integer.MAX_VALUE;
-        int maxH = Integer.MIN_VALUE;
-        for (int i = 0; i < TEX_LEN; i += 2) {
-            short h = rawHeight[i];
-            if (h != HEIGHT_EMPTY) {
-                sum += h;
-                cnt++;
-                if (h < minH) minH = h;
-                if (h > maxH) maxH = h;
-            }
-        }
-        int baseH = cnt > 0 ? (int) (sum / cnt) : (int) Math.round(selfY);
-        terrainBaseY = baseH;
-        int span = Math.max(8, maxH - minH);
-        // Stronger, crisper relief while keeping extreme peaks framed cleanly
-        float reliefScale = Math.min(0.85f, 26.0f / span);
-        lastReliefScale = reliefScale;
-
-        // Back-to-front scan (z from north=0 to south=127) with tilted Y-foreshortening + cliff skirts
-        final float cyOff = TEX_SIZE * 0.54f;
-        for (int z = 0; z < TEX_SIZE; z++) {
-            float syBase = cyOff + (z - 64) * ISO_TILT_Y;
-            for (int x = 0; x < TEX_SIZE; x++) {
-                int idx = z * TEX_SIZE + x;
-                short h = rawHeight[idx];
-                if (h == HEIGHT_EMPTY) continue;
-                int col = rawArgb[idx];
-                int a = (col >>> 24) & 0xFF;
-                if (a < 20) continue;
-
-                // Directional slope lighting from northwest sun + ambient ridge contrast
-                short hW = (x > 0 && rawHeight[idx - 1] != HEIGHT_EMPTY) ? rawHeight[idx - 1] : h;
-                short hE = (x + 1 < TEX_SIZE && rawHeight[idx + 1] != HEIGHT_EMPTY) ? rawHeight[idx + 1] : h;
-                short hN = (z > 0 && rawHeight[idx - TEX_SIZE] != HEIGHT_EMPTY) ? rawHeight[idx - TEX_SIZE] : h;
-                short hS = (z + 1 < TEX_SIZE && rawHeight[idx + TEX_SIZE] != HEIGHT_EMPTY)
-                        ? rawHeight[idx + TEX_SIZE] : (short) (h - 2);
-                float slope = (h - hW) * 0.65f + (h - hN) * 0.85f - (hE - h) * 0.25f;
-                float elevBoost = Math.max(-0.10f, Math.min(0.18f, (h - baseH) * 0.008f));
-                float shade = 1.0f + elevBoost + Math.max(-0.34f, Math.min(0.32f, slope * 0.09f));
-                // Subtle aerial depth fade for distant northern ridges
-                float depthFade = 0.86f + 0.14f * (z / (float) TEX_SIZE);
-                float light = shade * depthFade;
-
-                int r = Math.min(255, Math.max(0, Math.round(((col >>> 16) & 0xFF) * light)));
-                int g = Math.min(255, Math.max(0, Math.round(((col >>> 8) & 0xFF) * light)));
-                int b = Math.min(255, Math.max(0, Math.round((col & 0xFF) * light)));
-                int topColor = 0xFF000000 | (r << 16) | (g << 8) | b;
-
-                // Extruded darker cliff/side-wall color (east edge darkened slightly more)
-                float wallMul = (hE < h) ? 0.50f : 0.62f;
-                int wr = (int) (r * wallMul);
-                int wg = (int) (g * (wallMul - 0.02f));
-                int wb = (int) (b * (wallMul + 0.05f));
-                int wallColor = 0xFF000000 | (wr << 16) | (wg << 8) | wb;
-
-                int syTop = Math.round(syBase - (h - baseH) * reliefScale);
-                int sySouth = Math.round(cyOff + (z + 1 - 64) * ISO_TILT_Y - (hS - baseH) * reliefScale);
-                int syBottom = Math.max(syTop, Math.min(TEX_SIZE - 1, sySouth));
-
-                // Draw column top + vertical cliff skirt down to south neighbor
-                int clampedTop = Math.max(0, Math.min(TEX_SIZE - 1, syTop));
-                isoArgb[clampedTop * TEX_SIZE + x] = topColor;
-                for (int py = clampedTop + 1; py <= syBottom; py++) {
-                    if (py >= 0 && py < TEX_SIZE) {
-                        isoArgb[py * TEX_SIZE + x] = wallColor;
-                    }
-                }
-            }
-        }
     }
 
     public void triggerBadgeSyncAsync() {
@@ -449,8 +384,7 @@ public final class FreedomMapOverlay {
     }
 
     private void syncBadgesOnly() {
-        String base = FreedomSecurityManager.getPublicHttpBaseUrl(activity);
-        String profRaw = httpGet(base + "/api/features/profiles");
+        String profRaw = FreedomSecurityManager.apiGet(activity, "/api/features/profiles", 4500);
         if (profRaw != null && !profRaw.isEmpty() && activity instanceof dev.horizon.android.HorizonActivity) {
             try {
                 ((dev.horizon.android.HorizonActivity) activity).syncPlayerBadgesFromJava(profRaw);
@@ -458,14 +392,13 @@ public final class FreedomMapOverlay {
         }
     }
 
-    private void syncMapAndBadgesAsync() {
+    private void syncMapAsync(final boolean includeBadges) {
         final String u = selfName;
         final double x = selfX, y = selfY, z = selfZ;
         final float yaw = selfYaw;
         final String dim = selfDim;
         exec.execute(new Runnable() {
             @Override public void run() {
-                String base = FreedomSecurityManager.getPublicHttpBaseUrl(activity);
                 if (!u.isEmpty()) {
                     try {
                         JSONObject p = new JSONObject();
@@ -475,10 +408,10 @@ public final class FreedomMapOverlay {
                         if (!tok.isEmpty()) p.put("session_token", tok);
                         p.put("x", x); p.put("y", y); p.put("z", z);
                         p.put("yaw", yaw); p.put("dimension", dim);
-                        httpPost(base + "/api/features/map/pos", p);
+                        FreedomSecurityManager.apiPost(activity, "/api/features/map/pos", p, 4000);
                     } catch (Throwable ignored) {}
                 }
-                String mRaw = httpGet(base + "/api/features/map/state");
+                String mRaw = FreedomSecurityManager.apiGet(activity, "/api/features/map/state", 4000);
                 if (mRaw != null && !mRaw.isEmpty()) {
                     try {
                         JSONObject obj = new JSONObject(mRaw);
@@ -488,7 +421,6 @@ public final class FreedomMapOverlay {
                             for (int i = 0; i < arr.length(); i++) {
                                 JSONObject mp = arr.optJSONObject(i);
                                 if (mp == null) continue;
-                                // Skip players without real reported coords (fixes phantom 0,64,0 pins)
                                 if (!mp.optBoolean("has_pos", mp.has("x") && mp.has("z"))) continue;
                                 if (!mp.has("x") || !mp.has("z")) continue;
                                 next.add(new MapPlayer(
@@ -503,7 +435,94 @@ public final class FreedomMapOverlay {
                         }
                     } catch (Throwable ignored) {}
                 }
-                syncBadgesOnly();
+                if (includeBadges) {
+                    lastBadgePushMs = System.currentTimeMillis();
+                    syncBadgesOnly();
+                }
+            }
+        });
+    }
+
+    private String currentLayerKey() {
+        boolean cave = manualLayerOverride ? viewCave : autoCaveDetected;
+        return FreedomWorldMapStore.layerKeyFor(selfDimCode, cave);
+    }
+
+    private FreedomWorldMapStore.Waypoint activeTargetWaypoint() {
+        for (FreedomWorldMapStore.Waypoint w : waypoints) {
+            if (w.isTarget && w.visible) return w;
+        }
+        return null;
+    }
+
+    private void pushTargetWaypointToRust() {
+        FreedomWorldMapStore.Waypoint t = activeTargetWaypoint();
+        if (t != null) host.onSetWaypoint(t.name, t.x, t.z, false);
+        else host.onSetWaypoint("", 0, 0, true);
+    }
+
+    private void saveWaypoints() {
+        store.saveWaypoints(waypoints);
+        pushTargetWaypointToRust();
+        FreedomWorldMapStore.Waypoint t = activeTargetWaypoint();
+        if (t != null && !masterHidden && !fullscreen) ensureCompassAttached();
+        else if (t == null) detachCompass();
+        updateCompassPill();
+        updateToolbarLabels();
+        if (canvas != null) canvas.invalidate();
+    }
+
+    private void setupGestures() {
+        scaleDetector = new ScaleGestureDetector(activity, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override public boolean onScale(ScaleGestureDetector det) {
+                if (!fullscreen) return false;
+                float prev = fsZoom;
+                fsZoom = Math.max(0.25f, Math.min(8.0f, fsZoom * det.getScaleFactor()));
+                if (canvas != null && prev != fsZoom) {
+                    float cx = canvas.getWidth() / 2f;
+                    float cy = canvas.getHeight() / 2f;
+                    float fx = det.getFocusX() - cx;
+                    float fy = det.getFocusY() - cy;
+                    camX += fx * (1f / prev - 1f / fsZoom);
+                    camZ += fy * (1f / prev - 1f / fsZoom);
+                    canvas.invalidate();
+                }
+                return true;
+            }
+        });
+        gestureDetector = new GestureDetector(activity, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+
+            @Override public boolean onScroll(MotionEvent e1, MotionEvent e2, float distX, float distY) {
+                if (!fullscreen) return false;
+                camX += distX / fsZoom;
+                camZ += distY / fsZoom;
+                if (canvas != null) canvas.invalidate();
+                return true;
+            }
+
+            @Override public void onLongPress(MotionEvent e) {
+                if (!fullscreen || canvas == null) return;
+                double wx = camX + (e.getX() - canvas.getWidth() / 2f) / fsZoom;
+                double wz = camZ + (e.getY() - canvas.getHeight() / 2f) / fsZoom;
+                promptWaypointEditor(null, wx, selfY, wz);
+            }
+
+            @Override public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (!fullscreen || canvas == null) return false;
+                float hitR = dp(24);
+                float cx = canvas.getWidth() / 2f;
+                float cy = canvas.getHeight() / 2f;
+                for (FreedomWorldMapStore.Waypoint w : waypoints) {
+                    if (!w.visible || w.dimCode != selfDimCode) continue;
+                    float sx = cx + (float) ((w.x - camX) * fsZoom);
+                    float sy = cy + (float) ((w.z - camZ) * fsZoom);
+                    if (Math.hypot(e.getX() - sx, e.getY() - sy) <= hitR) {
+                        promptWaypointActions(w);
+                        return true;
+                    }
+                }
+                return false;
             }
         });
     }
@@ -512,19 +531,7 @@ public final class FreedomMapOverlay {
         IBinder token = activity.getWindow() != null ? activity.getWindow().getDecorView().getWindowToken() : null;
         if (token == null || wm == null) return;
         if (root == null) buildMapView();
-        if (params == null) {
-            params = new WindowManager.LayoutParams(
-                    dp(mapWdp), dp(mapHdp),
-                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT);
-            params.gravity = Gravity.TOP | Gravity.START;
-            params.x = dp(10);
-            params.y = dp(44);
-        }
-        params.token = token;
+        applyLayoutParams(token);
         if (!attached) {
             try {
                 wm.addView(root, params);
@@ -536,6 +543,59 @@ public final class FreedomMapOverlay {
                     Log.w("FreedomMap", "addView(map) failed, will retry: " + t.getMessage());
                 }
             }
+        }
+    }
+
+    private void applyLayoutParams(IBinder token) {
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        if (params == null) {
+            params = new WindowManager.LayoutParams(
+                    dp(MM_SIZES_DP[mmSizeIdx]), dp(MM_SIZES_DP[mmSizeIdx] + 18),
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+        }
+        if (token != null) params.token = token;
+        if (fullscreen) {
+            params.gravity = Gravity.TOP | Gravity.START;
+            params.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            params.height = ViewGroup.LayoutParams.MATCH_PARENT;
+            params.x = 0;
+            params.y = 0;
+            if (fsToolbar != null) fsToolbar.setVisibility(View.VISIBLE);
+            if (fsControls != null) fsControls.setVisibility(View.VISIBLE);
+            if (mmFooter != null) mmFooter.setVisibility(View.GONE);
+            root.setBackgroundColor(COL_BG);
+        } else {
+            int sz = dp(MM_SIZES_DP[mmSizeIdx]);
+            params.gravity = Gravity.TOP | Gravity.END;
+            params.width = sz;
+            params.height = sz + dp(18);
+            if (cornerX < 0) cornerX = dp(10);
+            if (cornerY < 0) cornerY = dp(44);
+            cornerX = Math.max(0, Math.min(dm.widthPixels - sz, cornerX));
+            cornerY = Math.max(0, Math.min(dm.heightPixels - (sz + dp(18)), cornerY));
+            params.x = cornerX;
+            params.y = cornerY;
+            if (fsToolbar != null) fsToolbar.setVisibility(View.GONE);
+            if (fsControls != null) fsControls.setVisibility(View.GONE);
+            if (mmFooter != null) mmFooter.setVisibility(View.VISIBLE);
+            root.setBackgroundColor(0x00000000);
+        }
+        applyCornerBorderStyle();
+    }
+
+    private void applyCornerBorderStyle() {
+        if (canvas == null) return;
+        if (fullscreen) {
+            canvas.setBackground(null);
+        } else {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0xFF0A1220);
+            bg.setCornerRadius(mmRound ? dp(MM_SIZES_DP[mmSizeIdx]) : dp(10));
+            bg.setStroke(dp(1), 0xCC38BDF8);
+            canvas.setBackground(bg);
         }
     }
 
@@ -552,7 +612,7 @@ public final class FreedomMapOverlay {
         if (compassPill == null) {
             compassPill = new TextView(activity);
             compassPill.setTextColor(0xFFFBBF24);
-            compassPill.setTextSize(10.5f);
+            compassPill.setTextSize(10f);
             compassPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
             compassPill.setPadding(dp(10), dp(4), dp(10), dp(4));
             GradientDrawable bg = new GradientDrawable();
@@ -561,7 +621,7 @@ public final class FreedomMapOverlay {
             bg.setStroke(dp(1), COL_CYAN);
             compassPill.setBackground(bg);
             compassPill.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { clearWaypoint(); }
+                @Override public void onClick(View v) { showWaypointsDialog(); }
             });
         }
         if (compassParams == null) {
@@ -579,13 +639,7 @@ public final class FreedomMapOverlay {
             try {
                 wm.addView(compassPill, compassParams);
                 compassAttached = true;
-            } catch (Throwable t) {
-                long now = System.currentTimeMillis();
-                if (now - lastAttachWarnMs > 5000L) {
-                    lastAttachWarnMs = now;
-                    Log.w("FreedomMap", "addView(compass) failed, will retry: " + t.getMessage());
-                }
-            }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -597,9 +651,10 @@ public final class FreedomMapOverlay {
     }
 
     private void updateCompassPill() {
-        if (!wpActive || compassPill == null) return;
-        double dx = wpX - selfX;
-        double dz = wpZ - selfZ;
+        FreedomWorldMapStore.Waypoint wp = activeTargetWaypoint();
+        if (wp == null || compassPill == null) return;
+        double dx = wp.x - selfX;
+        double dz = wp.z - selfZ;
         int dist = (int) Math.round(Math.hypot(dx, dz));
         double targetAngle = Math.toDegrees(Math.atan2(-dx, dz));
         double rel = ((targetAngle - selfYaw) % 360.0 + 540.0) % 360.0 - 180.0;
@@ -610,419 +665,651 @@ public final class FreedomMapOverlay {
                 : rel <= -22 && rel > -68 ? "↖"
                 : rel <= -68 && rel > -112 ? "◀"
                 : rel <= -112 && rel > -158 ? "↙" : "▼";
-        compassPill.setText(arrow + " " + wpName + " • " + dist + "m");
+        compassPill.setText(arrow + " " + wp.name + " • " + dist + "m");
     }
 
-    private void clearWaypoint() {
-        wpActive = false;
-        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_WP_SET, false).apply();
-        host.onSetWaypoint("", 0, 0, true);
-        detachCompass();
-        Toast.makeText(activity, "Waypoint cleared", Toast.LENGTH_SHORT).show();
+    private void toggleFullscreen() {
+        fullscreen = !fullscreen;
+        if (fullscreen) {
+            camX = selfX;
+            camZ = selfZ;
+            detachCompass();
+        } else if (activeTargetWaypoint() != null && !masterHidden) {
+            ensureCompassAttached();
+        }
+        if (root != null && wm != null && attached) {
+            applyLayoutParams(params != null ? params.token : null);
+            try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
+        }
+        updateToolbarLabels();
+        if (canvas != null) canvas.invalidate();
     }
 
-    private void promptNewWaypoint(final double wx, final double wz) {
-        final EditText input = new EditText(activity);
-        input.setHint("Home / Base / Target");
-        input.setText(wpName.isEmpty() ? "Base" : wpName);
+    private void buildMapView() {
+        root = new FrameLayout(activity);
+        canvas = new MapCanvasView(activity);
+        LinearLayout mmCol = new LinearLayout(activity);
+        mmCol.setOrientation(LinearLayout.VERTICAL);
+        mmCol.addView(canvas, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        mmFooter = new TextView(activity);
+        mmFooter.setTextColor(0xFFE2E8F0);
+        mmFooter.setTextSize(8.5f);
+        mmFooter.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        mmFooter.setGravity(Gravity.CENTER);
+        mmFooter.setSingleLine(true);
+        GradientDrawable fBg = new GradientDrawable();
+        fBg.setColor(0xCC070B14);
+        fBg.setCornerRadius(dp(6));
+        mmFooter.setBackground(fBg);
+        mmFooter.setPadding(dp(4), dp(1), dp(4), dp(1));
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(16));
+        fLp.topMargin = dp(2);
+        mmCol.addView(mmFooter, fLp);
+        root.addView(mmCol, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Fullscreen top toolbar
+        fsToolbar = new LinearLayout(activity);
+        fsToolbar.setOrientation(LinearLayout.HORIZONTAL);
+        fsToolbar.setGravity(Gravity.CENTER_VERTICAL);
+        fsToolbar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable tbBg = new GradientDrawable();
+        tbBg.setColor(0xE00B1120);
+        tbBg.setCornerRadius(dp(12));
+        tbBg.setStroke(dp(1), 0x6638BDF8);
+        fsToolbar.setBackground(tbBg);
+
+        layerBtn = makeTbBtn("SFC", COL_GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                manualLayerOverride = true;
+                viewCave = !viewCave;
+                updateToolbarLabels();
+                if (canvas != null) canvas.invalidate();
+            }
+        });
+        gridBtn = makeTbBtn("GRID", COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showChunkBorders = !showChunkBorders;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_CHUNK_BORDERS, showChunkBorders).apply();
+                updateToolbarLabels();
+                if (canvas != null) canvas.invalidate();
+            }
+        });
+        wpBtn = makeTbBtn("WP", COL_GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) { showWaypointsDialog(); }
+        });
+        rotBtn = makeTbBtn("N↑", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mmRotate = !mmRotate;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_MM_ROTATE, mmRotate).apply();
+                updateToolbarLabels();
+                if (canvas != null) canvas.invalidate();
+            }
+        });
+        shapeBtn = makeTbBtn("□", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mmRound = !mmRound;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_MM_ROUND, mmRound).apply();
+                updateToolbarLabels();
+            }
+        });
+        sizeBtn = makeTbBtn("M", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                mmSizeIdx = (mmSizeIdx + 1) % 3;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putInt(KEY_MM_SIZE, mmSizeIdx).apply();
+                updateToolbarLabels();
+            }
+        });
+        playersBtn = makeTbBtn("0 online", COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) { showPlayersDialog(); }
+        });
+        TextView closeBtn = makeTbBtn("✕", COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleFullscreen(); }
+        });
+
+        for (TextView tv : new TextView[]{layerBtn, gridBtn, wpBtn, rotBtn, shapeBtn, sizeBtn, playersBtn}) {
+            fsToolbar.addView(tv);
+        }
+        fsToolbar.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
+        fsToolbar.addView(closeBtn);
+        FrameLayout.LayoutParams tbLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        tbLp.gravity = Gravity.TOP;
+        tbLp.setMargins(dp(10), dp(8), dp(10), 0);
+        root.addView(fsToolbar, tbLp);
+
+        // Fullscreen bottom-right zoom/center/+WP buttons
+        fsControls = new FrameLayout(activity);
+        LinearLayout zCol = new LinearLayout(activity);
+        zCol.setOrientation(LinearLayout.VERTICAL);
+        zCol.addView(makeRoundBtn("+", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fsZoom = Math.min(8.0f, fsZoom * 1.4f);
+                if (canvas != null) canvas.invalidate();
+            }
+        }));
+        zCol.addView(makeRoundBtn("−", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fsZoom = Math.max(0.25f, fsZoom / 1.4f);
+                if (canvas != null) canvas.invalidate();
+            }
+        }));
+        zCol.addView(makeRoundBtn("◎", COL_EMERALD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                camX = selfX; camZ = selfZ;
+                if (canvas != null) canvas.invalidate();
+            }
+        }));
+        zCol.addView(makeRoundBtn("★", COL_GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                promptWaypointEditor(null, Math.round(camX), selfY, Math.round(camZ));
+            }
+        }));
+        FrameLayout.LayoutParams zcLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        zcLp.gravity = Gravity.BOTTOM | Gravity.END;
+        zcLp.setMargins(0, 0, dp(12), dp(26));
+        fsControls.addView(zCol, zcLp);
+        root.addView(fsControls, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        updateToolbarLabels();
+    }
+
+    private void updateToolbarLabels() {
+        boolean cave = manualLayerOverride ? viewCave : autoCaveDetected;
+        if (layerBtn != null) {
+            layerBtn.setText(cave ? "CAVE" : "SFC");
+            layerBtn.setTextColor(cave ? COL_CYAN : COL_GOLD);
+        }
+        if (gridBtn != null) {
+            gridBtn.setTextColor(showChunkBorders ? COL_EMERALD : COL_MUTED);
+        }
+        if (wpBtn != null) wpBtn.setText("WP(" + waypoints.size() + ")");
+        if (rotBtn != null) rotBtn.setText(mmRotate ? "ROT" : "N↑");
+        if (shapeBtn != null) shapeBtn.setText(mmRound ? "○" : "□");
+        if (sizeBtn != null) sizeBtn.setText(MM_SIZE_LABELS[mmSizeIdx]);
+        if (playersBtn != null) playersBtn.setText(remotePlayers.size() + "p");
+        if (mmFooter != null) {
+            mmFooter.setText(Math.round(selfX) + " " + Math.round(selfY) + " " + Math.round(selfZ)
+                    + (cave ? " C" : " S"));
+        }
+    }
+
+    private TextView makeTbBtn(String txt, int col, View.OnClickListener click) {
+        TextView tv = new TextView(activity);
+        tv.setText(txt);
+        tv.setTextColor(col);
+        tv.setTextSize(10f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setPadding(dp(8), dp(5), dp(8), dp(5));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF0F172A);
+        bg.setCornerRadius(dp(8));
+        bg.setStroke(dp(1), 0x44FFFFFF);
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = dp(5);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(click);
+        return tv;
+    }
+
+    private TextView makeRoundBtn(String txt, int col, View.OnClickListener click) {
+        TextView tv = new TextView(activity);
+        tv.setText(txt);
+        tv.setTextColor(col);
+        tv.setTextSize(15f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xE00F172A);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), col);
+        tv.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
+        lp.topMargin = dp(6);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(click);
+        return tv;
+    }
+
+    private void showPlayersDialog() {
+        List<MapPlayer> list = remotePlayers;
+        String[] items = new String[Math.max(1, list.size())];
+        if (list.isEmpty()) {
+            items[0] = "No other players reporting position yet";
+        } else {
+            for (int i = 0; i < list.size(); i++) {
+                MapPlayer p = list.get(i);
+                items[i] = p.name + "  (" + Math.round(p.x) + ", " + Math.round(p.y) + ", " + Math.round(p.z) + " • " + p.dim + ")";
+            }
+        }
         new AlertDialog.Builder(activity)
-                .setTitle("Pin Waypoint (" + Math.round(wx) + ", " + Math.round(wz) + ")")
-                .setView(input)
-                .setPositiveButton("Save Pin", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        String nm = input.getText().toString().trim();
-                        if (nm.isEmpty()) nm = "Pin";
-                        wpName = nm; wpX = wx; wpZ = wz; wpActive = true;
-                        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                                .putBoolean(KEY_WP_SET, true)
-                                .putString(KEY_WP_NAME, wpName)
-                                .putLong(KEY_WP_X, Double.doubleToRawLongBits(wx))
-                                .putLong(KEY_WP_Z, Double.doubleToRawLongBits(wz))
-                                .apply();
-                        host.onSetWaypoint(wpName, wx, wz, false);
-                        if (!masterHidden) ensureCompassAttached();
-                        updateCompassPill();
-                        if (canvas != null) canvas.invalidate();
+                .setTitle("Online Players (" + list.size() + ")")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int idx) {
+                        if (idx >= 0 && idx < list.size()) {
+                            MapPlayer p = list.get(idx);
+                            camX = p.x; camZ = p.z;
+                            if (canvas != null) canvas.invalidate();
+                        }
                     }
                 })
-                .setNeutralButton("Clear", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) { clearWaypoint(); }
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void showWaypointsDialog() {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(8), dp(12), dp(4));
+        if (waypoints.isEmpty()) {
+            TextView empty = new TextView(activity);
+            empty.setText("No waypoints yet. Long-press anywhere on the World Map or tap + Below.");
+            empty.setPadding(0, dp(8), 0, dp(8));
+            box.addView(empty);
+        } else {
+            ScrollView sv = new ScrollView(activity);
+            LinearLayout list = new LinearLayout(activity);
+            list.setOrientation(LinearLayout.VERTICAL);
+            for (final FreedomWorldMapStore.Waypoint w : new ArrayList<>(waypoints)) {
+                int dist = (int) Math.round(Math.hypot(w.x - selfX, w.z - selfZ));
+                LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(6), dp(6), dp(6), dp(6));
+                TextView info = new TextView(activity);
+                info.setText((w.isTarget ? "★ " : "● ") + w.name + " (" + Math.round(w.x) + ", " + Math.round(w.z) + ") • " + dist + "m"
+                        + (w.visible ? "" : " [hidden]"));
+                info.setTextColor(w.color);
+                info.setTextSize(12f);
+                row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                Button btn = new Button(activity);
+                btn.setText("Manage");
+                btn.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) { promptWaypointActions(w); }
+                });
+                row.addView(btn);
+                list.addView(row);
+            }
+            sv.addView(list);
+            box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
+        }
+        new AlertDialog.Builder(activity)
+                .setTitle("Waypoints (" + waypoints.size() + ")")
+                .setView(box)
+                .setPositiveButton("+ At Player", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        promptWaypointEditor(null, Math.round(selfX), Math.round(selfY), Math.round(selfZ));
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    private void promptWaypointActions(final FreedomWorldMapStore.Waypoint w) {
+        String[] actions = {
+            w.isTarget ? "Unset Compass Target" : "Set as Compass Target ★",
+            w.visible ? "Hide on Map" : "Show on Map",
+            "Center Map Here",
+            "Edit Waypoint",
+            "Teleport (/tp)",
+            "Delete Waypoint"
+        };
+        new AlertDialog.Builder(activity)
+                .setTitle(w.name + " (" + Math.round(w.x) + ", " + Math.round(w.z) + ")")
+                .setItems(actions, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        if (which == 0) {
+                            boolean next = !w.isTarget;
+                            for (FreedomWorldMapStore.Waypoint o : waypoints) o.isTarget = false;
+                            w.isTarget = next;
+                            if (next) w.visible = true;
+                            saveWaypoints();
+                        } else if (which == 1) {
+                            w.visible = !w.visible;
+                            saveWaypoints();
+                        } else if (which == 2) {
+                            camX = w.x; camZ = w.z;
+                            if (!fullscreen) openFullscreen();
+                            else if (canvas != null) canvas.invalidate();
+                        } else if (which == 3) {
+                            promptWaypointEditor(w, w.x, w.y, w.z);
+                        } else if (which == 4) {
+                            host.onSendQuickCommand(String.format(Locale.US, "tp @s %d %d %d",
+                                    Math.round(w.x), Math.round(w.y), Math.round(w.z)));
+                            Toast.makeText(activity, "Sent /tp to " + w.name, Toast.LENGTH_SHORT).show();
+                        } else if (which == 5) {
+                            waypoints.remove(w);
+                            saveWaypoints();
+                        }
+                    }
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
     }
 
-    private void buildMapView() {
-        root = new FrameLayout(activity);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COL_BG);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), 0xAA38BDF8);
-        root.setBackground(bg);
-        root.setAlpha(opacity);
-
-        LinearLayout col = new LinearLayout(activity);
-        col.setOrientation(LinearLayout.VERTICAL);
-
-        // Top compact drag bar: 2D/3D | Borders | + | - | Full | X
-        LinearLayout bar = new LinearLayout(activity);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(6), dp(3), dp(4), dp(2));
-        bar.setOnTouchListener(new View.OnTouchListener() {
-            float dx0, dy0; int sx, sy;
-            @Override public boolean onTouch(View v, MotionEvent ev) {
-                if (fullscreen || params == null || !attached) return false;
-                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    dx0 = ev.getRawX(); dy0 = ev.getRawY(); sx = params.x; sy = params.y; return true;
-                } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                    params.x = Math.round(sx + (ev.getRawX() - dx0));
-                    params.y = Math.round(sy + (ev.getRawY() - dy0));
-                    try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
-                    return true;
+    private void promptWaypointEditor(final FreedomWorldMapStore.Waypoint existing, double defX, double defY, double defZ) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(14), dp(8), dp(14), dp(4));
+        final EditText nameIn = new EditText(activity);
+        nameIn.setHint("Waypoint name (Home, Base, Farm...)");
+        nameIn.setText(existing != null ? existing.name : "Base");
+        box.addView(nameIn);
+        final EditText xIn = new EditText(activity);
+        xIn.setHint("X");
+        xIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        xIn.setText(String.valueOf(Math.round(defX)));
+        box.addView(xIn);
+        final EditText zIn = new EditText(activity);
+        zIn.setHint("Z");
+        zIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        zIn.setText(String.valueOf(Math.round(defZ)));
+        box.addView(zIn);
+        final int[] pickedColor = { existing != null ? existing.color : FreedomWorldMapStore.WP_COLORS[waypoints.size() % FreedomWorldMapStore.WP_COLORS.length] };
+        LinearLayout swatches = new LinearLayout(activity);
+        swatches.setOrientation(LinearLayout.HORIZONTAL);
+        swatches.setPadding(0, dp(6), 0, 0);
+        final List<View> swatchViews = new ArrayList<>();
+        for (final int col : FreedomWorldMapStore.WP_COLORS) {
+            final View sw = new View(activity);
+            final GradientDrawable sd = new GradientDrawable();
+            sd.setShape(GradientDrawable.OVAL);
+            sd.setColor(col);
+            sd.setStroke(dp(col == pickedColor[0] ? 3 : 1), col == pickedColor[0] ? 0xFFFFFFFF : 0x55FFFFFF);
+            sw.setBackground(sd);
+            sw.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    pickedColor[0] = col;
+                    for (int i = 0; i < swatchViews.size(); i++) {
+                        GradientDrawable d2 = (GradientDrawable) swatchViews.get(i).getBackground();
+                        int c2 = FreedomWorldMapStore.WP_COLORS[i];
+                        d2.setStroke(dp(c2 == col ? 3 : 1), c2 == col ? 0xFFFFFFFF : 0x55FFFFFF);
+                    }
                 }
-                return false;
-            }
-        });
-        final TextView modeBtn = makeChip(mode3d ? "3D" : "2D", COL_GOLD);
-        modeBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                mode3d = !mode3d;
-                modeBtn.setText(mode3d ? "3D" : "2D");
-                if (modeBadge != null) {
-                    modeBadge.setText(mode3d ? (isCaveLayer ? "3D CAVE" : "3D LIVE") : (isCaveLayer ? "2D CAVE" : "2D LIVE"));
-                }
-                lastTerrainPullMs = 0L;
-                if (canvas != null) canvas.invalidate();
-            }
-        });
-        bar.addView(modeBtn);
-
-        final TextView gridBtn = makeChip(showChunkBorders ? "CHK" : "chk", showChunkBorders ? COL_EMERALD : 0xFF64748B);
-        gridBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                showChunkBorders = !showChunkBorders;
-                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putBoolean(KEY_CHUNK_BORDERS, showChunkBorders).apply();
-                gridBtn.setText(showChunkBorders ? "CHK" : "chk");
-                gridBtn.setTextColor(showChunkBorders ? COL_EMERALD : 0xFF64748B);
-                if (canvas != null) canvas.invalidate();
-            }
-        });
-        bar.addView(gridBtn);
-
-        TextView zIn = makeChip("+", COL_CYAN);
-        zIn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { zoom = Math.min(8.0f, zoom * 1.3f); if (canvas != null) canvas.invalidate(); }
-        });
-        bar.addView(zIn);
-        TextView zOut = makeChip("−", COL_CYAN);
-        zOut.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { zoom = Math.max(0.75f, zoom / 1.3f); if (canvas != null) canvas.invalidate(); }
-        });
-        bar.addView(zOut);
-
-        modeBadge = makeChip("2D LIVE", 0xFF94A3B8);
-        modeBadge.setTextSize(8f);
-        bar.addView(modeBadge);
-
-        bar.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
-        TextView fsBtn = makeChip("⛶", COL_TEXT);
-        fsBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { toggleFullscreen(); }
-        });
-        bar.addView(fsBtn);
-        TextView clBtn = makeChip("✕", COL_ROSE);
-        clBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { hide(); }
-        });
-        bar.addView(clBtn);
-        col.addView(bar);
-
-        // Live Real Terrain Satellite Canvas
-        canvas = new MapCanvasView(activity);
-        col.addView(canvas, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        // Opacity Slider
-        SeekBar opBar = new SeekBar(activity);
-        opBar.setMax(70);
-        opBar.setProgress(Math.round((opacity - 0.30f) * 100f));
-        opBar.setPadding(dp(8), dp(2), dp(8), dp(4));
-        opBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar sb, int p, boolean fromUser) {
-                opacity = 0.30f + p / 100f;
-                if (root != null) root.setAlpha(opacity);
-            }
-            @Override public void onStartTrackingTouch(SeekBar sb) {}
-            @Override public void onStopTrackingTouch(SeekBar sb) {}
-        });
-        col.addView(opBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
-
-        root.addView(col, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-
-        // Drag-to-resize corner handle (bottom-right)
-        View handle = new View(activity);
-        GradientDrawable hBg = new GradientDrawable();
-        hBg.setColor(0xAA38BDF8);
-        hBg.setCornerRadius(dp(4));
-        handle.setBackground(hBg);
-        FrameLayout.LayoutParams hLp = new FrameLayout.LayoutParams(dp(14), dp(14));
-        hLp.gravity = Gravity.BOTTOM | Gravity.END;
-        hLp.rightMargin = dp(2);
-        hLp.bottomMargin = dp(2);
-        handle.setOnTouchListener(new View.OnTouchListener() {
-            float rx0, ry0; int sw, sh;
-            @Override public boolean onTouch(View v, MotionEvent ev) {
-                if (fullscreen || params == null || !attached) return false;
-                if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    rx0 = ev.getRawX(); ry0 = ev.getRawY(); sw = params.width; sh = params.height; return true;
-                } else if (ev.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                    params.width = Math.max(dp(150), Math.min(dp(500), Math.round(sw + (ev.getRawX() - rx0))));
-                    params.height = Math.max(dp(120), Math.min(dp(360), Math.round(sh + (ev.getRawY() - ry0))));
-                    try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
-                    return true;
-                }
-                return false;
-            }
-        });
-        root.addView(handle, hLp);
-    }
-
-    private void toggleFullscreen() {
-        if (params == null || !attached) return;
-        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
-        if (!fullscreen) {
-            savedW = params.width; savedH = params.height;
-            params.width = Math.round(dm.widthPixels * 0.88f);
-            params.height = Math.round(dm.heightPixels * 0.84f);
-            params.x = Math.round(dm.widthPixels * 0.06f);
-            params.y = Math.round(dm.heightPixels * 0.08f);
-            fullscreen = true;
-        } else {
-            params.width = savedW > 0 ? savedW : dp(mapWdp);
-            params.height = savedH > 0 ? savedH : dp(mapHdp);
-            params.x = dp(10); params.y = dp(44);
-            fullscreen = false;
+            });
+            swatchViews.add(sw);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(24), dp(24));
+            slp.rightMargin = dp(8);
+            swatches.addView(sw, slp);
         }
-        try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
+        box.addView(swatches);
+        new AlertDialog.Builder(activity)
+                .setTitle(existing != null ? "Edit Waypoint" : "New Waypoint")
+                .setView(box)
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        String nm = nameIn.getText().toString().trim();
+                        if (nm.isEmpty()) nm = "Pin";
+                        double wx = defX, wz = defZ;
+                        try { wx = Double.parseDouble(xIn.getText().toString().trim()); } catch (Throwable ignored) {}
+                        try { wz = Double.parseDouble(zIn.getText().toString().trim()); } catch (Throwable ignored) {}
+                        if (existing != null) {
+                            existing.name = nm;
+                            existing.x = wx;
+                            existing.z = wz;
+                            existing.color = pickedColor[0];
+                        } else {
+                            for (FreedomWorldMapStore.Waypoint o : waypoints) o.isTarget = false;
+                            waypoints.add(new FreedomWorldMapStore.Waypoint(
+                                    "wp_" + System.currentTimeMillis(), nm, wx, defY, wz,
+                                    selfDimCode, pickedColor[0], true, true));
+                        }
+                        saveWaypoints();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private final class MapCanvasView extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
         private final Path arrow = new Path();
-        private final Rect srcRect = new Rect();
-        private final RectF dstRect = new RectF();
+        private final Path clipPath = new Path();
+        private float downX, downY;
+        private int startPx, startPy;
+        private long downTimeMs;
+        private boolean moved;
+
         MapCanvasView(Context ctx) { super(ctx); }
 
-        private float effectiveZoom(int w, int h) {
-            if (!fullscreen || w <= 0 || h <= 0) return zoom;
-            float fit = Math.min(w / (float) TEX_SIZE, h / (float) TEX_SIZE);
-            return Math.max(zoom, fit);
-        }
-
         @Override public boolean onTouchEvent(MotionEvent ev) {
-            if (ev.getActionMasked() == MotionEvent.ACTION_UP) {
-                int w = getWidth(), h = getHeight();
-                float z = effectiveZoom(w, h);
-                float cx = w / 2f;
-                float cy = h / 2f;
-                float dy = ev.getY() - cy;
-                if (mode3d) dy = (ev.getY() - cy - (TEX_SIZE * 0.54f - 64f) * z) / ISO_TILT_Y;
-                double wx = selfX + (ev.getX() - cx) / z;
-                double wz = selfZ + dy / z;
-                promptNewWaypoint(wx, wz);
+            if (fullscreen) {
+                boolean s = scaleDetector.onTouchEvent(ev);
+                boolean g = gestureDetector.onTouchEvent(ev);
+                return s || g || true;
+            }
+            // Corner minimap: drag to reposition, or single tap to expand Fullscreen World Map!
+            if (params == null || !attached) return false;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                downX = ev.getRawX();
+                downY = ev.getRawY();
+                startPx = params.x;
+                startPy = params.y;
+                downTimeMs = System.currentTimeMillis();
+                moved = false;
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                float dx = ev.getRawX() - downX;
+                float dy = ev.getRawY() - downY;
+                if (Math.hypot(dx, dy) > dp(6)) moved = true;
+                if (moved) {
+                    DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                    // Gravity is TOP | END so dragging left increases x offset from right edge.
+                    cornerX = Math.max(0, Math.min(dm.widthPixels - params.width, Math.round(startPx - dx)));
+                    cornerY = Math.max(0, Math.min(dm.heightPixels - params.height, Math.round(startPy + dy)));
+                    params.x = cornerX;
+                    params.y = cornerY;
+                    try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
+                }
+                return true;
+            } else if (action == MotionEvent.ACTION_UP && !moved && (System.currentTimeMillis() - downTimeMs) < 400L) {
+                toggleFullscreen();
                 return true;
             }
-            return ev.getActionMasked() == MotionEvent.ACTION_DOWN;
+            return true;
         }
 
         @Override protected void onDraw(Canvas c) {
             int w = getWidth(), h = getHeight();
             if (w <= 0 || h <= 0) return;
-            float z = effectiveZoom(w, h);
             float cx = w / 2f, cy = h / 2f;
-            float yScale = mode3d ? ISO_TILT_Y : 1.0f;
-            float isoOffsetY = mode3d ? (TEX_SIZE * 0.54f - 64f) * z : 0f;
-            float relief = lastReliefScale;
+            boolean rotateMap = !fullscreen && mmRotate;
+            float mapRotDeg = rotateMap ? (180f - selfYaw) : 0f;
+            float zoom = fullscreen ? fsZoom : mmZoom;
+            double drawCamX = fullscreen ? camX : selfX;
+            double drawCamZ = fullscreen ? camZ : selfZ;
+            String layerKey = currentLayerKey();
 
-            // Background void
+            c.save();
+            if (!fullscreen && mmRound) {
+                clipPath.reset();
+                clipPath.addCircle(cx, cy, Math.min(cx, cy) - 1f, Path.Direction.CW);
+                c.clipPath(clipPath);
+            }
+            paint.setStyle(Paint.Style.FILL);
             paint.setColor(0xFF0A1220);
             c.drawRect(0, 0, w, h, paint);
 
-            boolean hasDst = false;
-            if (hasRealTerrain) {
-                // Draw zoomed crop with UNIFORM aspect ratio (`z` px per texel on both X and Y)
-                // so chunk borders, remote players, waypoints, and tap-to-pin match terrain 1:1.
-                float halfW = (w / 2f) / z;
-                float halfH = (h / 2f) / z;
-                int srcL = Math.max(0, (int) Math.floor(64f - halfW));
-                int srcR = Math.min(TEX_SIZE, (int) Math.ceil(64f + halfW));
-                int srcT = Math.max(0, (int) Math.floor(64f - halfH));
-                int srcB = Math.min(TEX_SIZE, (int) Math.ceil(64f + halfH));
-                srcRect.set(srcL, srcT, srcR, srcB);
-                dstRect.set(
-                        cx + (srcL - 64f) * z,
-                        cy + (srcT - 64f) * z,
-                        cx + (srcR - 64f) * z,
-                        cy + (srcB - 64f) * z);
-                hasDst = true;
-                synchronized (bmpLock) {
-                    Bitmap activeBmp = mode3d ? terrain3dBmp : terrain2dBmp;
-                    if (!activeBmp.isRecycled()) {
-                        bmpPaint.setFilterBitmap(mode3d);
-                        c.drawBitmap(activeBmp, srcRect, dstRect, bmpPaint);
-                    }
+            c.save();
+            if (rotateMap) c.rotate(mapRotDeg, cx, cy);
+            // Draw persistent stitched explored regions (never flickers dark!)
+            store.drawVisibleRegions(c, layerKey, drawCamX, drawCamZ, zoom, w, h, bmpPaint, invalidateUi);
+
+            // Chunk borders
+            if (showChunkBorders) {
+                float step = 16f * zoom;
+                if (step >= 10f) {
+                    paint.setColor(0x28FFFFFF);
+                    paint.setStrokeWidth(1f);
+                    float span = rotateMap ? (float) Math.hypot(w, h) : Math.max(w, h);
+                    float left = cx - span / 2f, right = cx + span / 2f;
+                    float top = cy - span / 2f, bottom = cy + span / 2f;
+                    float offX = cx + (float) (((Math.floor((drawCamX - (span / 2f) / zoom) / 16.0) * 16.0) - drawCamX) * zoom);
+                    for (float gx = offX; gx <= right; gx += step) c.drawLine(gx, top, gx, bottom, paint);
+                    float offZ = cy + (float) (((Math.floor((drawCamZ - (span / 2f) / zoom) / 16.0) * 16.0) - drawCamZ) * zoom);
+                    for (float gy = offZ; gy <= bottom; gy += step) c.drawLine(left, gy, right, gy, paint);
                 }
-            } else {
-                paint.setColor(0xFF94A3B8);
-                paint.setTextSize(dp(activity, 9));
+            }
+            c.restore();
+
+            if (!hasRealTerrain && store.regionCount(layerKey) == 0) {
+                paint.setColor(COL_MUTED);
+                paint.setTextSize(dp(fullscreen ? 13 : 8));
                 paint.setTextAlign(Paint.Align.CENTER);
-                c.drawText("Waiting for live chunks...", cx, cy, paint);
+                c.drawText("Exploring terrain...", cx, cy + dp(18), paint);
                 paint.setTextAlign(Paint.Align.LEFT);
             }
 
-            // Optional subtle chunk border overlay clipped STRICTLY inside the real terrain rect
-            if (showChunkBorders && hasDst) {
-                float step = 16f * z;
-                if (step >= 10f) {
+            // Online remote players
+            for (MapPlayer mp : remotePlayers) {
+                if (mp.name.equalsIgnoreCase(selfName)) continue;
+                float[] sp = worldToScreen(mp.x, mp.z, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
+                if (sp[0] < -16 || sp[0] > w + 16 || sp[1] < -16 || sp[1] > h + 16) continue;
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(COL_EMERALD);
+                c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
+                paint.setColor(0xFF070B14);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.5f);
+                c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
+                paint.setStyle(Paint.Style.FILL);
+                if (fullscreen) {
+                    paint.setColor(COL_TEXT);
+                    paint.setTextSize(dp(10));
+                    c.drawText(mp.name, sp[0] + dp(7), sp[1] + dp(3), paint);
+                }
+            }
+
+            // Waypoints (pins inside map, directional edge arrows on Corner Minimap!)
+            for (FreedomWorldMapStore.Waypoint wp : waypoints) {
+                if (!wp.visible || wp.dimCode != selfDimCode) continue;
+                float[] sp = worldToScreen(wp.x, wp.z, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
+                boolean inside = sp[0] >= 8 && sp[0] <= w - 8 && sp[1] >= 8 && sp[1] <= h - 8;
+                if (inside) {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(wp.color);
+                    float r = dp(fullscreen ? 6 : 4);
+                    c.drawCircle(sp[0], sp[1], r, paint);
+                    paint.setColor(0xFF070B14);
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(1.8f);
+                    c.drawCircle(sp[0], sp[1], r, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    if (fullscreen || wp.isTarget) {
+                        paint.setColor(0xFFFFFFFF);
+                        paint.setTextSize(dp(fullscreen ? 10 : 7));
+                        int dist = (int) Math.round(Math.hypot(wp.x - selfX, wp.z - selfZ));
+                        c.drawText(fullscreen ? (wp.name + " " + dist + "m") : wp.name, sp[0] + r + dp(3), sp[1] + dp(3), paint);
+                    }
+                } else if (!fullscreen && wp.isTarget) {
+                    double ang = Math.atan2(sp[1] - cy, sp[0] - cx);
+                    float edgeR = mmRound ? (Math.min(cx, cy) - dp(7)) : (Math.min(cx, cy) - dp(7));
+                    float ex = cx + (float) Math.cos(ang) * edgeR;
+                    float ey = cy + (float) Math.sin(ang) * edgeR;
                     c.save();
-                    c.clipRect(dstRect);
-                    paint.setColor(0x2EFFFFFF);
-                    paint.setStrokeWidth(1f);
-                    float offX = cx + (float) (((Math.floor(selfX / 16.0) * 16.0) - selfX) * z);
-                    while (offX > dstRect.left) offX -= step;
-                    for (float gx = offX; gx < dstRect.right; gx += step) c.drawLine(gx, dstRect.top, gx, dstRect.bottom, paint);
-                    float stepZ = step * yScale;
-                    float offZ = cy + isoOffsetY + (float) (((Math.floor(selfZ / 16.0) * 16.0) - selfZ) * z * yScale);
-                    while (offZ > dstRect.top) offZ -= stepZ;
-                    for (float gy = offZ; gy < dstRect.bottom; gy += stepZ) c.drawLine(dstRect.left, gy, dstRect.right, gy, paint);
+                    c.translate(ex, ey);
+                    c.rotate((float) Math.toDegrees(ang) + 90f);
+                    arrow.reset();
+                    float ar = dp(5);
+                    arrow.moveTo(0, -ar);
+                    arrow.lineTo(-ar * 0.75f, ar * 0.8f);
+                    arrow.lineTo(ar * 0.75f, ar * 0.8f);
+                    arrow.close();
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(wp.color);
+                    c.drawPath(arrow, paint);
                     c.restore();
                 }
             }
 
-            // Waypoint pin (elevated stalk in 3D mode)
-            if (wpActive) {
-                float wx = cx + (float) ((wpX - selfX) * z);
-                float wy = cy + isoOffsetY + (float) ((wpZ - selfZ) * z * yScale);
-                if (mode3d) {
-                    paint.setColor(0xAAFBBF24);
-                    paint.setStrokeWidth(dp(activity, 1));
-                    c.drawLine(wx, wy, wx, wy - dp(activity, 12), paint);
-                    wy -= dp(activity, 12);
-                }
-                paint.setColor(COL_GOLD);
-                c.drawCircle(wx, wy, dp(activity, 5), paint);
-                paint.setTextSize(dp(activity, 8));
-                c.drawText(wpName, wx + dp(activity, 6), wy + dp(activity, 3), paint);
-            }
-
-            // Remote players (elevated 3D stalks using EXACT same reliefScale as rasterizeIsometric3D!)
-            for (MapPlayer mp : remotePlayers) {
-                if (mp.name.equalsIgnoreCase(selfName)) continue;
-                float px = cx + (float) ((mp.x - selfX) * z);
-                float py = cy + isoOffsetY + (float) ((mp.z - selfZ) * z * yScale);
-                if (px < -12 || px > w + 12 || py < -12 || py > h + 12) continue;
-                if (mode3d) {
-                    float elev = (float) ((mp.y - terrainBaseY) * relief * z);
-                    paint.setColor(0x9910B981);
-                    paint.setStrokeWidth(1.5f);
-                    c.drawLine(px, py, px, py - elev, paint);
-                    py -= elev;
-                }
-                paint.setColor(COL_EMERALD);
-                c.drawCircle(px, py, dp(activity, 4), paint);
-                paint.setColor(COL_TEXT);
-                paint.setTextSize(dp(activity, 7));
-                c.drawText(mp.name, px + dp(activity, 5), py + dp(activity, 2), paint);
-            }
-
-            // Local player directional arrow (Minecraft yaw: 0=South/+Z, -90=East/+X, 180=North/-Z)
-            // With arrow tip drawn at (0, +r) = South, Canvas.rotate(+selfYaw) points accurately!
-            float selfPy = mode3d
-                    ? cy + isoOffsetY - (float) ((selfY - terrainBaseY) * relief * z)
-                    : cy;
+            // Local player arrow
+            float[] selfPt = worldToScreen(selfX, selfZ, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
             c.save();
-            c.translate(cx, selfPy);
-            c.rotate(selfYaw);
+            c.translate(selfPt[0], selfPt[1]);
+            c.rotate(rotateMap ? 180f : selfYaw);
             arrow.reset();
-            float r = dp(activity, 6);
+            float r = dp(fullscreen ? 7 : 5);
             arrow.moveTo(0, r);
-            arrow.lineTo(-r * 0.7f, -r * 0.7f);
+            arrow.lineTo(-r * 0.72f, -r * 0.72f);
             arrow.lineTo(0, -r * 0.35f);
-            arrow.lineTo(r * 0.7f, -r * 0.7f);
+            arrow.lineTo(r * 0.72f, -r * 0.72f);
             arrow.close();
             paint.setColor(0xFF070B14);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(2.5f);
+            paint.setStrokeWidth(2.4f);
             c.drawPath(arrow, paint);
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(COL_CYAN);
             c.drawPath(arrow, paint);
             c.restore();
 
-            // Coords + north indicator footer
-            paint.setColor(0xCC070B14);
-            c.drawRect(0, h - dp(activity, 14), w, h, paint);
-            paint.setColor(0xFFE2E8F0);
-            paint.setTextSize(dp(activity, 8));
-            c.drawText(
-                    "N↑  " + Math.round(selfX) + ", " + Math.round(selfY) + ", " + Math.round(selfZ)
-                            + "  •  " + selfDim + (isCaveLayer ? " (Cave)" : ""),
-                    dp(activity, 6), h - dp(activity, 4), paint);
-        }
-    }
-
-    private TextView makeChip(String lbl, int col) {
-        TextView tv = new TextView(activity);
-        tv.setText(lbl);
-        tv.setTextColor(col);
-        tv.setTextSize(9.5f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(activity, 4), dp(activity, 2), dp(activity, 4), dp(activity, 2));
-        return tv;
-    }
-
-    private static String httpGet(String urlStr) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(urlStr).openConnection();
-            c.setConnectTimeout(2500);
-            c.setReadTimeout(2500);
-            if (c.getResponseCode() >= 200 && c.getResponseCode() < 300) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
-                    StringBuilder sb = new StringBuilder();
-                    String l;
-                    while ((l = br.readLine()) != null && sb.length() < 65536) sb.append(l);
-                    return sb.toString();
+            // Corner Minimap N/E/S/W rim letters
+            if (!fullscreen) {
+                float rimR = Math.min(cx, cy) - dp(9);
+                String[] dirs = {"N", "E", "S", "W"};
+                double[] baseAngles = {-Math.PI / 2.0, 0.0, Math.PI / 2.0, Math.PI};
+                paint.setTextSize(dp(8));
+                paint.setTypeface(Typeface.DEFAULT_BOLD);
+                paint.setTextAlign(Paint.Align.CENTER);
+                double rotRad = Math.toRadians(mapRotDeg);
+                for (int i = 0; i < 4; i++) {
+                    double a = baseAngles[i] + rotRad;
+                    float lx = cx + (float) Math.cos(a) * rimR;
+                    float ly = cy + (float) Math.sin(a) * rimR + dp(3);
+                    paint.setColor(i == 0 ? COL_ROSE : 0xFFE2E8F0);
+                    c.drawText(dirs[i], lx, ly, paint);
                 }
+                paint.setTextAlign(Paint.Align.LEFT);
             }
-        } catch (Throwable ignored) {
-        } finally {
-            if (c != null) c.disconnect();
+            c.restore();
+
+            // Fullscreen subtle center crosshair + bottom-left telemetry pill
+            if (fullscreen) {
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.5f);
+                paint.setColor(0x66FFFFFF);
+                c.drawLine(cx - dp(8), cy, cx + dp(8), cy, paint);
+                c.drawLine(cx, cy - dp(8), cx, cy + dp(8), paint);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xCC070B14);
+                c.drawRect(0, h - dp(22), w, h, paint);
+                paint.setColor(0xFFE2E8F0);
+                paint.setTextSize(dp(10));
+                int regs = store.regionCount(layerKey);
+                c.drawText(
+                        String.format(Locale.US,
+                                "You: %d, %d, %d  •  View: %d, %d  •  %.2fx  •  %d region%s  •  Long-press = Waypoint",
+                                Math.round(selfX), Math.round(selfY), Math.round(selfZ),
+                                Math.round(camX), Math.round(camZ),
+                                fsZoom, regs, regs == 1 ? "" : "s"),
+                        dp(10), h - dp(7), paint);
+            }
         }
-        return null;
     }
 
-    private static void httpPost(String urlStr, JSONObject body) {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(urlStr).openConnection();
-            c.setRequestMethod("POST");
-            c.setConnectTimeout(2500);
-            c.setReadTimeout(2500);
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-            byte[] b = body.toString().getBytes(StandardCharsets.UTF_8);
-            try (OutputStream os = c.getOutputStream()) { os.write(b); os.flush(); }
-            c.getResponseCode();
-        } catch (Throwable ignored) {
-        } finally {
-            if (c != null) c.disconnect();
-        }
+    private static float[] worldToScreen(
+            double wx, double wz, double camX, double camZ, float zoom,
+            float cx, float cy, float rotDeg) {
+        float dx = (float) ((wx - camX) * zoom);
+        float dy = (float) ((wz - camZ) * zoom);
+        if (rotDeg == 0f) return new float[]{cx + dx, cy + dy};
+        double rad = Math.toRadians(rotDeg);
+        float cos = (float) Math.cos(rad);
+        float sin = (float) Math.sin(rad);
+        return new float[]{cx + (dx * cos - dy * sin), cy + (dx * sin + dy * cos)};
     }
 
     private static int dp(Activity a, int v) {

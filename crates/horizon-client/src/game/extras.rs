@@ -267,10 +267,21 @@ impl Game<'_> {
             return;
         }
         if freedom_map {
-            horizon_client::freedom_bridge::publish_minimap_snapshot(
+            let half = minimap::SIZE as f64 / 2.0;
+            let origin_x = (view.x + 0.5 - half).floor() as i32;
+            let origin_z = (view.z + 0.5 - half).floor() as i32;
+            let dim_code = match self.dim {
+                Dim::Overworld => 0u8,
+                Dim::Nether => 1u8,
+                Dim::End => 2u8,
+            };
+            horizon_client::freedom_bridge::publish_minimap_snapshot_with_meta(
                 &self.extras.minimap.argb,
                 &self.extras.minimap.heightmap,
                 self.extras.minimap.is_cave(),
+                origin_x,
+                origin_z,
+                dim_code,
             );
         }
         if mod_map.is_none() {
