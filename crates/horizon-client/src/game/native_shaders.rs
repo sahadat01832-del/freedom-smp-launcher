@@ -28,6 +28,8 @@ pub(super) struct NativeShaders {
     looked: Option<Instant>,
     /// True once we've already attempted loading a missing pack (prevents None == None skip).
     attempted: bool,
+    /// True when the last attempt succeeded and the pack is expected to run.
+    applied: bool,
 }
 
 impl NativeShaders {
@@ -49,7 +51,17 @@ impl Game<'_> {
         }
         state.looked = Some(now);
         let stamp = fingerprint(path);
-        if state.attempted && stamp == state.stamp {
+        // A pack that was applied is re-applied whenever the renderer no
+        // longer runs it (for example after a resource reload rebuilt the
+        // renderer): never stay stuck on `attempted && stamp == state.stamp`.
+        let active = self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.has_native_shader_pack());
+        let settled = state.attempted
+            && stamp == state.stamp
+            && (stamp.is_none() || !state.applied || active);
+        if settled {
             return;
         }
         let reload = state.stamp.is_some();
@@ -90,18 +102,25 @@ impl Game<'_> {
         });
         // The resources were loaded without a native pack, so without the resource packs'
         // LabPBR maps its material stage reads: load them once, now that one runs.
+        // Only reload when a resource pack is installed: with none there are no
+        // LabPBR maps to read, and reloading would rebuild the renderer for nothing.
+        let has_resource_packs = !self.settings.resource_packs.is_empty()
+            || !self.server_packs.active.is_empty();
         if result.as_ref().is_ok_and(|(m, _)| m.material.is_some())
             && !horizon_client::sprites::labpbr_maps()
+            && has_resource_packs
         {
             horizon_client::sprites::set_labpbr_maps(true);
-            log::info!("Horizon: reloading resources for the LabPBR maps a native pack reads");
+            log::info!("Freedom: reloading resources for the LabPBR maps a native pack reads");
+            // The resource reload builds a new renderer: mark the pack for
+            // re-application so it comes back on the new renderer at once.
+            self.native_shaders.applied = false;
             self.reload_packs();
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match result {
             Ok((m, labels)) => {
-                if let Some(renderer) = &mut self.renderer {
-                }
+                self.native_shaders.applied = true;
                 log::info!(
                     "[FreedomShaders] ACTIVE (Native WGSL) pack={} path={} stages=[{}] ({} ms)",
                     m.id,
@@ -118,6 +137,7 @@ impl Game<'_> {
                 }
             }
             Err(problems) => {
+                self.native_shaders.applied = false;
                 let err_summary = problems.join("; ");
                 log::warn!(
                     "[FreedomShaders] Native WGSL rejected for pack={name} path={}: {err_summary}",

@@ -92,18 +92,18 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
 /// apart): the title's top.
 /// `LogoRenderer.extractRenderState`: the logo's top 44 of 64 rows, then the
 /// edition banner's top 14 of 16 rows overlapping its bottom by 7.
-fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, w: f32) {
+fn draw_logo(atlas: &HudAtlas, batch: &mut HudBatch, cx: f32) {
     batch.sprite_region(
         atlas,
         "gui/title/minecraft",
-        [(w / 2.0).floor() - 128.0, 30.0, 256.0, 44.0],
+        [cx.floor() - 128.0, 30.0, 256.0, 44.0],
         256.0,
         64.0,
     );
     batch.sprite_region(
         atlas,
         crate::title_edition::SPRITE,
-        [(w / 2.0).floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
+        [cx.floor() - 64.0, 30.0 + 44.0 - 7.0, 128.0, 14.0],
         128.0,
         16.0,
     );
@@ -1553,6 +1553,20 @@ impl Title {
         }
         folder
     }
+    /// Marvel Stark / Avengers main menu geometry: the left navigation rail
+    /// `(x, y, width)` and the right hero stage's Freedom Command Card
+    /// `(x, y, width)`.
+    fn main_layout(w: f32, h: f32) -> (f32, f32, f32, f32, f32, f32) {
+        let rail_w = (w * 0.30).floor().clamp(110.0, 150.0);
+        let rail_x = 10.0;
+        let by = (h * 0.30).floor().clamp(28.0, (h - 152.0).max(28.0));
+        let card_w = (w * 0.30).floor().clamp(116.0, 172.0);
+        let card_x = (w - card_w - 12.0).max(rail_x + rail_w + 8.0);
+        let card_y = (h * 0.56)
+            .floor()
+            .clamp(by + 48.0, (h - 120.0).max(by + 48.0));
+        (rail_x, by, rail_w, card_x, card_y, card_w)
+    }
     fn buttons(&self, w: f32, h: f32) -> Vec<Button> {
         // The game rules draw and press their own.
         if self.rules.borrow().is_some() {
@@ -1571,54 +1585,49 @@ impl Title {
         };
         match &self.mode {
             Mode::Main => {
-                let cx = (w / 2.0).floor();
-                let y = (h / 4.0).floor() + 48.0;
+                // Marvel Stark / Avengers tactical HUD: a compact left
+                // navigation rail over the live 3D panorama and the Freedom
+                // Command Card on the right hero stage. Drawing and touch
+                // hitboxes both come from these rects.
+                let (rail_x, by, rail_w, card_x, card_y, card_w) = Self::main_layout(w, h);
                 let mut buttons = vec![
+                    b(rail_x, by, rail_w, "PLAY FREEDOM SMP", self.allows_multiplayer, 8),
                     b(
-                        cx - 100.0,
-                        y,
-                        200.0,
+                        rail_x,
+                        by + 24.0,
+                        rail_w,
                         &lang::get_or("menu.singleplayer", "Singleplayer"),
                         true,
                         1,
                     ),
                     b(
-                        cx - 100.0,
-                        y + 24.0,
-                        200.0,
+                        rail_x,
+                        by + 48.0,
+                        rail_w,
                         &lang::get_or("menu.multiplayer", "Multiplayer"),
                         self.allows_multiplayer,
                         4,
                     ),
                     b(
-                        cx - 100.0,
-                        y + 48.0,
-                        200.0,
-                        &lang::get_or("menu.online", "Minecraft Realms"),
-                        false,
-                        0,
-                    ),
-                    b(
-                        cx - 100.0,
-                        y + 96.0,
-                        98.0,
+                        rail_x,
+                        by + 72.0,
+                        rail_w,
                         &lang::get_or("menu.options", "Options..."),
                         true,
                         3,
                     ),
                     b(
-                        cx + 2.0,
-                        y + 96.0,
-                        98.0,
-                        &lang::get_or("menu.quit", "Quit Game"),
+                        rail_x,
+                        by + 120.0,
+                        rail_w,
+                        &lang::get_or("menu.quit", "Quit"),
                         true,
                         2,
                     ),
                 ];
-                // CommonButtons' icon buttons; Horizon's Join a Friend (an
-                // invite code) sits behind vanilla's Friends button.
+                // Compact icon row: Language and Accessibility.
+                let icons_x = rail_x + (rail_w / 2.0).floor() - 23.0;
                 for (i, (key, plain, id, icon)) in [
-                    ("gui.friends.open", "Friends", 5, "friends/friends"),
                     ("options.language", "Language...", 6, "icon/language"),
                     (
                         "options.accessibility",
@@ -1631,8 +1640,8 @@ impl Title {
                 .enumerate()
                 {
                     let mut button = b(
-                        cx - 34.0 + i as f32 * 24.0,
-                        y + 72.0,
+                        icons_x + i as f32 * 26.0,
+                        by + 96.0,
                         20.0,
                         &lang::get_or(key, plain),
                         true,
@@ -1641,6 +1650,15 @@ impl Title {
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
+                // The Freedom Command Card's 1-tap JOIN SERVER call to action.
+                buttons.push(b(
+                    card_x + 8.0,
+                    card_y + 46.0,
+                    card_w - 16.0,
+                    "JOIN SERVER",
+                    self.allows_multiplayer,
+                    9,
+                ));
                 buttons
             }
             Mode::Select { worlds, selected } => {
@@ -2300,7 +2318,109 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &self.mode {
             Mode::Main => {
-                draw_logo(atlas, batch, w);
+                let (rail_x, by, rail_w, card_x, card_y, card_w) = Self::main_layout(w, h);
+                let hero_cx = ((rail_x + rail_w + w) / 2.0).floor();
+                // Marvel Stark / Avengers tactical HUD: obsidian rail panel and
+                // the right hero stage's Freedom Command Card (no blur).
+                batch.fill(
+                    atlas,
+                    rail_x - 6.0,
+                    by - 28.0,
+                    rail_w + 12.0,
+                    160.0,
+                    rgba(7, 9, 16, 170),
+                );
+                batch.fill(
+                    atlas,
+                    rail_x - 6.0,
+                    by - 28.0,
+                    rail_w + 12.0,
+                    1.0,
+                    rgba(245, 158, 11, 255),
+                );
+                batch.fill(
+                    atlas,
+                    rail_x - 6.0,
+                    by - 27.0,
+                    rail_w + 12.0,
+                    1.0,
+                    rgba(220, 38, 38, 255),
+                );
+                batch.text(
+                    atlas,
+                    "FREEDOM EDITION",
+                    rail_x,
+                    by - 23.0,
+                    rgba(245, 158, 11, 255),
+                    true,
+                );
+                batch.fill(
+                    atlas,
+                    card_x,
+                    card_y,
+                    card_w,
+                    84.0,
+                    rgba(14, 20, 34, 215),
+                );
+                batch.fill(atlas, card_x, card_y, card_w, 1.0, rgba(245, 158, 11, 255));
+                batch.fill(
+                    atlas,
+                    card_x,
+                    card_y + 1.0,
+                    card_w,
+                    1.0,
+                    rgba(220, 38, 38, 255),
+                );
+                batch.fill(atlas, card_x, card_y, 1.0, 84.0, rgba(31, 45, 70, 255));
+                batch.fill(
+                    atlas,
+                    card_x + card_w - 1.0,
+                    card_y,
+                    1.0,
+                    84.0,
+                    rgba(31, 45, 70, 255),
+                );
+                batch.fill(
+                    atlas,
+                    card_x,
+                    card_y + 83.0,
+                    card_w,
+                    1.0,
+                    rgba(31, 45, 70, 255),
+                );
+                batch.text(
+                    atlas,
+                    "COMMAND CARD",
+                    card_x + 8.0,
+                    card_y + 7.0,
+                    rgba(248, 250, 252, 255),
+                    true,
+                );
+                batch.text(
+                    atlas,
+                    "SERVER: FREEDOM SMP",
+                    card_x + 8.0,
+                    card_y + 20.0,
+                    rgba(148, 163, 184, 255),
+                    false,
+                );
+                batch.text(
+                    atlas,
+                    "STATUS: ONLINE",
+                    card_x + 8.0,
+                    card_y + 32.0,
+                    rgba(16, 185, 129, 255),
+                    true,
+                );
+                batch.text(
+                    atlas,
+                    "Freedom SMP Launcher v2.0.0",
+                    card_x + 8.0,
+                    card_y + 72.0,
+                    rgba(148, 163, 184, 255),
+                    false,
+                );
+                draw_logo(atlas, batch, hero_cx);
                 if !hide_splash && let Some(splash) = self.splash.as_deref() {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
@@ -2323,7 +2443,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     for v in &mut batch.vertices[start..] {
                         let [x, y] = v.pos;
                         v.pos = [
-                            w / 2.0 + 123.0 + scale * (x * cos - y * sin),
+                            hero_cx + 123.0 + scale * (x * cos - y * sin),
                             69.0 + scale * (x * sin + y * cos),
                         ];
                     }
@@ -2333,7 +2453,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     .ok()
                     .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
                     .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "1.8.3".to_owned());
+                    .unwrap_or_else(|| "2.0.0".to_owned());
                 #[cfg(target_os = "android")]
                 let version = format!(
                     "Freedom SMP {} · Android v{}",
@@ -2982,8 +3102,39 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
             } else {
                 "gui/sprites/widget/button"
             };
-            // Nine-slice approximation: left and right halves of the 200-wide sprite.
-            if let Some(r) = atlas.sprites.get(sprite).copied() {
+            if matches!(self.mode, Mode::Main) {
+                // Marvel Stark / Avengers tactical button: obsidian armor
+                // surface, metallic border, crimson primary with gold trim and
+                // an Arc-Reactor cyan hover line.
+                let primary = b.id == 8 || b.id == 9;
+                let bg = if !b.enabled {
+                    rgba(10, 14, 24, 235)
+                } else if primary {
+                    if hover {
+                        rgba(220, 38, 38, 255)
+                    } else {
+                        rgba(153, 27, 27, 255)
+                    }
+                } else if hover {
+                    rgba(24, 34, 56, 255)
+                } else {
+                    rgba(14, 20, 34, 235)
+                };
+                batch.fill(atlas, b.x, b.y, b.w, 20.0, bg);
+                let border = rgba(31, 45, 70, 255);
+                batch.fill(atlas, b.x, b.y, b.w, 1.0, border);
+                batch.fill(atlas, b.x, b.y + 19.0, b.w, 1.0, border);
+                batch.fill(atlas, b.x, b.y, 1.0, 20.0, border);
+                batch.fill(atlas, b.x + b.w - 1.0, b.y, 1.0, 20.0, border);
+                let accent = if primary {
+                    rgba(245, 158, 11, 255)
+                } else if hover {
+                    rgba(56, 189, 248, 255)
+                } else {
+                    rgba(220, 38, 38, 255)
+                };
+                batch.fill(atlas, b.x + 1.0, b.y + 1.0, b.w - 2.0, 1.0, accent);
+            } else if let Some(r) = atlas.sprites.get(sprite).copied() {
                 let half = b.w / 2.0;
                 let mut left = r;
                 left.u1 = r.u0 + (r.u1 - r.u0) * (half / r.w as f32);
@@ -3193,6 +3344,24 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 self.focused_button = None;
                 self.enter_singleplayer();
                 Action::None
+            }
+            (Mode::Main, Some(8)) => {
+                // 1-tap instant join to the Freedom SMP server.
+                let (_, address) = crate::multiplayer::remote_official_server();
+                if self.allows_multiplayer && !address.is_empty() {
+                    Action::Connect { address, lan: false }
+                } else {
+                    self.enter_singleplayer();
+                    Action::None
+                }
+            }
+            (Mode::Main, Some(9)) => {
+                let (_, address) = crate::multiplayer::remote_official_server();
+                if self.allows_multiplayer && !address.is_empty() {
+                    Action::Connect { address, lan: false }
+                } else {
+                    Action::None
+                }
             }
             (Mode::Main, Some(2)) => Action::Quit,
             (Mode::BanNotice(_), Some(id @ 120..=122)) => {
@@ -4399,44 +4568,37 @@ mod classic_tests {
         );
         for (w, h) in [(960.0, 523.0), (480.0, 320.0), (427.0, 240.0)] {
             let buttons = title.buttons(w, h);
-            let cx = (w / 2.0).floor();
-            let y = (h / 4.0).floor() + 48.0;
+            let (rail_x, by, rail_w, _, _, _) = Title::main_layout(w, h);
+            let ix = rail_x + (rail_w / 2.0).floor() - 23.0;
+            let iy = by + 96.0;
             for (id, x, enabled, icon) in [
-                (5, cx - 34.0, true, "friends/friends"),
-                (6, cx - 10.0, true, "icon/language"),
-                (7, cx + 14.0, true, "icon/accessibility"),
+                (6, ix, true, "icon/language"),
+                (7, ix + 26.0, true, "icon/accessibility"),
             ] {
                 let b = buttons.iter().find(|b| b.id == id).unwrap();
                 assert_eq!(
                     (b.x, b.y, b.w, b.enabled, b.icon),
-                    (x, y + 72.0, 20.0, enabled, Some((icon, 15.0)))
+                    (x, iy, 20.0, enabled, Some((icon, 15.0)))
                 );
                 assert_eq!(
-                    title.click(x + 10.0, y + 82.0, (w, h)),
+                    title.click(x + 10.0, iy + 10.0, (w, h)),
                     match id {
                         6 => (Action::Language, true),
                         7 => (Action::Accessibility, true),
                         _ => (Action::None, true),
                     }
                 );
-                if id == 5 {
-                    assert!(matches!(
-                        title.mode,
-                        Mode::Multiplayer(crate::multiplayer::Screen::Friend { .. })
-                    ));
-                    title.mode = Mode::Main;
-                }
             }
-            for id in [2, 3] {
-                assert_eq!(buttons.iter().find(|b| b.id == id).unwrap().y, y + 96.0);
+            for id in [2, 3, 8] {
+                assert!(buttons.iter().any(|b| b.id == id));
             }
-            // The four-pixel gaps around icons must not activate a button.
+            // The gaps around the icon row must not activate a button.
             assert_eq!(
-                title.click(cx + 12.0, y + 82.0, (w, h)),
+                title.click(ix + 22.0, iy + 2.0, (w, h)),
                 (Action::None, false)
             );
             assert_eq!(
-                title.click(cx + 24.0, y + 92.0, (w, h)),
+                title.click(ix + 10.0, iy + 22.0, (w, h)),
                 (Action::None, false)
             );
         }

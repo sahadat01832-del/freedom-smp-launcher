@@ -6017,6 +6017,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         self.pack_atlas = None;
         self.invalidate_menu_blur();
     }
+    /// Whether a shader pack of either kind (a `shaders/` pack or one of
+    /// Horizon's own native packs) currently runs on this renderer.
+    pub fn has_native_shader_pack(&self) -> bool {
+        self.native.is_some() || self.pack_post.is_some()
+    }
     /// Runs the sky, material and post stages of one of Horizon's own shader packs from now
     /// on (`None`: no pack), with its options' values; replaces a `shaders/` pack. Returns the
     /// stages' labels; on an error the pack that ran keeps running.

@@ -321,7 +321,7 @@ impl<'a> Split<'a> {
                             }
                         }
                     }
-                    .with_title("Horizon")
+                    .with_title("Freedom SMP Launcher")
                 }
             };
             let made = event_loop

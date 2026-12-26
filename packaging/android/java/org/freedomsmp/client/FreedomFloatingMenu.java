@@ -111,15 +111,15 @@ public final class FreedomFloatingMenu {
     public static final int PERF_FLAGS_ALL = 31;
 
     // Exact Freedom SMP Design System Palette
-    private static final int COL_BG = 0xF5070B14;
-    private static final int COL_CARD = 0xFF0F172A;
-    private static final int COL_BORDER = 0xFF1E293B;
+    private static final int COL_BG = 0xF5070910;
+    private static final int COL_CARD = 0xFF0E1422;
+    private static final int COL_BORDER = 0xFF1F2D46;
     private static final int COL_GOLD = 0xFFF59E0B;
     private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
     private static final int COL_CYAN = 0xFF38BDF8;
     private static final int COL_EMERALD = 0xFF10B981;
     private static final int COL_ROSE = 0xFFF43F5E;
-    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
     private final Activity activity;
@@ -684,15 +684,15 @@ public final class FreedomFloatingMenu {
                 if (orbParams == null) {
                     DisplayMetrics dm = activity.getResources().getDisplayMetrics();
                     orbParams = new WindowManager.LayoutParams(
-                            dp(50),
-                            dp(50),
+                            dp(42),
+                            dp(42),
                             WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
                             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                                     | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                             PixelFormat.TRANSLUCENT);
                     orbParams.gravity = Gravity.TOP | Gravity.START;
-                    orbParams.x = Math.max(dp(8), dm.widthPixels - dp(58));
+                    orbParams.x = Math.max(dp(8), dm.widthPixels - dp(50));
                     orbParams.y = Math.max(dp(96), Math.min(dm.heightPixels - dp(120), dm.heightPixels / 3));
                 }
                 orbParams.token = token;
@@ -1409,16 +1409,16 @@ public final class FreedomFloatingMenu {
         if (orbRes == 0) orbRes = activity.getResources().getIdentifier("launcher_icon", "drawable", activity.getPackageName());
         if (orbRes != 0) orbIconView.setImageResource(orbRes);
         orbIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        orbIconView.setPadding(dp(6), dp(6), dp(6), dp(6));
+        orbIconView.setPadding(dp(4), dp(4), dp(4), dp(4));
 
         orbBgDrawable = new GradientDrawable();
         orbBgDrawable.setShape(GradientDrawable.OVAL);
-        orbBgDrawable.setColor(0xE8070B14);
+        orbBgDrawable.setColor(0xE8070910);
         orbBgDrawable.setStroke(dp(2), COL_GOLD);
         orbIconView.setBackground(orbBgDrawable);
         orbIconView.setElevation(dp(8));
 
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(46), dp(46));
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(38), dp(38));
         iconLp.gravity = Gravity.CENTER;
         orbContainer.addView(orbIconView, iconLp);
 
@@ -1427,7 +1427,7 @@ public final class FreedomFloatingMenu {
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(COL_ROSE);
-        dotBg.setStroke(dp(1), 0xFF070B14);
+        dotBg.setStroke(dp(1), 0xFF070910);
         muteDotView.setBackground(dotBg);
         muteDotView.setVisibility(View.GONE);
         FrameLayout.LayoutParams dotLp = new FrameLayout.LayoutParams(dp(11), dp(11));
@@ -1441,7 +1441,7 @@ public final class FreedomFloatingMenu {
         GradientDrawable alertBg = new GradientDrawable();
         alertBg.setShape(GradientDrawable.OVAL);
         alertBg.setColor(COL_CYAN);
-        alertBg.setStroke(dp(1), 0xFF070B14);
+        alertBg.setStroke(dp(1), 0xFF070910);
         alertDotView.setBackground(alertBg);
         alertDotView.setVisibility(View.GONE);
         FrameLayout.LayoutParams alertLp = new FrameLayout.LayoutParams(dp(10), dp(10));
@@ -1630,7 +1630,7 @@ public final class FreedomFloatingMenu {
         masterHudBtn.setPadding(dp(10), dp(6), dp(8), dp(6));
         GradientDrawable mhBg = new GradientDrawable();
         mhBg.setCornerRadius(dp(10));
-        mhBg.setColor(0xFF0F172A);
+        mhBg.setColor(0xFF0E1422);
         mhBg.setStroke(dp(1), COL_BORDER);
         masterHudBtn.setBackground(mhBg);
         masterHudBtn.setOnClickListener(new View.OnClickListener() {
@@ -1758,11 +1758,11 @@ public final class FreedomFloatingMenu {
         } else if (state == 1) {
             footerMicBg.setColor(COL_GOLD);
             footerMicBtn.setText("🎙️ Mic: MUTED");
-            footerMicBtn.setTextColor(0xFF070B14);
+            footerMicBtn.setTextColor(0xFF070910);
         } else {
             footerMicBg.setColor(COL_EMERALD);
             footerMicBtn.setText("🎙️ Mic: ON");
-            footerMicBtn.setTextColor(0xFF070B14);
+            footerMicBtn.setTextColor(0xFF070910);
         }
     }
 
@@ -1798,10 +1798,10 @@ public final class FreedomFloatingMenu {
         mapToggleBtn.setText(on ? "🗺️ Map: ON" : "🗺️ Map");
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(10));
-        bg.setColor(on ? COL_CYAN : 0xFF0F172A);
+        bg.setColor(on ? COL_CYAN : 0xFF0E1422);
         if (!on) bg.setStroke(dp(1), COL_BORDER);
         mapToggleBtn.setBackground(bg);
-        mapToggleBtn.setTextColor(on ? 0xFF070B14 : COL_TEXT);
+        mapToggleBtn.setTextColor(on ? 0xFF070910 : COL_TEXT);
     }
 
     private void styleTabs() {
@@ -1811,10 +1811,10 @@ public final class FreedomFloatingMenu {
             boolean sel = (i == activeTab);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(10));
-            bg.setColor(sel ? COL_GOLD : 0xFF0F172A);
+            bg.setColor(sel ? COL_GOLD : 0xFF0E1422);
             if (!sel) bg.setStroke(dp(1), COL_BORDER);
             arr[i].setBackground(bg);
-            arr[i].setTextColor(sel ? 0xFF070B14 : COL_TEXT);
+            arr[i].setTextColor(sel ? 0xFF070910 : COL_TEXT);
         }
         updateMapToggleStyle();
     }
@@ -2197,7 +2197,7 @@ public final class FreedomFloatingMenu {
         meterCard.addView(mLbl);
         FrameLayout track = new FrameLayout(activity);
         GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setColor(0xFF0A101C);
+        trackBg.setColor(0xFF070910);
         trackBg.setCornerRadius(dp(5));
         track.setBackground(trackBg);
         LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(
@@ -2602,7 +2602,7 @@ public final class FreedomFloatingMenu {
         contentContainer.addView(makeSectionLabel("PHASE 4 VISUAL POLISH (<0.5MS)"));
         LinearLayout polishRow = makeRow();
         final int[] pBits = {POLISH_HORIZON_FOG, POLISH_WATER_SHIMMER, POLISH_COLOR_GRADE};
-        final String[] pNames = {"Horizon Fog", "Water Shimmer", "Color Grade"};
+        final String[] pNames = {"Freedom Fog", "Water Shimmer", "Color Grade"};
         for (int i = 0; i < 3; i++) {
             final int bit = pBits[i];
             final boolean on = (visualPolishFlags & bit) != 0;
@@ -2649,7 +2649,7 @@ public final class FreedomFloatingMenu {
                     tile.setOrientation(LinearLayout.VERTICAL);
                     tile.setPadding(dp(9), dp(7), dp(9), dp(7));
                     GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                    bg.setColor(sel ? 0xFF182238 : COL_CARD);
                     bg.setCornerRadius(dp(10));
                     bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
                     tile.setBackground(bg);
@@ -2704,7 +2704,7 @@ public final class FreedomFloatingMenu {
                         tile.setOrientation(LinearLayout.VERTICAL);
                         tile.setPadding(dp(9), dp(7), dp(9), dp(7));
                         GradientDrawable bg = new GradientDrawable();
-                        bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                        bg.setColor(sel ? 0xFF182238 : COL_CARD);
                         bg.setCornerRadius(dp(10));
                         bg.setStroke(dp(sel ? 2 : 1), sel ? COL_CYAN : COL_BORDER);
                         tile.setBackground(bg);
@@ -2757,7 +2757,7 @@ public final class FreedomFloatingMenu {
                     tile.setOrientation(LinearLayout.VERTICAL);
                     tile.setPadding(dp(9), dp(7), dp(9), dp(7));
                     GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(sel ? 0xFF162238 : COL_CARD);
+                    bg.setColor(sel ? 0xFF182238 : COL_CARD);
                     bg.setCornerRadius(dp(10));
                     bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
                     tile.setBackground(bg);
@@ -3107,7 +3107,7 @@ public final class FreedomFloatingMenu {
         b.setTextSize(10.5f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070B14 : COL_TEXT);
+        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
         b.setMinimumHeight(0);
         b.setMinHeight(0);
         b.setPadding(dp(8), dp(6), dp(8), dp(6));

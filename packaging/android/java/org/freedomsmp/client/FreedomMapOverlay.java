@@ -49,7 +49,7 @@ import org.json.JSONObject;
  *   Rotate-With-Player, live coords + Y + N/E/S/W rim labels, nearby online players,
  *   directional waypoint edge arrows, 1-tap expands to Fullscreen World Map.
  * - Mode B (Fullscreen World Map): Google-Maps-style 1-finger pan + 2-finger pinch-zoom
- *   (0.25x..8x), Surface/Cave toggle, Chunk Grid, multi-waypoint create/edit/delete/toggle/TP,
+ *   (0.15x..8x), Surface/Cave toggle, Chunk Grid, multi-waypoint create/edit/delete/toggle/TP,
  *   and live online players fetched via OP_API_PROXY (0x07) off the UI thread.
  */
 public final class FreedomMapOverlay {
@@ -72,7 +72,7 @@ public final class FreedomMapOverlay {
     private static final int COL_CYAN = 0xFF38BDF8;
     private static final int COL_EMERALD = 0xFF10B981;
     private static final int COL_ROSE = 0xFFF43F5E;
-    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
     public interface Host {
@@ -168,35 +168,71 @@ public final class FreedomMapOverlay {
     private ScaleGestureDetector scaleDetector;
     private GestureDetector gestureDetector;
 
+    // Dirty-only state: UI redraws happen only on real changes.
+    private double drawnX = Double.NaN, drawnZ = Double.NaN;
+    private float drawnYaw = Float.NaN;
+    private volatile boolean needsRedraw = true;
+    private int seenTerrainRev = -1;
+    private int seenPlayerChunkX = Integer.MIN_VALUE, seenPlayerChunkZ = Integer.MIN_VALUE;
+    private long lastServerSyncMs = 0L;
+
     private final Runnable invalidateUi = new Runnable() {
         @Override public void run() {
+            needsRedraw = true;
             if (visible && canvas != null) canvas.invalidate();
         }
     };
 
     private final Runnable tickTask = new Runnable() {
         @Override public void run() {
+            if (masterHidden) return;
             boolean hasTarget = activeTargetWaypoint() != null;
-            if ((!visible && !hasTarget) || masterHidden) return;
             if (visible && !attached) ensureAttached();
             if (hasTarget && !compassAttached && !fullscreen) ensureCompassAttached();
             readLocalPos();
             updateCompassPill();
             long now = System.currentTimeMillis();
-            if (visible && !terrainPullInFlight && (now - lastTerrainPullMs) >= 200L) {
+            // Terrain refresh is event-driven: pull only when Rust recorded new
+            // surface data (new chunk / block edit) or the player crossed a
+            // chunk border. This also records explored chunks while the map
+            // HUD is hidden so the world map fills in automatically.
+            int rev = dev.horizon.android.HorizonActivity.readMinimapRevision();
+            int pcx = ((int) Math.floor(selfX)) >> 4;
+            int pcz = ((int) Math.floor(selfZ)) >> 4;
+            boolean newTerrain = rev != seenTerrainRev
+                    || pcx != seenPlayerChunkX || pcz != seenPlayerChunkZ;
+            if (newTerrain && !terrainPullInFlight && (now - lastTerrainPullMs) >= 300L) {
                 lastTerrainPullMs = now;
+                seenTerrainRev = rev;
+                seenPlayerChunkX = pcx;
+                seenPlayerChunkZ = pcz;
                 pullRealTerrainAsync();
             }
-            if (visible && mode3d && !isoRenderInFlight && (now - lastIsoPullMs) >= 220L) {
-                lastIsoPullMs = now;
-                rasterizeIsometric3DAsync(false);
+            // Redraw only when the player marker moved > 0.25 blocks or turned
+            // > 2 degrees, a tile changed, or the user panned / zoomed / tapped.
+            boolean moved = Double.isNaN(drawnX)
+                    || Math.hypot(selfX - drawnX, selfZ - drawnZ) > 0.25;
+            float yawDiff = Math.abs(((selfYaw - drawnYaw) % 360f + 540f) % 360f - 180f);
+            if (!moved && yawDiff > 2f) moved = true;
+            if (visible && (needsRedraw || moved)) {
+                drawnX = selfX;
+                drawnZ = selfZ;
+                drawnYaw = selfYaw;
+                needsRedraw = false;
+                if (canvas != null) canvas.invalidate();
             }
-            if (visible && canvas != null) canvas.invalidate();
+            if (visible && fullscreen && now - lastServerSyncMs >= 15000L) {
+                lastServerSyncMs = now;
+                store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
+            }
             if (now - lastNetPushMs >= 2500L) {
                 lastNetPushMs = now;
                 syncMapAsync(now - lastBadgePushMs >= 10_000L);
             }
-            ui.postDelayed(this, visible ? (fullscreen ? 120L : 140L) : 250L);
+            // Idle cadence: 500 ms while the map is open (cheap; redraws only on
+            // change), 1 s for waypoint-only compass, 4 s for the background
+            // explored-chunk recorder when the map is hidden.
+            ui.postDelayed(this, visible ? 500L : (hasTarget ? 1000L : 4000L));
         }
     };
 
@@ -253,6 +289,9 @@ public final class FreedomMapOverlay {
             if (visible || activeTargetWaypoint() != null) {
                 ui.removeCallbacks(tickTask);
                 ui.post(tickTask);
+            } else {
+                ui.removeCallbacks(tickTask);
+                ui.postDelayed(tickTask, 4000L);
             }
         }
     }
@@ -286,9 +325,12 @@ public final class FreedomMapOverlay {
         if (root != null && attached) root.setVisibility(View.GONE);
         detachMap();
         if (activeTargetWaypoint() == null) {
-            ui.removeCallbacks(tickTask);
             detachCompass();
         }
+        // Keep the low-rate background explored-chunk recorder ticking so new
+        // chunks are still saved to the world map while the HUD is closed.
+        ui.removeCallbacks(tickTask);
+        ui.postDelayed(tickTask, 4000L);
     }
 
     public void onPause() {
@@ -311,6 +353,9 @@ public final class FreedomMapOverlay {
             ensureCompassAttached();
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
+        } else {
+            ui.removeCallbacks(tickTask);
+            ui.postDelayed(tickTask, 4000L);
         }
     }
 
@@ -380,12 +425,18 @@ public final class FreedomMapOverlay {
                     autoCaveDetected = cave;
                     boolean stamped = store.stampSnapshot(originX, originZ, rawArgb, rawHeight, dimCode, cave);
                     hasRealTerrain = true;
-                    if (stamped || !manualLayerOverride) {
-                        if (mode3d) rasterizeIsometric3DAsync(true);
+                    // Dirty-only: redraw and rebuild 3D relief only when a tile
+                    // actually changed (or the auto cave layer switched).
+                    if (stamped) {
+                        if (visible && mode3d) rasterizeIsometric3DAsync(true);
+                        ui.post(invalidateUi);
+                    }
+                    if (!manualLayerOverride && viewCave != autoCaveDetected) {
                         ui.post(new Runnable() {
                             @Override public void run() {
                                 if (!manualLayerOverride) viewCave = autoCaveDetected;
                                 updateToolbarLabels();
+                                if (visible) rasterizeIsometric3DAsync(true);
                                 if (visible && canvas != null) canvas.invalidate();
                             }
                         });
@@ -628,7 +679,7 @@ public final class FreedomMapOverlay {
             @Override public boolean onScale(ScaleGestureDetector det) {
                 if (!fullscreen) return false;
                 float prev = fsZoom;
-                fsZoom = Math.max(0.25f, Math.min(8.0f, fsZoom * det.getScaleFactor()));
+                fsZoom = Math.max(0.15f, Math.min(8.0f, fsZoom * det.getScaleFactor()));
                 if (canvas != null && prev != fsZoom) {
                     float cx = canvas.getWidth() / 2f;
                     float cy = canvas.getHeight() / 2f;
@@ -860,7 +911,7 @@ public final class FreedomMapOverlay {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         mmFooter = new TextView(activity);
-        mmFooter.setTextColor(0xFFE2E8F0);
+        mmFooter.setTextColor(0xFFF8FAFC);
         mmFooter.setTextSize(8.5f);
         mmFooter.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         mmFooter.setGravity(Gravity.CENTER);
@@ -978,7 +1029,7 @@ public final class FreedomMapOverlay {
         }));
         zCol.addView(makeRoundBtn("−", COL_CYAN, new View.OnClickListener() {
             @Override public void onClick(View v) {
-                fsZoom = Math.max(0.25f, fsZoom / 1.4f);
+                fsZoom = Math.max(0.15f, fsZoom / 1.4f);
                 if (canvas != null) canvas.invalidate();
             }
         }));
@@ -1041,7 +1092,7 @@ public final class FreedomMapOverlay {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(dp(8), dp(5), dp(8), dp(5));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF0F172A);
+        bg.setColor(0xFF0E1422);
         bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), 0x44FFFFFF);
         tv.setBackground(bg);
@@ -1425,7 +1476,7 @@ public final class FreedomMapOverlay {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(COL_EMERALD);
                 c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
-                paint.setColor(0xFF070B14);
+                paint.setColor(0xFF070910);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(1.5f);
                 c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
@@ -1449,7 +1500,7 @@ public final class FreedomMapOverlay {
                     paint.setColor(wp.color);
                     float r = dp(fullscreen ? 6 : 4);
                     c.drawCircle(sp[0], sp[1], r, paint);
-                    paint.setColor(0xFF070B14);
+                    paint.setColor(0xFF070910);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.8f);
                     c.drawCircle(sp[0], sp[1], r, paint);
@@ -1495,7 +1546,7 @@ public final class FreedomMapOverlay {
             arrow.lineTo(0, -r * 0.35f);
             arrow.lineTo(r * 0.72f, -r * 0.72f);
             arrow.close();
-            paint.setColor(0xFF070B14);
+            paint.setColor(0xFF070910);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(2.4f);
             c.drawPath(arrow, paint);
@@ -1517,7 +1568,7 @@ public final class FreedomMapOverlay {
                     double a = baseAngles[i] + rotRad;
                     float lx = cx + (float) Math.cos(a) * rimR;
                     float ly = cy + (float) Math.sin(a) * rimR + dp(3);
-                    paint.setColor(i == 0 ? COL_ROSE : 0xFFE2E8F0);
+                    paint.setColor(i == 0 ? COL_ROSE : 0xFFF8FAFC);
                     c.drawText(dirs[i], lx, ly, paint);
                 }
                 paint.setTextAlign(Paint.Align.LEFT);
@@ -1534,7 +1585,7 @@ public final class FreedomMapOverlay {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(0xCC070B14);
                 c.drawRect(0, h - dp(22), w, h, paint);
-                paint.setColor(0xFFE2E8F0);
+                paint.setColor(0xFFF8FAFC);
                 paint.setTextSize(dp(10));
                 int regs = store.regionCount(layerKey);
                 c.drawText(

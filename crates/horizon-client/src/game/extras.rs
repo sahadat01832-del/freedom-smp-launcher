@@ -26,6 +26,13 @@ pub(super) struct ExtrasState {
     minimap_dim: Option<Dim>,
     /// Auto-reconnect's attempts at the current server.
     reconnect: Tracker,
+    /// Background explored-chunk recorder: the world revision and chunk the
+    /// last recorded surface snapshot was taken at (runs even with the map
+    /// HUD closed, so every explored chunk is saved for the world map).
+    explore_dim: Option<Dim>,
+    explore_chunk: (i32, i32),
+    explore_rev: u64,
+    explore_at: Option<std::time::Instant>,
 }
 /// CPU time the minimap's tiles may take per frame.
 const MINIMAP_BUDGET: Duration = Duration::from_micros(300);
@@ -193,8 +200,35 @@ impl Game<'_> {
         let freedom_map = horizon_client::freedom_bridge::is_freedom_minimap_active()
             && self.title.is_none()
             && self.player.is_some();
+        // Explored-chunk recorder: even with the map HUD closed, remember
+        // every chunk the player explores (a new chunk or a block revision),
+        // throttled to a few times a second so idle cost stays near zero.
+        let explore = !freedom_map
+            && self.title.is_none()
+            && self.screen == Screen::Playing
+            && self.player.is_some()
+            && self
+                .extras
+                .explore_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+            && {
+                let player_chunk = self
+                    .player
+                    .as_ref()
+                    .map(|p| {
+                        (
+                            (p.position.x.floor() as i32) >> 4,
+                            (p.position.z.floor() as i32) >> 4,
+                        )
+                    })
+                    .unwrap_or((i32::MIN, i32::MIN));
+                self.world.revision != self.extras.explore_rev
+                    || self.extras.explore_dim != Some(self.dim)
+                    || self.extras.explore_chunk != player_chunk
+            };
+        let snapshot_wanted = freedom_map || explore;
         let Some(view) = mod_map.map(|(_, _, v)| v).or_else(|| {
-            if !freedom_map {
+            if !snapshot_wanted {
                 return None;
             }
             let p = self.player.as_ref()?;
@@ -263,10 +297,16 @@ impl Game<'_> {
             layer,
             budget,
         );
+        if explore {
+            self.extras.explore_rev = self.world.revision;
+            self.extras.explore_dim = Some(self.dim);
+            self.extras.explore_chunk = (bx >> 4, bz >> 4);
+            self.extras.explore_at = Some(std::time::Instant::now());
+        }
         if !self.extras.minimap.compose(view) {
             return;
         }
-        if freedom_map {
+        if snapshot_wanted {
             let half = minimap::SIZE as f64 / 2.0;
             let origin_x = (view.x + 0.5 - half).floor() as i32;
             let origin_z = (view.z + 0.5 - half).floor() as i32;

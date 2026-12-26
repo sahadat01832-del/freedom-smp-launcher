@@ -9,7 +9,7 @@ use std::{
 };
 
 /// Fallback when the app version env var is not set (unit tests, desktop).
-pub const CURRENT_VERSION: &str = "1.8.3";
+pub const CURRENT_VERSION: &str = "2.0.0";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
 pub const DEFAULT_CONFIG_FEED_URL: &str =
     "https://sahadat01832-del.github.io/freedom-smp-config/config.json";

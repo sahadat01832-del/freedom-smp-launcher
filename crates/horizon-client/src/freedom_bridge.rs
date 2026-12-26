@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(31)
+        .unwrap_or(32)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -1095,6 +1095,13 @@ pub fn set_freedom_minimap_active(active: bool) {
 
 pub fn is_freedom_minimap_active() -> bool {
     MINIMAP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Monotonic revision of the player's minimap surface snapshot. It changes
+/// only when newly explored terrain (or a block edit) produced a new surface
+/// snapshot, so the Android world map can refresh dirty-only.
+pub fn minimap_revision() -> u32 {
+    MINIMAP_SEQ.load(Ordering::Acquire)
 }
 
 pub fn publish_minimap_snapshot(argb: &[u32], height: &[i16], cave: bool) {

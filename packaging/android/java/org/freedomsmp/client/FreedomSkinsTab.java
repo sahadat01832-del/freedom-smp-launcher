@@ -65,14 +65,14 @@ public final class FreedomSkinsTab {
     private static final java.util.Map<String, String> REMOTE_SKIN_SHAS = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile long lastRemoteSkinPollMs = 0L;
 
-    private static final int COL_CARD = 0xFF0F172A;
-    private static final int COL_CARD_SEL = 0xFF162238;
-    private static final int COL_BORDER = 0xFF1E293B;
+    private static final int COL_CARD = 0xFF0E1422;
+    private static final int COL_CARD_SEL = 0xFF182238;
+    private static final int COL_BORDER = 0xFF1F2D46;
     private static final int COL_GOLD = 0xFFF59E0B;
     private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
     private static final int COL_CYAN = 0xFF38BDF8;
     private static final int COL_EMERALD = 0xFF10B981;
-    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
     private static final String[] GROUPS = {
@@ -210,7 +210,7 @@ public final class FreedomSkinsTab {
 
         // 3-Column Skin Grid with crisp head-preview avatars
         for (int i = 0; i < list.size(); i += 3) {
-            LinearLayout grid = makeRow(activity, 4);
+            LinearLayout grid = makeRow(activity, 3);
             for (int col = 0; col < 3; col++) {
                 if (i + col < list.size()) {
                     final String[] sk = list.get(i + col);
@@ -663,7 +663,7 @@ public final class FreedomSkinsTab {
         final View barTrack = new View(activity);
         final View barFill = new View(activity);
         GradientDrawable trBg = new GradientDrawable();
-        trBg.setColor(0xFF1E293B);
+        trBg.setColor(0xFF1F2D46);
         trBg.setCornerRadius(dp(activity, 3));
         barTrack.setBackground(trBg);
         GradientDrawable fiBg = new GradientDrawable();
@@ -837,7 +837,7 @@ public final class FreedomSkinsTab {
         b.setTextSize(10f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070B14 : COL_TEXT);
+        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
         b.setMinimumHeight(0);
         b.setMinHeight(0);
         b.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));

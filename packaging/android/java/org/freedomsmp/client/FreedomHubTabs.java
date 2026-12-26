@@ -35,15 +35,15 @@ import org.json.JSONObject;
  * - Realtime Online Players + Live Color-Coded Ping & Quick Actions (Mute / Pay / Trade)
  */
 public final class FreedomHubTabs {
-    private static final int COL_CARD = 0xFF0F172A;
-    private static final int COL_CARD_SEL = 0xFF162238;
-    private static final int COL_BORDER = 0xFF1E293B;
+    private static final int COL_CARD = 0xFF0E1422;
+    private static final int COL_CARD_SEL = 0xFF182238;
+    private static final int COL_BORDER = 0xFF1F2D46;
     private static final int COL_GOLD = 0xFFF59E0B;
     private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
     private static final int COL_CYAN = 0xFF38BDF8;
     private static final int COL_EMERALD = 0xFF10B981;
     private static final int COL_ROSE = 0xFFF43F5E;
-    private static final int COL_TEXT = 0xFFF1F5F9;
+    private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
     public interface Host {
@@ -741,7 +741,7 @@ public final class FreedomHubTabs {
             LinearLayout row = makeCardRow(activity, 3);
             TextView avatar = new TextView(activity);
             avatar.setText(p.username.substring(0, 1).toUpperCase(Locale.ROOT));
-            avatar.setTextColor(0xFF070B14);
+            avatar.setTextColor(0xFF070910);
             avatar.setTextSize(11f);
             avatar.setTypeface(Typeface.DEFAULT_BOLD);
             avatar.setGravity(Gravity.CENTER);
@@ -794,7 +794,7 @@ public final class FreedomHubTabs {
         tv.setTextSize(13f);
         tv.setGravity(Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF070B14);
+        bg.setColor(0xFF070910);
         bg.setCornerRadius(dp(a, 7));
         bg.setStroke(dp(a, 1), COL_BORDER);
         tv.setBackground(bg);
@@ -1058,7 +1058,7 @@ public final class FreedomHubTabs {
         b.setTextSize(10f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070B14 : COL_TEXT);
+        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
         b.setMinimumHeight(0);
         b.setMinHeight(0);
         b.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));

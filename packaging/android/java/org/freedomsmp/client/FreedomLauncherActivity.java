@@ -144,7 +144,7 @@ public final class FreedomLauncherActivity extends Activity {
     private void showLastCrashDialogUi(final String crashText) {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF0B1120);
+        root.setBackgroundColor(0xFF0E1422);
         int pad = dp(18);
         root.setPadding(pad, pad, pad, pad);
 
@@ -157,7 +157,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView sub = new TextView(this);
         sub.setText("Freedom SMP captured the exact crash report from your previous launch. Copy and share this log so it can be fixed immediately.");
-        sub.setTextColor(0xFFCBD5E1);
+        sub.setTextColor(0xFF94A3B8);
         sub.setTextSize(12.5f);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -167,15 +167,15 @@ public final class FreedomLauncherActivity extends Activity {
 
         ScrollView scroll = new ScrollView(this);
         GradientDrawable boxBg = new GradientDrawable();
-        boxBg.setColor(0xFF111827);
+        boxBg.setColor(0xFF0E1422);
         boxBg.setCornerRadius(dp(10));
-        boxBg.setStroke(dp(1), 0xFF334155);
+        boxBg.setStroke(dp(1), 0xFF1F2D46);
         scroll.setBackground(boxBg);
         scroll.setPadding(dp(10), dp(10), dp(10), dp(10));
 
         TextView logTv = new TextView(this);
         logTv.setText(crashText != null && !crashText.isEmpty() ? crashText : "(Empty crash report)");
-        logTv.setTextColor(0xFFE2E8F0);
+        logTv.setTextColor(0xFFF8FAFC);
         logTv.setTextSize(11f);
         logTv.setTypeface(Typeface.MONOSPACE);
         logTv.setTextIsSelectable(true);
@@ -195,7 +195,7 @@ public final class FreedomLauncherActivity extends Activity {
         copyBtn.setAllCaps(false);
         copyBtn.setTextColor(Color.WHITE);
         GradientDrawable copyBg = new GradientDrawable();
-        copyBg.setColor(0xFF2563EB);
+        copyBg.setColor(0xFFDC2626);
         copyBg.setCornerRadius(dp(10));
         copyBtn.setBackground(copyBg);
         copyBtn.setOnClickListener(new View.OnClickListener() {
@@ -218,7 +218,7 @@ public final class FreedomLauncherActivity extends Activity {
         contBtn.setAllCaps(false);
         contBtn.setTextColor(Color.WHITE);
         GradientDrawable contBg = new GradientDrawable();
-        contBg.setColor(0xFF16A34A);
+        contBg.setColor(0xFF10B981);
         contBg.setCornerRadius(dp(10));
         contBtn.setBackground(contBg);
         contBtn.setOnClickListener(new View.OnClickListener() {
@@ -325,7 +325,7 @@ public final class FreedomLauncherActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(0xFF070B14);
+        root.setBackgroundColor(0xFF070910);
         int pad = dp(24);
         root.setPadding(pad, pad, pad, pad);
 
@@ -339,7 +339,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView msg = new TextView(this);
         msg.setText("Please connect to the internet to verify your Freedom SMP Launcher");
-        msg.setTextColor(0xFFE2E8F0);
+        msg.setTextColor(0xFFF8FAFC);
         msg.setTextSize(14f);
         msg.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
@@ -351,7 +351,7 @@ public final class FreedomLauncherActivity extends Activity {
         Button retryBtn = new Button(this);
         retryBtn.setText("Retry");
         retryBtn.setAllCaps(false);
-        retryBtn.setTextColor(0xFF070B14);
+        retryBtn.setTextColor(0xFFF8FAFC);
         retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFF38BDF8);
@@ -373,7 +373,7 @@ public final class FreedomLauncherActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(0xFF0B0F1A);
+        root.setBackgroundColor(0xFF070910);
         int pad = dp(24);
         root.setPadding(pad, pad, pad, pad);
 
@@ -388,7 +388,7 @@ public final class FreedomLauncherActivity extends Activity {
         TextView body = new TextView(this);
         body.setText("Reason: " + (reason != null && !reason.isEmpty() ? reason : "Disabled by administrator")
                 + "\n\nAppeal Contact: " + (appealContact != null && !appealContact.isEmpty() ? appealContact : "Freedom SMP Discord"));
-        body.setTextColor(0xFFE2E8F0);
+        body.setTextColor(0xFFF8FAFC);
         body.setTextSize(14f);
         body.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
@@ -485,7 +485,7 @@ public final class FreedomLauncherActivity extends Activity {
 
     private void showLoadingUi(String statusText) {
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF070B14);
+        root.setBackgroundColor(0xFF070910);
         splashRootView = root;
 
         // Subtle radial cyan/gold ambient glow backdrop
@@ -647,7 +647,7 @@ public final class FreedomLauncherActivity extends Activity {
     private void showForcedUpdateUi(final FreedomRemoteConfig.Config cfg) {
         securityLockedScreen = true;
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF070B14);
+        scroll.setBackgroundColor(0xFF070910);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -659,7 +659,7 @@ public final class FreedomLauncherActivity extends Activity {
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(dp(24), dp(24), dp(24), dp(24));
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF0F172A);
+        cardBg.setColor(0xFF0E1422);
         cardBg.setCornerRadius(dp(18));
         cardBg.setStroke(dp(1), 0xCCF5B82E);
         card.setBackground(cardBg);
@@ -673,7 +673,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Update Required • Freedom SMP v" + cfg.latestVersionName);
-        title.setTextColor(0xFFF59E0B);
+        title.setTextColor(0xFFDC2626);
         title.setTextSize(19);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
@@ -684,7 +684,7 @@ public final class FreedomLauncherActivity extends Activity {
                 + ", build " + BuildConfig.VERSION_CODE + ") is outdated.\n"
                 + "Minimum required build: " + cfg.minSupportedVersionCode + ".\n\n"
                 + cfg.updateChangelog);
-        body.setTextColor(0xFFD6E0F0);
+        body.setTextColor(0xFFF8FAFC);
         body.setTextSize(13);
         body.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -694,10 +694,10 @@ public final class FreedomLauncherActivity extends Activity {
 
         Button downloadBtn = new Button(this);
         downloadBtn.setText("Download Latest APK");
-        downloadBtn.setTextColor(0xFF070B14);
+        downloadBtn.setTextColor(0xFFF8FAFC);
         downloadBtn.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(0xFFF59E0B);
+        btnBg.setColor(0xFFDC2626);
         btnBg.setCornerRadius(dp(12));
         downloadBtn.setBackground(btnBg);
         downloadBtn.setPadding(dp(24), dp(12), dp(24), dp(12));
@@ -797,7 +797,7 @@ public final class FreedomLauncherActivity extends Activity {
 
     private void showMaintenanceUi(final FreedomRemoteConfig.Config cfg) {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF070B14);
+        scroll.setBackgroundColor(0xFF070910);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -809,7 +809,7 @@ public final class FreedomLauncherActivity extends Activity {
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(dp(24), dp(24), dp(24), dp(24));
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF0F172A);
+        cardBg.setColor(0xFF0E1422);
         cardBg.setCornerRadius(dp(18));
         cardBg.setStroke(dp(1), 0xCC38BDF8);
         card.setBackground(cardBg);
@@ -823,7 +823,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Freedom SMP Server Maintenance");
-        title.setTextColor(0xFFF59E0B);
+        title.setTextColor(0xFFDC2626);
         title.setTextSize(19);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
@@ -834,7 +834,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView msg = new TextView(this);
         msg.setText(cfg.maintenanceMessage);
-        msg.setTextColor(0xFFD6E0F0);
+        msg.setTextColor(0xFFF8FAFC);
         msg.setTextSize(14);
         msg.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -848,10 +848,10 @@ public final class FreedomLauncherActivity extends Activity {
 
         Button retryBtn = new Button(this);
         retryBtn.setText("Check Again");
-        retryBtn.setTextColor(0xFF070B14);
+        retryBtn.setTextColor(0xFFF8FAFC);
         retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable rBg = new GradientDrawable();
-        rBg.setColor(0xFFF59E0B);
+        rBg.setColor(0xFFDC2626);
         rBg.setCornerRadius(dp(10));
         retryBtn.setBackground(rBg);
         retryBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
@@ -867,7 +867,7 @@ public final class FreedomLauncherActivity extends Activity {
         offlineBtn.setText("Play Offline");
         offlineBtn.setTextColor(Color.WHITE);
         GradientDrawable oBg = new GradientDrawable();
-        oBg.setColor(0xFF1E2D45);
+        oBg.setColor(0xFF1F2D46);
         oBg.setCornerRadius(dp(10));
         offlineBtn.setBackground(oBg);
         offlineBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
@@ -897,12 +897,12 @@ public final class FreedomLauncherActivity extends Activity {
             final FreedomRemoteConfig.Config cfg) {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackgroundColor(0xFF070B14);
+        scroll.setBackgroundColor(0xFF070910);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setBackgroundColor(0xFF070B14);
+        root.setBackgroundColor(0xFF070910);
         int pad = dp(12);
         root.setPadding(pad, pad, pad, pad);
 
@@ -911,7 +911,7 @@ public final class FreedomLauncherActivity extends Activity {
         card.setGravity(Gravity.CENTER_HORIZONTAL);
         card.setPadding(dp(18), dp(14), dp(18), dp(14));
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF0F172A);
+        cardBg.setColor(0xFF0E1422);
         cardBg.setCornerRadius(dp(16));
         cardBg.setStroke(dp(1), 0x66F5B82E);
         card.setBackground(cardBg);
@@ -925,7 +925,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Welcome to Freedom SMP");
-        title.setTextColor(0xFFF59E0B);
+        title.setTextColor(0xFFDC2626);
         title.setTextSize(18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
@@ -944,7 +944,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView sub = new TextView(this);
         sub.setText("Choose your player name (3–16 chars: A-Z, 0-9, _) • No Microsoft account required.");
-        sub.setTextColor(0xFFB8C4D8);
+        sub.setTextColor(0xFF94A3B8);
         sub.setTextSize(12);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -960,14 +960,14 @@ public final class FreedomLauncherActivity extends Activity {
 
         final EditText input = new EditText(this);
         input.setHint("e.g. FreedomPlayer");
-        input.setHintTextColor(0xFF6B7C96);
+        input.setHintTextColor(0xFF64748B);
         input.setTextColor(Color.WHITE);
         input.setSingleLine(true);
         input.setImeOptions(EditorInfo.IME_ACTION_DONE);
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16)});
         input.setPadding(dp(12), dp(10), dp(12), dp(10));
         GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(0xFF070B14);
+        inputBg.setColor(0xFF070910);
         inputBg.setCornerRadius(dp(10));
         inputBg.setStroke(dp(1), 0x8838BDF8);
         input.setBackground(inputBg);
@@ -977,11 +977,11 @@ public final class FreedomLauncherActivity extends Activity {
 
         final Button playBtn = new Button(this);
         playBtn.setText("Enter Freedom SMP");
-        playBtn.setTextColor(0xFF070B14);
+        playBtn.setTextColor(0xFFF8FAFC);
         playBtn.setTypeface(Typeface.DEFAULT_BOLD);
         playBtn.setAllCaps(false);
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(0xFFF59E0B);
+        btnBg.setColor(0xFFDC2626);
         btnBg.setCornerRadius(dp(10));
         playBtn.setBackground(btnBg);
         playBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
@@ -1082,7 +1082,7 @@ public final class FreedomLauncherActivity extends Activity {
                         + "• Play fairly and respect other players on the server.\n"
                         + "• You may stop using the launcher at any time."
         );
-        body.setTextColor(0xFFE2E8F0);
+        body.setTextColor(0xFFF8FAFC);
         body.setTextSize(12.5f);
         body.setLineSpacing(dp(3), 1.0f);
         body.setPadding(0, dp(10), 0, dp(14));
@@ -1094,11 +1094,11 @@ public final class FreedomLauncherActivity extends Activity {
 
         Button closeBtn = new Button(this);
         closeBtn.setText("Got It");
-        closeBtn.setTextColor(0xFF070B14);
+        closeBtn.setTextColor(0xFFF8FAFC);
         closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
         closeBtn.setAllCaps(false);
         GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(0xFFF59E0B);
+        btnBg.setColor(0xFFDC2626);
         btnBg.setCornerRadius(dp(10));
         closeBtn.setBackground(btnBg);
         closeBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
@@ -1116,7 +1116,7 @@ public final class FreedomLauncherActivity extends Activity {
 
     private void showHardwareNoticeUi(FreedomGraphicsProbe.ProbeResult probe) {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(0xFF070B14);
+        scroll.setBackgroundColor(0xFF070910);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -1126,7 +1126,7 @@ public final class FreedomLauncherActivity extends Activity {
 
         TextView title = new TextView(this);
         title.setText("Freedom SMP • Hardware Notice");
-        title.setTextColor(0xFFF59E0B);
+        title.setTextColor(0xFFDC2626);
         title.setTextSize(20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
@@ -1135,7 +1135,7 @@ public final class FreedomLauncherActivity extends Activity {
         body.setText("Your device's graphics driver could not complete startup on safe tiers.\n"
                 + "Freedom SMP stopped auto-relaunch to prevent a crash loop.\n\n"
                 + FreedomGraphicsProbe.buildDebugLog(this));
-        body.setTextColor(0xFFD6E0F0);
+        body.setTextColor(0xFFF8FAFC);
         body.setTextSize(13);
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1149,9 +1149,9 @@ public final class FreedomLauncherActivity extends Activity {
 
         Button copyBtn = new Button(this);
         copyBtn.setText("Copy Debug Log");
-        copyBtn.setTextColor(0xFF070B14);
+        copyBtn.setTextColor(0xFFF8FAFC);
         GradientDrawable copyBg = new GradientDrawable();
-        copyBg.setColor(0xFFF59E0B);
+        copyBg.setColor(0xFFDC2626);
         copyBg.setCornerRadius(dp(10));
         copyBtn.setBackground(copyBg);
         copyBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
@@ -1171,7 +1171,7 @@ public final class FreedomLauncherActivity extends Activity {
         retryBtn.setText("Reset Auto-Graphics");
         retryBtn.setTextColor(Color.WHITE);
         GradientDrawable retryBg = new GradientDrawable();
-        retryBg.setColor(0xFF1E2D45);
+        retryBg.setColor(0xFF1F2D46);
         retryBg.setCornerRadius(dp(10));
         retryBtn.setBackground(retryBg);
         retryBtn.setPadding(dp(16), dp(10), dp(16), dp(10));

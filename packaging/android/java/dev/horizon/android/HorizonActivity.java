@@ -56,6 +56,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native boolean nativeRegisterRemoteSkin(String username, byte[] pngBytes, boolean slim);
     private native void nativeSendQuickCommand(String cmd);
     private static native boolean nativeReadMapSnapshot(long[] out);
+    private static native int nativeMinimapRevision();
     private native void nativeOnThermalStatus(int status);
     private native void nativeOnUiStall(long elapsedMs);
     private native void nativeStartIntegrityProbe(String gameHome, String apkPath, String certSha256);
@@ -96,6 +97,19 @@ public final class HorizonActivity extends android.app.NativeActivity {
             return nativeReadMapSnapshot(out);
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    /**
+     * Revision of the minimap surface snapshot. It moves only when newly
+     * explored terrain (or a block edit) produced a new snapshot, so the
+     * world map refreshes dirty-only and stays at ~0% when idle.
+     */
+    public static int readMinimapRevision() {
+        try {
+            return nativeMinimapRevision();
+        } catch (Throwable ignored) {
+            return 0;
         }
     }
 

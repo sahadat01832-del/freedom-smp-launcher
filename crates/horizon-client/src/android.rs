@@ -222,6 +222,14 @@ pub extern "system" fn freedom_native_read_map_snapshot<'local>(
     }
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeMinimapRevision")]
+pub extern "system" fn freedom_native_minimap_revision(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+) -> jni::sys::jint {
+    (horizon_client::freedom_bridge::minimap_revision() & 0x7fff_ffff) as jni::sys::jint
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnThermalStatus")]
 pub extern "system" fn freedom_native_on_thermal_status(
     _env: jni::JNIEnv<'_>,

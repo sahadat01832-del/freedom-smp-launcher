@@ -104,8 +104,28 @@ impl Game<'_> {
             .map_or([1280, 720], |r| [r.config.width, r.config.height])
     }
     /// `shaderpacks/` beside `options.txt`.
+    /// Android puts the preinstalled packs in `<filesDir>/shaderpacks` (the
+    /// game's working directory). When `options.txt` lives in a profile
+    /// subfolder and that folder has no packs, fall back to the game directory
+    /// so the shipped `.hshader` packs are still found.
     pub(super) fn shader_packs_dir() -> std::path::PathBuf {
-        Self::options_path().with_file_name(horizon_client::shader_pack_list::DIR)
+        let primary = Self::options_path().with_file_name(horizon_client::shader_pack_list::DIR);
+        if primary.is_dir() {
+            return primary;
+        }
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join(horizon_client::shader_pack_list::DIR));
+        }
+        if let Some(parent) = Self::options_path().parent()
+            && let Some(home) = parent.parent()
+        {
+            candidates.push(home.join(horizon_client::shader_pack_list::DIR));
+        }
+        candidates
+            .into_iter()
+            .find(|dir| dir.is_dir())
+            .unwrap_or(primary)
     }
     pub(super) fn gui_size(&self) -> (f32, f32) {
         let size = self

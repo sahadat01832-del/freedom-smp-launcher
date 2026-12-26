@@ -69,7 +69,7 @@ public final class FreedomWorldMapStore {
         0xFF10B981, // Emerald
         0xFFF43F5E, // Rose
         0xFFA78BFA, // Violet
-        0xFFF1F5F9  // White
+        0xFFF8FAFC  // White
     };
 
     public static final class Waypoint {
@@ -161,9 +161,140 @@ public final class FreedomWorldMapStore {
     private final Rect srcRect = new Rect();
     private final RectF dstRect = new RectF();
     private volatile long lastSaveCheckMs = 0L;
+    /** Revision per generated server region tile already merged into the cache. */
+    private final SharedPreferences srvPrefs;
+    private final Set<String> serverSyncing = new HashSet<>();
 
     public FreedomWorldMapStore(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
+        this.srvPrefs = appCtx.getSharedPreferences("freedom_worldmap_server", Context.MODE_PRIVATE);
+    }
+
+    /**
+     * Stitches the server's generated world (`.mca` regions) into the local
+     * region cache: fetches `/api/features/worldmap/index`, then only the
+     * region tiles whose revision changed, over the signed OP_API_PROXY
+     * channel. Runs strictly on the low-priority io thread and caches merged
+     * tiles permanently in the regular region files.
+     */
+    public void syncServerWorldAsync(final Context ctx, final String layerKey, final int dimCode, final Runnable onChanged) {
+        if (dimCode != 0) return; // the generated .mca world feed is the Overworld
+        final String sk;
+        synchronized (lock) {
+            sk = serverKey;
+        }
+        final String guard = sk + "|" + layerKey;
+        synchronized (lock) {
+            if (serverSyncing.contains(guard)) return;
+            serverSyncing.add(guard);
+        }
+        ioExec.execute(new Runnable() {
+            @Override public void run() {
+                int merged = 0;
+                try {
+                    String idx = FreedomSecurityManager.apiGet(ctx, "/api/features/worldmap/index?dim=overworld", 6000);
+                    if (idx != null && !idx.isEmpty()) {
+                        JSONObject o = new JSONObject(idx);
+                        JSONArray arr = o.optJSONArray("regions");
+                        if (o.optBoolean("ok", false) && arr != null) {
+                            for (int i = 0; i < arr.length() && merged < 16; i++) {
+                                JSONObject r = arr.optJSONObject(i);
+                                if (r == null) continue;
+                                int rx = r.optInt("rx", Integer.MIN_VALUE);
+                                int rz = r.optInt("rz", Integer.MIN_VALUE);
+                                String rev = r.optString("rev", "");
+                                if (rx == Integer.MIN_VALUE || rz == Integer.MIN_VALUE || rev.isEmpty()) continue;
+                                String rk = "srvrev_" + layerKey + "_" + rx + "_" + rz;
+                                if (rev.equals(srvPrefs.getString(rk, ""))) continue;
+                                String body = FreedomSecurityManager.apiGet(ctx,
+                                        "/api/features/worldmap/region?dim=overworld&rx=" + rx + "&rz=" + rz, 8000);
+                                if (body == null || body.isEmpty()) continue;
+                                JSONObject t = new JSONObject(body);
+                                if (!t.optBoolean("ok", false)) continue;
+                                int size = t.optInt("size", 128);
+                                byte[] pix = android.util.Base64.decode(t.optString("pixels", ""), android.util.Base64.DEFAULT);
+                                byte[] hgt = android.util.Base64.decode(t.optString("heights", ""), android.util.Base64.DEFAULT);
+                                if (size <= 0 || REGION_SIZE % size != 0 || pix.length < size * size * 2 || hgt.length < size * size) continue;
+                                if (mergeServerTile(layerKey, rx, rz, size, pix, hgt)) {
+                                    merged++;
+                                }
+                                srvPrefs.edit().putString(rk, t.optString("rev", rev)).apply();
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "syncServerWorld failed: " + t.getMessage());
+                } finally {
+                    synchronized (lock) {
+                        serverSyncing.remove(guard);
+                    }
+                }
+                if (merged > 0 && onChanged != null) onChanged.run();
+            }
+        });
+    }
+
+    /**
+     * Merges one downsampled server region tile into the 512x512 region cache.
+     * Terrain already explored by the player (non-empty height) is kept as is.
+     */
+    private boolean mergeServerTile(String layerKey, int rx, int rz, int size, byte[] pix, byte[] hgt) {
+        Region reg = getOrLoadSync(layerKey, rx, rz);
+        if (reg == null) return false;
+        int bpp = REGION_SIZE / size;
+        int[] strip = new int[REGION_SIZE * bpp];
+        boolean changed = false;
+        synchronized (lock) {
+            if (reg.bmp.isRecycled()) return false;
+            for (int tz = 0; tz < size; tz++) {
+                int lz = tz * bpp;
+                reg.bmp.getPixels(strip, 0, REGION_SIZE, 0, lz, REGION_SIZE, bpp);
+                boolean rowChanged = false;
+                for (int tx = 0; tx < size; tx++) {
+                    int idx = tz * size + tx;
+                    int rgb565 = (pix[idx * 2] & 0xFF) | ((pix[idx * 2 + 1] & 0xFF) << 8);
+                    int r = ((rgb565 >> 11) & 0x1F) * 255 / 31;
+                    int g = ((rgb565 >> 5) & 0x3F) * 255 / 63;
+                    int b = (rgb565 & 0x1F) * 255 / 31;
+                    int argb = 0xFF000000 | (r << 16) | (g << 8) | b;
+                    int hv = 64 + (int) hgt[idx];
+                    if (hv < -64) hv = -64;
+                    if (hv > 511) hv = 511;
+                    int lx = tx * bpp;
+                    for (int dz = 0; dz < bpp; dz++) {
+                        int hRow = (lz + dz) * REGION_SIZE + lx;
+                        int sRow = dz * REGION_SIZE + lx;
+                        for (int dx = 0; dx < bpp; dx++) {
+                            if (reg.heights[hRow + dx] != HEIGHT_EMPTY) continue;
+                            reg.heights[hRow + dx] = (short) hv;
+                            if (strip[sRow + dx] != argb) {
+                                strip[sRow + dx] = argb;
+                                changed = true;
+                            }
+                            rowChanged = true;
+                        }
+                    }
+                }
+                if (rowChanged) {
+                    reg.bmp.setPixels(strip, 0, REGION_SIZE, 0, lz, REGION_SIZE, bpp);
+                }
+            }
+            if (changed) {
+                reg.dirty = true;
+                reg.dirtyVersion++;
+                Set<Long> set = diskIndex.get(layerKey);
+                if (set == null) {
+                    set = new HashSet<>();
+                    diskIndex.put(layerKey, set);
+                }
+                if (set.add(packCoords(rx, rz))) recountLayerLocked(layerKey);
+            }
+        }
+        if (changed) {
+            lastSaveCheckMs = 0L;
+            flushDirtyAsync();
+        }
+        return true;
     }
 
     public static String layerKeyFor(int dimCode, boolean cave) {

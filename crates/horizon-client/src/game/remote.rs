@@ -2141,13 +2141,25 @@ impl Game<'_> {
         self.apply_settings();
     }
 
+    /// The chunk the local player stands in, when a player exists.
+    fn remote_player_chunk(&self) -> Option<(i32, i32)> {
+        let p = self.player.as_ref()?;
+        Some((
+            (p.position.x.floor() as i32) >> 4,
+            (p.position.z.floor() as i32) >> 4,
+        ))
+    }
     /// `ClientChunkCache.Storage.inRange`: within the storage around the
     /// view centre, `calculateStorageRange` (the server's radius, at least
-    /// two, plus three) chunks each way.
+    /// two, plus three) chunks each way. A column that arrives right after
+    /// the player crossed a border, before `SetChunkCacheCenter` caught up
+    /// (or that the server sends around the player's real position), is
+    /// accepted too so it is never silently dropped.
     pub(super) fn remote_chunk_in_range(&self, x: i32, z: i32) -> bool {
         self.remote.as_ref().is_none_or(|r| {
             let range = r.view_distance.max(2) + 3;
-            (x - r.chunk_center.0).abs() <= range && (z - r.chunk_center.1).abs() <= range
+            let near = |c: (i32, i32)| (x - c.0).abs() <= range && (z - c.1).abs() <= range;
+            near(r.chunk_center) || self.remote_player_chunk().is_some_and(near)
         })
     }
     /// The columns a moved or resized storage no longer holds.
