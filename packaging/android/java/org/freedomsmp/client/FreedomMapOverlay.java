@@ -849,7 +849,8 @@ public final class FreedomMapOverlay {
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                     PixelFormat.TRANSLUCENT);
             compassParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            compassParams.y = dp(10);
+            // Sit cleanly below the top Pause / Chat / Perspective / Settings icons.
+            compassParams.y = dp(48);
         }
         compassParams.token = token;
         if (!compassAttached) {

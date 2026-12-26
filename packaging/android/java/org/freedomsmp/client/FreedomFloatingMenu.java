@@ -266,6 +266,8 @@ public final class FreedomFloatingMenu {
     private TextView micMeterLabel = null;
     private int noiseGatePct = 12;
     private int micVolumePct = 100;
+    private int gfxSubTab = 0; // 0=Presets, 1=Shaders, 2=Display, 3=Boost
+    private FreedomGlassKit.SleekOrbDrawable sleekOrbDrawable = null;
     private TextView topCoinsView = null;
     private TextView topPingView = null;
     private TextView topFpsToggleBtn = null;
@@ -706,8 +708,8 @@ public final class FreedomFloatingMenu {
                             PixelFormat.TRANSLUCENT);
                     orbParams.gravity = Gravity.TOP | Gravity.START;
                     orbParams.x = Math.max(dp(8), dm.widthPixels - dp(50));
-                    // Dock cleanly in top-right corner above the Right Wing cards.
-                    orbParams.y = dp(8);
+                    // Dock cleanly below top profile bar / status icons so zero overlap on Launcher or game.
+                    orbParams.y = dp(62);
                 }
                 orbParams.token = token;
                 if (!orbAttached) {
@@ -1417,9 +1419,9 @@ public final class FreedomFloatingMenu {
         orbContainer.setClipToPadding(false);
 
         orbIconView = new ImageView(activity);
-        arcOrbDrawable = new StarkHudKit.ArcReactorOrbDrawable();
-        arcOrbDrawable.setState(StarkHudKit.COL_CYAN, StarkHudKit.COL_GOLD, 0, false);
-        orbIconView.setImageDrawable(arcOrbDrawable);
+        sleekOrbDrawable = new FreedomGlassKit.SleekOrbDrawable();
+        sleekOrbDrawable.setState(FreedomGlassKit.GOLD_BRIGHT, 0);
+        orbIconView.setImageDrawable(sleekOrbDrawable);
         orbIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
 
         orbBgDrawable = new GradientDrawable();
@@ -1511,7 +1513,8 @@ public final class FreedomFloatingMenu {
                                 userMutedThisSession = micMuted;
                                 if (!micMuted && hasMicPermission() && !audioRunning) ensureVoiceAndStartAudio();
                                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                                Toast.makeText(activity, micMuted ? "Mic Muted" : "Mic Unmuted", Toast.LENGTH_SHORT).show();
+                                // Replace ugly OS Toast on orb double-tap with sleek top-center glass pill!
+        FreedomGlassKit.showToast(activity, micMuted ? "Mic Muted" : "Mic Live", micMuted ? FreedomGlassKit.CORAL : FreedomGlassKit.EMERALD);
                                 if (muteDotView != null) muteDotView.setVisibility(micMuted ? View.VISIBLE : View.GONE);
                                 updateOrbStatus(lastState);
                             } else {
@@ -1556,32 +1559,31 @@ public final class FreedomFloatingMenu {
             @Override public void onClick(View v) { closePanelAnimated(); }
         });
 
-        // StarkHudKit 45-degree Chamfered Obsidian Command Hub (compact for 720p & 1080p)
+        // Obsidian Smoked-Glass Command Hub (VisionOS x modern mobile game style)
         panelCard = new LinearLayout(activity);
         panelCard.setOrientation(LinearLayout.VERTICAL);
         panelCard.setClickable(true);
-        panelCard.setBackground(StarkHudKit.panelBg(activity, 0xEC070910, StarkHudKit.COL_GOLD, 10f, true));
-        panelCard.setElevation(dp(14));
+        panelCard.setBackground(FreedomGlassKit.sheetBg(activity));
+        panelCard.setElevation(dp(16));
 
-        // Top Command Hub Bar: Arc-Reactor emblem, v2.1.0 title, Coins, Ping, FPS HUD, Head HUD, Hide HUD, Close
+        // Clean breathable header
         LinearLayout topBar = new LinearLayout(activity);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setPadding(dp(10), dp(5), dp(8), dp(5));
-        topBar.setBackgroundColor(0xD80A0F1A);
+        topBar.setPadding(dp(14), dp(8), dp(12), dp(8));
 
         ImageView topArc = new ImageView(activity);
-        StarkHudKit.ArcReactorOrbDrawable topOrb = new StarkHudKit.ArcReactorOrbDrawable();
-        topOrb.setState(StarkHudKit.COL_CYAN, StarkHudKit.COL_GOLD, 0, false);
+        FreedomGlassKit.SleekOrbDrawable topOrb = new FreedomGlassKit.SleekOrbDrawable();
+        topOrb.setState(FreedomGlassKit.GOLD_BRIGHT, 0);
         topArc.setImageDrawable(topOrb);
-        LinearLayout.LayoutParams taLp = new LinearLayout.LayoutParams(dp(18), dp(18));
-        taLp.rightMargin = dp(6);
+        LinearLayout.LayoutParams taLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        taLp.rightMargin = dp(8);
         topBar.addView(topArc, taLp);
 
         TextView topTitle = new TextView(activity);
-        topTitle.setText("FREEDOM SMP // v2.1.0 FREEDOM EDITION");
-        topTitle.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
-        topTitle.setTextSize(9.5f);
+        topTitle.setText("Freedom SMP  •  v2.2.0");
+        topTitle.setTextColor(FreedomGlassKit.TEXT);
+        topTitle.setTextSize(10.8f);
         topTitle.setTypeface(Typeface.DEFAULT_BOLD);
         topTitle.setSingleLine(true);
         topTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1674,7 +1676,7 @@ public final class FreedomFloatingMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         View topDiv = new View(activity);
-        topDiv.setBackgroundColor(StarkHudKit.COL_BORDER);
+        topDiv.setBackgroundColor(FreedomGlassKit.RIM_SUBTLE);
         panelCard.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
         // Main Split Body: Left Sidebar (5 Tabs) + Right Scrollable Content Area
@@ -1685,7 +1687,7 @@ public final class FreedomFloatingMenu {
         LinearLayout sidebar = new LinearLayout(activity);
         sidebar.setOrientation(LinearLayout.VERTICAL);
         sidebar.setPadding(dp(6), dp(6), dp(6), dp(6));
-        sidebar.setBackgroundColor(0xD0060A12);
+        sidebar.setBackgroundColor(FreedomGlassKit.RAIL_BG);
 
         ScrollView tabScroll = new ScrollView(activity);
         tabScroll.setVerticalScrollBarEnabled(false);
@@ -1747,7 +1749,7 @@ public final class FreedomFloatingMenu {
         bodyRow.addView(sidebar, new LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.MATCH_PARENT));
 
         View sideDivider = new View(activity);
-        sideDivider.setBackgroundColor(COL_BORDER);
+        sideDivider.setBackgroundColor(FreedomGlassKit.RIM_SUBTLE);
         bodyRow.addView(sideDivider, new LinearLayout.LayoutParams(dp(1), ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Right Content Pane
@@ -1764,14 +1766,14 @@ public final class FreedomFloatingMenu {
 
         // Sticky Bottom Status Bar (Freedom SMP • Ping • Mic Quick-Toggle • Close ✕)
         View bottomDiv = new View(activity);
-        bottomDiv.setBackgroundColor(COL_BORDER);
+        bottomDiv.setBackgroundColor(FreedomGlassKit.RIM_SUBTLE);
         panelCard.addView(bottomDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
         LinearLayout bottomBar = new LinearLayout(activity);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
         bottomBar.setPadding(dp(10), dp(4), dp(8), dp(4));
-        bottomBar.setBackgroundColor(0xD8060A12);
+        bottomBar.setBackgroundColor(FreedomGlassKit.RAIL_BG);
 
         footerStatusView = new TextView(activity);
         footerStatusView.setText("Freedom SMP  •  Ready");
@@ -1827,8 +1829,8 @@ public final class FreedomFloatingMenu {
 
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
         int screenH = activity.getResources().getDisplayMetrics().heightPixels;
-        int cardW = Math.min(dp(640), Math.max(dp(340), (int) (screenW * 0.86f)));
-        int cardH = Math.min(dp(356), Math.max(dp(240), (int) (screenH * 0.86f)));
+        int cardW = Math.min(dp(640), Math.max(dp(360), (int) (screenW * 0.84f)));
+        int cardH = Math.min(dp(348), Math.max(dp(240), (int) (screenH * 0.82f)));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(cardW, cardH);
         cardLp.gravity = Gravity.CENTER;
         panelScrim.addView(panelCard, cardLp);
@@ -1910,10 +1912,9 @@ public final class FreedomFloatingMenu {
         for (int i = 0; i < arr.length; i++) {
             if (arr[i] == null) continue;
             boolean sel = (i == activeTab);
-            StarkHudKit.ChamferDrawable bg = StarkHudKit.pillBg(
-                    activity, sel ? StarkHudKit.COL_GOLD : 0xFF0E1422,
-                    sel ? StarkHudKit.COL_GOLD_BRIGHT : StarkHudKit.COL_BORDER, 5f);
-            if (sel) bg.setLeftStrip(StarkHudKit.COL_CRIMSON, dp(3));
+            android.graphics.drawable.GradientDrawable bg = sel
+                    ? FreedomGlassKit.goldGradient(activity, 10f)
+                    : FreedomGlassKit.roundRect(activity, 0x00000000, 0, 0f, 10f);
             arr[i].setBackground(bg);
             arr[i].setTextColor(sel ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
             StarkHudKit.setIconLabel(arr[i], icons[i], sel ? StarkHudKit.COL_DARK_TEXT : iconCols[i], 13, 5);
@@ -1951,7 +1952,7 @@ public final class FreedomFloatingMenu {
             LinearLayout dock = new LinearLayout(activity);
             dock.setOrientation(LinearLayout.VERTICAL);
             dock.setPadding(dp(4), dp(5), dp(4), dp(5));
-            dock.setBackground(StarkHudKit.panelBg(activity, 0xEC070910, StarkHudKit.COL_CYAN, 7f, true));
+            dock.setBackground(FreedomGlassKit.roundRect(activity, 0xE20A0E17, FreedomGlassKit.RIM_SHEET, 1f, 14f));
             dock.setElevation(dp(10));
 
             // 1. Mic Live / Mute
@@ -1967,7 +1968,7 @@ public final class FreedomFloatingMenu {
                                 userMutedThisSession = micMuted;
                                 if (!micMuted && !audioRunning) ensureVoiceAndStartAudio();
                                 updateOrbStatus(lastState);
-                                Toast.makeText(activity, micMuted ? "Mic Muted" : "Mic Live", Toast.LENGTH_SHORT).show();
+                                FreedomGlassKit.showToast(activity, micMuted ? "Mic Muted" : "Mic Live", micMuted ? FreedomGlassKit.CORAL : FreedomGlassKit.EMERALD);
                             }
                             closeMiniDock();
                         }
@@ -2012,9 +2013,9 @@ public final class FreedomFloatingMenu {
         }
         DisplayMetrics dm = activity.getResources().getDisplayMetrics();
         int ox = orbParams != null ? orbParams.x : (dm.widthPixels - dp(50));
-        int oy = orbParams != null ? orbParams.y : dp(8);
+        int oy = orbParams != null ? orbParams.y : dp(62);
         miniDockParams.x = Math.max(dp(4), Math.min(dm.widthPixels - dp(46), ox));
-        miniDockParams.y = Math.max(dp(50), Math.min(dm.heightPixels - dp(210), oy + dp(46)));
+        miniDockParams.y = Math.max(dp(108), Math.min(dm.heightPixels - dp(210), oy + dp(46)));
         miniDockParams.token = token;
         if (!miniDockAttached) {
             try {
@@ -2041,7 +2042,7 @@ public final class FreedomFloatingMenu {
         StarkHudKit.StarkIconDrawable d = new StarkHudKit.StarkIconDrawable(icon, color);
         iv.setImageDrawable(d);
         iv.setPadding(dp(7), dp(7), dp(7), dp(7));
-        iv.setBackground(StarkHudKit.pillBg(activity, 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+        iv.setBackground(FreedomGlassKit.roundRect(activity, 0xB8141B2B, FreedomGlassKit.RIM_SUBTLE, 0.6f, 10f));
         iv.setMinimumHeight(dp(32));
         iv.setOnClickListener(click);
         return iv;
@@ -2171,10 +2172,9 @@ public final class FreedomFloatingMenu {
         } else if (inMultiplayerSession) {
             ringColor = COL_GOLD;
         }
-        if (arcOrbDrawable != null) {
-            int dot = micMuted ? StarkHudKit.COL_CRIMSON : (st.connected ? StarkHudKit.COL_EMERALD : 0);
-            boolean pulse = selfSpeaking || nearbySpeaking || lastIncomingTradeCount > 0 || lastIncomingTpaCount > 0;
-            arcOrbDrawable.setState(ringColor, StarkHudKit.COL_GOLD, dot, pulse);
+        if (sleekOrbDrawable != null) {
+            int dot = micMuted ? FreedomGlassKit.CORAL : (st.connected ? FreedomGlassKit.EMERALD : 0);
+            sleekOrbDrawable.setState(ringColor, dot);
         }
         if (topCoinsView != null) {
             topCoinsView.setText(hubState.economyBalance + "c");
@@ -2268,6 +2268,11 @@ public final class FreedomFloatingMenu {
                 @Override public void run() {
                     lastTabRenderSig = "";
                     refreshActiveTab(lastState);
+                }
+            }, new Runnable() {
+                @Override public void run() {
+                    // Auto-hide the Command Hub so the live Drag-and-Drop Editor is 100% clear!
+                    closePanelImmediate();
                 }
             });
         } else if (activeTab == 1) {
@@ -2900,26 +2905,20 @@ public final class FreedomFloatingMenu {
                 && savedPreset <= FreedomGraphicsProbe.PRESET_VANILLA) {
             activePreset = savedPreset;
         }
-        contentContainer.addView(makeSectionLabel("PHASE 4 VISUAL POLISH (<0.5MS)"));
-        LinearLayout polishRow = makeRow();
-        final int[] pBits = {POLISH_HORIZON_FOG, POLISH_WATER_SHIMMER, POLISH_COLOR_GRADE};
-        final String[] pNames = {"Freedom Fog", "Water Shimmer", "Color Grade"};
-        for (int i = 0; i < 3; i++) {
-            final int bit = pBits[i];
-            final boolean on = (visualPolishFlags & bit) != 0;
-            polishRow.addView(makePillBtn((on ? "✓ " : "") + pNames[i], on ? COL_CYAN : COL_CARD, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    visualPolishFlags ^= bit;
-                    activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
-                            .putInt(KEY_VISUAL_POLISH, visualPolishFlags).apply();
-                    try { callbacks.onSetVisualPolish(visualPolishFlags); } catch (Throwable ignored) {}
-                    lastTabRenderSig = "";
-                    renderGraphicsTab();
-                }
-            }), weightLp(1f));
-        }
-        contentContainer.addView(polishRow);
+        LinearLayout seg = FreedomGlassKit.makeSegmentedBar(
+                activity,
+                new String[]{"Presets", "Shaders", "Display", "Boost"},
+                gfxSubTab,
+                new FreedomGlassKit.SegmentCallback() {
+                    @Override public void onSelect(int index) {
+                        gfxSubTab = index;
+                        lastTabRenderSig = "";
+                        renderGraphicsTab();
+                    }
+                });
+        contentContainer.addView(seg, fullLp(0));
 
+        if (gfxSubTab == 0) {
         contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE)"));
 
         final String[][] presetCards = {
@@ -2982,6 +2981,8 @@ public final class FreedomFloatingMenu {
             contentContainer.addView(gridRow, fullLp(4));
         }
 
+
+        } else if (gfxSubTab == 1) {
         // Shaders are separate from the quality preset: show the real engine status,
         // bundled native multi-pass `.hshader` packs, and honest fast lighting looks.
         contentContainer.addView(makeSectionLabel("SHADER STATUS: " + shaderRuntimeStatus));
@@ -3083,52 +3084,8 @@ public final class FreedomFloatingMenu {
         }
 
         // Single clean toggle row: Occlusion Culling (ON) | Auto FPS Distance (OFF) | Performance Boost (OFF)
-        contentContainer.addView(makeSectionLabel("ENGINE CONTROLS"));
-        LinearLayout toggleRow = makeRow();
 
-        final boolean occOn = (perfBoostFlags & PERF_FLAG_CAVE_CULLING) != 0;
-        toggleRow.addView(makePillBtn(occOn ? "Occlusion: ON" : "Occlusion: OFF",
-                occOn ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (occOn) perfBoostFlags &= ~PERF_FLAG_CAVE_CULLING;
-                else perfBoostFlags |= PERF_FLAG_CAVE_CULLING;
-                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
-                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
-                lastTabRenderSig = "";
-                renderGraphicsTab();
-            }
-        }), weightLp(1f));
-
-        toggleRow.addView(makePillBtn(autoFpsTunerEnabled ? "Auto FPS Dist: ON" : "Auto FPS Dist: OFF",
-                autoFpsTunerEnabled ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                autoFpsTunerEnabled = !autoFpsTunerEnabled;
-                saveAutoFpsTunerPref(activity, autoFpsTunerEnabled);
-                callbacks.onSetAutoFpsTuner(autoFpsTunerEnabled);
-                Toast.makeText(activity,
-                        autoFpsTunerEnabled ? "Auto FPS Distance ON (4-6 chunks)" : "Auto FPS Distance OFF",
-                        Toast.LENGTH_SHORT).show();
-                lastTabRenderSig = "";
-                renderGraphicsTab();
-            }
-        }), weightLp(1f));
-
-        toggleRow.addView(makePillBtn(perfBoostEnabled ? "Perf Boost: ON" : "Perf Boost: OFF",
-                perfBoostEnabled ? COL_GOLD : COL_CARD, new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                perfBoostEnabled = !perfBoostEnabled;
-                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
-                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
-                Toast.makeText(activity,
-                        perfBoostEnabled ? "Performance Boost ON" : "Performance Boost OFF",
-                        Toast.LENGTH_SHORT).show();
-                lastTabRenderSig = "";
-                renderGraphicsTab();
-            }
-        }), weightLp(1f));
-
-        contentContainer.addView(toggleRow, fullLp(4));
-
+        } else if (gfxSubTab == 2) {
         // ---- Display Refresh Rate / FPS Selector (2 rows of 3 for crisp small-screen layout) ----
         final int curHz = FreedomGraphicsProbe.getDisplayHzPref(activity);
         final int maxPanelHz = FreedomGraphicsProbe.getMaxRefreshHz(activity);
@@ -3332,6 +3289,76 @@ public final class FreedomFloatingMenu {
         contentContainer.addView(backendRow, fullLp(4));
 
         // Compatibility Diagnostics Card (Live RSS MB, GPU Backend, Render Scale %, FPS)
+
+        contentContainer.addView(makeSectionLabel("PHASE 4 VISUAL POLISH (<0.5MS)"));
+        LinearLayout polishRow = makeRow();
+        final int[] pBits = {POLISH_HORIZON_FOG, POLISH_WATER_SHIMMER, POLISH_COLOR_GRADE};
+        final String[] pNames = {"Freedom Fog", "Water Shimmer", "Color Grade"};
+        for (int i = 0; i < 3; i++) {
+            final int bit = pBits[i];
+            final boolean on = (visualPolishFlags & bit) != 0;
+            polishRow.addView(makePillBtn((on ? "✓ " : "") + pNames[i], on ? COL_CYAN : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    visualPolishFlags ^= bit;
+                    activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                            .putInt(KEY_VISUAL_POLISH, visualPolishFlags).apply();
+                    try { callbacks.onSetVisualPolish(visualPolishFlags); } catch (Throwable ignored) {}
+                    lastTabRenderSig = "";
+                    renderGraphicsTab();
+                }
+            }), weightLp(1f));
+        }
+        contentContainer.addView(polishRow);
+
+
+        } else {
+        contentContainer.addView(makeSectionLabel("ENGINE CONTROLS"));
+        LinearLayout toggleRow = makeRow();
+
+        final boolean occOn = (perfBoostFlags & PERF_FLAG_CAVE_CULLING) != 0;
+        toggleRow.addView(makePillBtn(occOn ? "Occlusion: ON" : "Occlusion: OFF",
+                occOn ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (occOn) perfBoostFlags &= ~PERF_FLAG_CAVE_CULLING;
+                else perfBoostFlags |= PERF_FLAG_CAVE_CULLING;
+                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
+                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        toggleRow.addView(makePillBtn(autoFpsTunerEnabled ? "Auto FPS Dist: ON" : "Auto FPS Dist: OFF",
+                autoFpsTunerEnabled ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                autoFpsTunerEnabled = !autoFpsTunerEnabled;
+                saveAutoFpsTunerPref(activity, autoFpsTunerEnabled);
+                callbacks.onSetAutoFpsTuner(autoFpsTunerEnabled);
+                Toast.makeText(activity,
+                        autoFpsTunerEnabled ? "Auto FPS Distance ON (4-6 chunks)" : "Auto FPS Distance OFF",
+                        Toast.LENGTH_SHORT).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        toggleRow.addView(makePillBtn(perfBoostEnabled ? "Perf Boost: ON" : "Perf Boost: OFF",
+                perfBoostEnabled ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                perfBoostEnabled = !perfBoostEnabled;
+                savePerfBoostPref(activity, perfBoostEnabled, perfBoostFlags);
+                callbacks.onSetPerformanceBoost(perfBoostEnabled, perfBoostFlags);
+                Toast.makeText(activity,
+                        perfBoostEnabled ? "Performance Boost ON" : "Performance Boost OFF",
+                        Toast.LENGTH_SHORT).show();
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+
+        contentContainer.addView(toggleRow, fullLp(4));
+
+
         contentContainer.addView(makeSectionLabel("COMPATIBILITY DIAGNOSTICS"));
         LinearLayout diagRow = makeCardRow();
         long rssMb = readLiveRssMb();
@@ -3351,9 +3378,11 @@ public final class FreedomFloatingMenu {
             }
         }));
         contentContainer.addView(diagRow);
+        }
     }
 
     // ==================== UI HELPERS ====================
+
     private LinearLayout makeRow() {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);

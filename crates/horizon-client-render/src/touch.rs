@@ -657,71 +657,9 @@ impl TouchControls {
                     _ => (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0),
                 };
                 if self.settings.mode == Mode::Dpad {
-                    let cell = size / 3.0;
-                    for (dx, dy, name) in [
-                        (0, -1, "up"),
-                        (-1, 0, "left"),
-                        (1, 0, "right"),
-                        (0, 1, "down"),
-                    ] {
-                        let pressed = match (dx, dy) {
-                            (0, -1) => state.left[1] > 0.2,
-                            (0, 1) => state.left[1] < -0.2,
-                            (-1, 0) => state.left[0] < -0.2,
-                            _ => state.left[0] > 0.2,
-                        };
-                        fitted_sprite(
-                            b,
-                            a,
-                            &format!("controls/{name}{}", if pressed { "_pressed" } else { "" }),
-                            [
-                                x + cell * (dx + 1) as f32,
-                                y + cell * (dy + 1) as f32,
-                                cell,
-                                cell,
-                            ],
-                            color,
-                        );
-                    }
-                    // Vanilla shows the diagonal keys while their adjoining arrow is held.
-                    if state.left[1].abs() > 0.2 {
-                        let (dy, prefix) = if state.left[1] > 0.0 {
-                            (0, "up")
-                        } else {
-                            (2, "down")
-                        };
-                        for (dx, suffix) in [(0, "left"), (2, "right")] {
-                            let pressed = if dx == 0 {
-                                state.left[0] < -0.2
-                            } else {
-                                state.left[0] > 0.2
-                            };
-                            sprite(
-                                b,
-                                a,
-                                &format!(
-                                    "controls/{prefix}_{suffix}{}",
-                                    if pressed { "_pressed" } else { "" }
-                                ),
-                                [x + cell * dx as f32, y + cell * dy as f32, cell, cell],
-                                color,
-                            );
-                        }
-                    }
+                    draw_modern_dpad(b, a, [x, y, size, size], state.left, opacity);
                 } else {
-                    sprite(b, a, "ui/joystick_frame", [x, y, size, size], color);
-                    sprite(
-                        b,
-                        a,
-                        "ui/joystick_knob",
-                        [
-                            x + size * (0.33 + state.left[0] * 0.25),
-                            y + size * (0.33 - state.left[1] * 0.25),
-                            size * 0.34,
-                            size * 0.34,
-                        ],
-                        color,
-                    );
+                    draw_modern_joystick(b, a, [x, y, size, size], state.left, opacity);
                 }
             } else {
                 let pressed = held
@@ -729,83 +667,15 @@ impl TouchControls {
                         .fingers
                         .values()
                         .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
-                let themed = match control {
-                    Control::Chat => Some("chat"),
-                    Control::Pause => Some("pause"),
-                    Control::Settings => Some("settings"),
-                    Control::Debug => Some("debug"),
-                    Control::Perspective => Some("perspective"),
-                    _ => None,
-                };
-                if themed.is_some_and(|name| {
-                    theme_button(b, a, name, [x, y, size, size], pressed, color, false)
-                }) {
-                    continue;
-                }
-                let name = match control {
-                    Control::Sprint => "ui/sprint",
-                    Control::Attack => "ui/attack",
-                    Control::Use => "ui/interact",
-                    Control::Jump if self.swimming => "controls/waterascend",
-                    Control::Sneak if self.swimming => "controls/waterdescend",
-                    Control::Jump if self.vertical_movement => "controls/flyingascend",
-                    Control::Sneak if self.vertical_movement => "controls/flyingdescend",
-                    Control::Sneak if self.mounted => "controls/dismount",
-                    Control::Jump if self.settings.mode == Mode::Dpad => "controls/jump_dpad",
-                    Control::Sneak if self.settings.mode == Mode::Dpad => "controls/sneak_dpad",
-                    Control::Jump => "ui/jump",
-                    Control::Sneak => "ui/sneak",
-                    Control::Pause => "ui/pause_icon",
-                    Control::Chat | Control::Debug | Control::Perspective => "gui",
-                    Control::Inventory => "ui/more-dots",
-                    Control::Settings => "ui/gear",
-                    Control::Offhand | Control::Shield => "ui/joystick_knob",
-                    _ => continue,
-                };
-                let bounds = [x, y, size, size];
-                match control {
-                    Control::Chat => region(b, a, "gui", [200.0, 82.0, 18.0, 18.0], bounds, color),
-                    Control::Debug => region(b, a, "gui", [236.0, 82.0, 18.0, 18.0], bounds, color),
-                    Control::Perspective => {
-                        region(b, a, "gui", [236.0, 46.0, 18.0, 18.0], bounds, color)
-                    }
-                    Control::Offhand | Control::Shield => {
-                        let label = if control == Control::Offhand {
-                            "Swap"
-                        } else {
-                            "Shield"
-                        };
-                        text_button(b, a, bounds, label, pressed, color, false);
-                    }
-                    Control::Inventory => {
-                        sprite(b, a, "ui/joystick_knob", bounds, color);
-                        fitted_sprite(
-                            b,
-                            a,
-                            name,
-                            [x + size * 0.2, y + size * 0.2, size * 0.6, size * 0.6],
-                            color,
-                        );
-                    }
-                    Control::Pause | Control::Settings => {
-                        // The same square frame as Chat, sampled without its speech glyph.
-                        menu_frame(b, a, bounds, color);
-                        fitted_sprite(
-                            b,
-                            a,
-                            name,
-                            [x + size * 0.23, y + size * 0.23, size * 0.54, size * 0.54],
-                            color,
-                        );
-                    }
-                    _ => sprite(
-                        b,
-                        a,
-                        &format!("{name}{}", if held { "_pressed" } else { "" }),
-                        bounds,
-                        color,
-                    ),
-                }
+                draw_modern_glass_control(
+                    b,
+                    a,
+                    control,
+                    [x, y, size, size],
+                    pressed,
+                    self.sneaking && control == Control::Sneak,
+                    opacity,
+                );
             }
             if let Some(e) = &self.editor
                 && e.selected == Some(control)
@@ -3017,5 +2887,266 @@ mod tests {
         touch.update(2, center, false, true);
         touch.poll_state(); // consume the queued tap
         assert!(!touch.poll_state().held(Button::LeftStick));
+    }
+}
+
+fn glass_alpha(base: u8, opacity: f32) -> u8 {
+    ((f32::from(base) * opacity.clamp(0.18, 1.0)).round()).clamp(0.0, 255.0) as u8
+}
+
+fn draw_seg(b: &mut HudBatch, a: &HudAtlas, p0: [f32; 2], p1: [f32; 2], thick: f32, color: u32) {
+    let Some(white) = a.sprites.get("horizon/white") else {
+        return;
+    };
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+    let nx = -dy / len * (thick * 0.5);
+    let ny = dx / len * (thick * 0.5);
+    let uv = [[(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0]; 4];
+    b.quad(
+        [
+            [p0[0] + nx, p0[1] + ny],
+            [p1[0] + nx, p1[1] + ny],
+            [p1[0] - nx, p1[1] - ny],
+            [p0[0] - nx, p0[1] - ny],
+        ],
+        uv,
+        color,
+    );
+}
+
+/// Sleek frosted Obsidian-Glass floating analog joystick (modern mobile-game style).
+fn draw_modern_joystick(
+    b: &mut HudBatch,
+    a: &HudAtlas,
+    [x, y, size, _]: [f32; 4],
+    stick: [f32; 2],
+    opacity: f32,
+) {
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let outer_r = size * 0.46;
+    let active = stick[0].abs() > 0.08 || stick[1].abs() > 0.08;
+    disc(b, a, [cx, cy], outer_r, rgba(11, 16, 27, glass_alpha(122, opacity)));
+    ring(
+        b,
+        a,
+        [cx, cy],
+        outer_r,
+        if active {
+            rgba(245, 166, 35, glass_alpha(200, opacity))
+        } else {
+            rgba(255, 255, 255, glass_alpha(95, opacity))
+        },
+    );
+    ring(b, a, [cx, cy], outer_r * 0.68, rgba(255, 255, 255, glass_alpha(28, opacity)));
+
+    // Subtle directional ticks on the outer ring
+    let dot_col = rgba(255, 255, 255, glass_alpha(80, opacity));
+    let tr = outer_r * 0.84;
+    let td = (size * 0.03).max(1.2);
+    for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+        disc(b, a, [cx + dx * tr, cy + dy * tr], td, dot_col);
+    }
+
+    // Floating smooth thumb nub
+    let kx = cx + stick[0].clamp(-1.0, 1.0) * (outer_r * 0.56);
+    let ky = cy - stick[1].clamp(-1.0, 1.0) * (outer_r * 0.56);
+    let kr = size * 0.19;
+    disc(
+        b,
+        a,
+        [kx, ky],
+        kr,
+        if active {
+            rgba(245, 166, 35, glass_alpha(220, opacity))
+        } else {
+            rgba(248, 250, 252, glass_alpha(185, opacity))
+        },
+    );
+    ring(
+        b,
+        a,
+        [kx, ky],
+        kr,
+        rgba(255, 255, 255, glass_alpha(235, opacity)),
+    );
+}
+
+/// Sleek frosted Obsidian-Glass 4-way D-Pad (replaces chunky 2012 gray squares).
+fn draw_modern_dpad(
+    b: &mut HudBatch,
+    a: &HudAtlas,
+    [x, y, size, _]: [f32; 4],
+    stick: [f32; 2],
+    opacity: f32,
+) {
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let cell_r = size * 0.145;
+    let offset = size * 0.30;
+    disc(b, a, [cx, cy], size * 0.46, rgba(11, 16, 27, glass_alpha(86, opacity)));
+    ring(b, a, [cx, cy], size * 0.46, rgba(255, 255, 255, glass_alpha(52, opacity)));
+
+    let dirs: [(f32, f32, bool); 4] = [
+        (0.0, -1.0, stick[1] > 0.2),
+        (0.0, 1.0, stick[1] < -0.2),
+        (-1.0, 0.0, stick[0] < -0.2),
+        (1.0, 0.0, stick[0] > 0.2),
+    ];
+    for (dx, dy, pressed) in dirs {
+        let bx = cx + dx * offset;
+        let by = cy + dy * offset;
+        let fill = if pressed {
+            rgba(245, 166, 35, glass_alpha(215, opacity))
+        } else {
+            rgba(18, 25, 42, glass_alpha(165, opacity))
+        };
+        let rim = if pressed {
+            rgba(255, 220, 130, glass_alpha(245, opacity))
+        } else {
+            rgba(255, 255, 255, glass_alpha(95, opacity))
+        };
+        let ic = if pressed {
+            rgba(11, 16, 27, 255)
+        } else {
+            rgba(248, 250, 252, glass_alpha(230, opacity))
+        };
+        disc(b, a, [bx, by], cell_r, fill);
+        ring(b, a, [bx, by], cell_r, rim);
+        let aw = cell_r * 0.44;
+        let th = (size * 0.025).max(1.5);
+        if dy < 0.0 {
+            draw_seg(b, a, [bx - aw, by + aw * 0.35], [bx, by - aw * 0.5], th, ic);
+            draw_seg(b, a, [bx, by - aw * 0.5], [bx + aw, by + aw * 0.35], th, ic);
+        } else if dy > 0.0 {
+            draw_seg(b, a, [bx - aw, by - aw * 0.35], [bx, by + aw * 0.5], th, ic);
+            draw_seg(b, a, [bx, by + aw * 0.5], [bx + aw, by - aw * 0.35], th, ic);
+        } else if dx < 0.0 {
+            draw_seg(b, a, [bx + aw * 0.35, by - aw], [bx - aw * 0.5, by], th, ic);
+            draw_seg(b, a, [bx - aw * 0.5, by], [bx + aw * 0.35, by + aw], th, ic);
+        } else {
+            draw_seg(b, a, [bx - aw * 0.35, by - aw], [bx + aw * 0.5, by], th, ic);
+            draw_seg(b, a, [bx + aw * 0.5, by], [bx - aw * 0.35, by + aw], th, ic);
+        }
+    }
+}
+
+/// Sleek frosted Obsidian-Glass circular action/utility button with crisp vector glyph.
+fn draw_modern_glass_control(
+    b: &mut HudBatch,
+    a: &HudAtlas,
+    control: Control,
+    [x, y, size, _]: [f32; 4],
+    pressed: bool,
+    latched: bool,
+    opacity: f32,
+) {
+    let cx = x + size * 0.5;
+    let cy = y + size * 0.5;
+    let r = size * 0.45;
+    let active = pressed || latched;
+    let is_primary = matches!(control, Control::Attack | Control::Use);
+    let fill = if active {
+        rgba(245, 166, 35, glass_alpha(215, opacity))
+    } else if is_primary {
+        rgba(15, 23, 42, glass_alpha(150, opacity))
+    } else {
+        rgba(11, 16, 27, glass_alpha(132, opacity))
+    };
+    let rim = if active {
+        rgba(255, 224, 130, glass_alpha(245, opacity))
+    } else if control == Control::Attack {
+        rgba(248, 113, 113, glass_alpha(145, opacity))
+    } else if control == Control::Use {
+        rgba(56, 189, 248, glass_alpha(145, opacity))
+    } else {
+        rgba(255, 255, 255, glass_alpha(96, opacity))
+    };
+    let ic = if active {
+        rgba(11, 16, 27, 255)
+    } else {
+        rgba(248, 250, 252, glass_alpha(238, opacity))
+    };
+    disc(b, a, [cx, cy], r, fill);
+    ring(b, a, [cx, cy], r, rim);
+
+    let g = r * 0.48;
+    let th = (size * 0.055).max(1.4);
+    match control {
+        Control::Jump => {
+            draw_seg(b, a, [cx - g * 0.85, cy + g * 0.35], [cx, cy - g * 0.55], th, ic);
+            draw_seg(b, a, [cx, cy - g * 0.55], [cx + g * 0.85, cy + g * 0.35], th, ic);
+        }
+        Control::Sneak => {
+            draw_seg(b, a, [cx - g * 0.85, cy - g * 0.35], [cx, cy + g * 0.55], th, ic);
+            draw_seg(b, a, [cx, cy + g * 0.55], [cx + g * 0.85, cy - g * 0.35], th, ic);
+        }
+        Control::Sprint => {
+            draw_seg(b, a, [cx - g * 0.75, cy - g * 0.65], [cx - g * 0.05, cy], th, ic);
+            draw_seg(b, a, [cx - g * 0.05, cy], [cx - g * 0.75, cy + g * 0.65], th, ic);
+            draw_seg(b, a, [cx + g * 0.05, cy - g * 0.65], [cx + g * 0.75, cy], th, ic);
+            draw_seg(b, a, [cx + g * 0.75, cy], [cx + g * 0.05, cy + g * 0.65], th, ic);
+        }
+        Control::Attack => {
+            // Crisp diagonal sword glyph
+            draw_seg(b, a, [cx - g * 0.75, cy + g * 0.75], [cx + g * 0.82, cy - g * 0.82], th * 1.15, ic);
+            draw_seg(b, a, [cx - g * 0.62, cy + g * 0.12], [cx - g * 0.12, cy + g * 0.62], th, ic);
+        }
+        Control::Use => {
+            // Crisp minimalist crosshair / place icon
+            draw_seg(b, a, [cx - g * 0.85, cy], [cx + g * 0.85, cy], th, ic);
+            draw_seg(b, a, [cx, cy - g * 0.85], [cx, cy + g * 0.85], th, ic);
+            disc(b, a, [cx, cy], th * 0.9, ic);
+        }
+        Control::Pause => {
+            draw_seg(b, a, [cx - g * 0.42, cy - g * 0.72], [cx - g * 0.42, cy + g * 0.72], th * 1.25, ic);
+            draw_seg(b, a, [cx + g * 0.42, cy - g * 0.72], [cx + g * 0.42, cy + g * 0.72], th * 1.25, ic);
+        }
+        Control::Chat => {
+            let bw = g * 1.45;
+            let bh = g * 0.95;
+            draw_seg(b, a, [cx - bw * 0.5, cy - bh * 0.55], [cx + bw * 0.5, cy - bh * 0.55], th, ic);
+            draw_seg(b, a, [cx + bw * 0.5, cy - bh * 0.55], [cx + bw * 0.5, cy + bh * 0.4], th, ic);
+            draw_seg(b, a, [cx - bw * 0.5, cy - bh * 0.55], [cx - bw * 0.5, cy + bh * 0.4], th, ic);
+            draw_seg(b, a, [cx - bw * 0.5, cy + bh * 0.4], [cx - bw * 0.1, cy + bh * 0.4], th, ic);
+            draw_seg(b, a, [cx + bw * 0.15, cy + bh * 0.4], [cx + bw * 0.5, cy + bh * 0.4], th, ic);
+            draw_seg(b, a, [cx - bw * 0.1, cy + bh * 0.4], [cx - bw * 0.15, cy + bh * 0.85], th, ic);
+        }
+        Control::Inventory => {
+            let dr = (size * 0.065).max(1.4);
+            for dx in [-g * 0.65, 0.0, g * 0.65] {
+                disc(b, a, [cx + dx, cy], dr, ic);
+            }
+        }
+        Control::Settings => {
+            ring(b, a, [cx, cy], g * 0.58, ic);
+            disc(b, a, [cx, cy], g * 0.22, ic);
+        }
+        Control::Perspective => {
+            ring(b, a, [cx, cy], g * 0.65, ic);
+            disc(b, a, [cx, cy], g * 0.26, ic);
+        }
+        Control::Offhand => {
+            draw_seg(b, a, [cx - g * 0.72, cy - g * 0.3], [cx + g * 0.72, cy - g * 0.3], th * 0.9, ic);
+            draw_seg(b, a, [cx + g * 0.35, cy - g * 0.68], [cx + g * 0.72, cy - g * 0.3], th * 0.9, ic);
+            draw_seg(b, a, [cx + g * 0.72, cy + g * 0.3], [cx - g * 0.72, cy + g * 0.3], th * 0.9, ic);
+            draw_seg(b, a, [cx - g * 0.35, cy + g * 0.68], [cx - g * 0.72, cy + g * 0.3], th * 0.9, ic);
+        }
+        Control::Shield => {
+            draw_seg(b, a, [cx, cy - g * 0.8], [cx + g * 0.7, cy - g * 0.45], th, ic);
+            draw_seg(b, a, [cx, cy - g * 0.8], [cx - g * 0.7, cy - g * 0.45], th, ic);
+            draw_seg(b, a, [cx + g * 0.7, cy - g * 0.45], [cx + g * 0.52, cy + g * 0.2], th, ic);
+            draw_seg(b, a, [cx - g * 0.7, cy - g * 0.45], [cx - g * 0.52, cy + g * 0.2], th, ic);
+            draw_seg(b, a, [cx + g * 0.52, cy + g * 0.2], [cx, cy + g * 0.8], th, ic);
+            draw_seg(b, a, [cx - g * 0.52, cy + g * 0.2], [cx, cy + g * 0.8], th, ic);
+        }
+        Control::Debug => {
+            draw_seg(b, a, [cx - g * 0.55, cy + g * 0.6], [cx - g * 0.55, cy + g * 0.1], th, ic);
+            draw_seg(b, a, [cx, cy + g * 0.6], [cx, cy - g * 0.35], th, ic);
+            draw_seg(b, a, [cx + g * 0.55, cy + g * 0.6], [cx + g * 0.55, cy - g * 0.7], th, ic);
+        }
+        Control::Move => {}
     }
 }

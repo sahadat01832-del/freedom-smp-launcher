@@ -18,7 +18,6 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
-import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -26,26 +25,46 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * Live Drag-and-Drop Controller Layout Editor (StarkHudKit vector overlay).
- * Allows dragging ANY button anywhere on screen, adjusting Button Size (50%-150%),
- * Opacity (20%-100%), Sensitivity (25%-250%), Toggle Sneak, and Split-Touch/Crosshair,
- * saving per preset into SharedPreferences JSON and syncing live to Rust.
+ * Clean Full-Screen Drag-and-Drop Controller Layout Studio (Obsidian Glass v2.2.0).
+ * - Shows a clear live game view behind a subtle grid (Command Hub auto-closes before opening).
+ * - Sleek bottom floating glass toolbar so NOTHING collides with top Pause/Chat icons.
+ * - Minimal circular frosted-glass draggable nodes with crisp short labels (zero overlapping text).
  */
 public final class FreedomControlsEditorOverlay {
     private static final class DraggableNode {
         final String id;
         final String label;
-        float cx; // normalized 0..1
-        float cy; // normalized 0..1
-        float baseSize; // fraction of screen height
+        float cx;
+        float cy;
+        float baseSize;
 
         DraggableNode(String id, String label, float cx, float cy, float baseSize) {
             this.id = id;
-            this.label = label;
+            this.label = shortLabel(label);
             this.cx = cx;
             this.cy = cy;
             this.baseSize = baseSize;
         }
+    }
+
+    private static String shortLabel(String raw) {
+        if (raw == null) return "BTN";
+        String l = raw.toLowerCase();
+        if (l.contains("move")) return "MOVE";
+        if (l.contains("jump")) return "JUMP";
+        if (l.contains("sneak")) return "SNK";
+        if (l.contains("sprint")) return "SPR";
+        if (l.contains("attack")) return "ATK";
+        if (l.contains("use")) return "USE";
+        if (l.contains("offhand") || l.contains("swap")) return "SWAP";
+        if (l.contains("shield")) return "SHD";
+        if (l.contains("inv")) return "INV";
+        if (l.contains("pause")) return "||";
+        if (l.contains("chat")) return "MSG";
+        if (l.contains("set")) return "SET";
+        if (l.contains("debug")) return "F3";
+        if (l.contains("persp")) return "F5";
+        return raw.length() > 5 ? raw.substring(0, 5).toUpperCase() : raw.toUpperCase();
     }
 
     private FreedomControlsEditorOverlay() {}
@@ -72,136 +91,152 @@ public final class FreedomControlsEditorOverlay {
         final List<DraggableNode> nodes = loadInitialNodes(presetId, cb, cfg);
 
         final FrameLayout root = new FrameLayout(activity);
-        root.setBackgroundColor(0x90050810);
+        root.setBackgroundColor(0x66050810);
 
         final CanvasEditorView canvas = new CanvasEditorView(activity, nodes, sizePct, opacityPct);
         root.addView(canvas, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Top compact Stark control strip
+        // Tiny top pill title (leaves entire top bar clear!)
+        TextView hintPill = new TextView(activity);
+        hintPill.setText("Drag controls  •  " + FreedomControlsManager.PRESETS[presetId].shortName);
+        hintPill.setTextColor(FreedomGlassKit.TEXT);
+        hintPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        hintPill.setTypeface(Typeface.DEFAULT_BOLD);
+        hintPill.setPadding(FreedomGlassKit.dp(activity, 14), FreedomGlassKit.dp(activity, 6),
+                FreedomGlassKit.dp(activity, 14), FreedomGlassKit.dp(activity, 6));
+        hintPill.setBackground(FreedomGlassKit.pillBg(activity, 0xCC0B101B, FreedomGlassKit.RIM_SHEET));
+        FrameLayout.LayoutParams hpLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        hpLp.topMargin = FreedomGlassKit.dp(activity, 10);
+        root.addView(hintPill, hpLp);
+
+        // Sleek floating BOTTOM glass toolbar (compact, thumb-reachable, zero overlap!)
         final LinearLayout bar = new LinearLayout(activity);
         bar.setOrientation(LinearLayout.VERTICAL);
-        bar.setPadding(StarkHudKit.dp(activity, 10), StarkHudKit.dp(activity, 6),
-                StarkHudKit.dp(activity, 10), StarkHudKit.dp(activity, 6));
-        bar.setBackground(StarkHudKit.panelBg(activity, 0xE80A0F1A, StarkHudKit.COL_CYAN, 8f, true));
+        bar.setPadding(FreedomGlassKit.dp(activity, 12), FreedomGlassKit.dp(activity, 8),
+                FreedomGlassKit.dp(activity, 12), FreedomGlassKit.dp(activity, 8));
+        bar.setBackground(FreedomGlassKit.sheetBg(activity));
 
-        LinearLayout topRow = new LinearLayout(activity);
-        topRow.setOrientation(LinearLayout.HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView title = new TextView(activity);
-        title.setText("DRAG BUTTONS  •  " + FreedomControlsManager.PRESETS[presetId].name.toUpperCase());
-        title.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        topRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        final Runnable close = () -> {
-            try { wm.removeView(root); } catch (Throwable ignored) {}
-            if (onClosed != null) onClosed.run();
+        final Runnable close = new Runnable() {
+            @Override public void run() {
+                try { wm.removeView(root); } catch (Throwable ignored) {}
+                if (onClosed != null) onClosed.run();
+            }
         };
 
-        final Button sneakBtn = StarkHudKit.makeArmorSmallBtn(
-                activity,
-                toggleSneak[0] ? "Sneak: Toggle" : "Sneak: Hold",
-                toggleSneak[0] ? StarkHudKit.COL_EMERALD : StarkHudKit.COL_PANEL_ALT,
-                null);
-        sneakBtn.setOnClickListener(v -> {
-            toggleSneak[0] = !toggleSneak[0];
-            sneakBtn.setText(toggleSneak[0] ? "Sneak: Toggle" : "Sneak: Hold");
-            sneakBtn.setBackground(StarkHudKit.pillBg(
-                    activity,
-                    toggleSneak[0] ? StarkHudKit.COL_EMERALD : StarkHudKit.COL_PANEL_ALT,
-                    StarkHudKit.COL_BORDER, 5f));
-            sneakBtn.setTextColor(toggleSneak[0] ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
-        });
-        topRow.addView(sneakBtn);
-
-        View sp1 = new View(activity);
-        topRow.addView(sp1, new LinearLayout.LayoutParams(StarkHudKit.dp(activity, 4), 1));
-
-        final Button splitBtn = StarkHudKit.makeArmorSmallBtn(
-                activity,
-                splitTouch[0] ? "Aim: Crosshair" : "Aim: Tap",
-                splitTouch[0] ? StarkHudKit.COL_CYAN : StarkHudKit.COL_PANEL_ALT,
-                null);
-        splitBtn.setOnClickListener(v -> {
-            splitTouch[0] = !splitTouch[0];
-            splitBtn.setText(splitTouch[0] ? "Aim: Crosshair" : "Aim: Tap");
-            splitBtn.setBackground(StarkHudKit.pillBg(
-                    activity,
-                    splitTouch[0] ? StarkHudKit.COL_CYAN : StarkHudKit.COL_PANEL_ALT,
-                    StarkHudKit.COL_BORDER, 5f));
-            splitBtn.setTextColor(splitTouch[0] ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
-        });
-        topRow.addView(splitBtn);
-
-        View sp2 = new View(activity);
-        topRow.addView(sp2, new LinearLayout.LayoutParams(StarkHudKit.dp(activity, 4), 1));
-
-        topRow.addView(StarkHudKit.makeArmorSmallBtn(activity, "Reset", StarkHudKit.COL_ROSE, v -> {
-            FreedomControlsManager.resetPresetConfig(activity, presetId, cb);
-            Toast.makeText(activity, "Preset reset to default", Toast.LENGTH_SHORT).show();
-            close.run();
-        }));
-
-        View sp3 = new View(activity);
-        topRow.addView(sp3, new LinearLayout.LayoutParams(StarkHudKit.dp(activity, 4), 1));
-
-        topRow.addView(StarkHudKit.makeArmorSmallBtn(activity, "Save & Apply", StarkHudKit.COL_GOLD, v -> {
-            try {
-                JSONObject out = new JSONObject();
-                out.put("size_pct", sizePct[0]);
-                out.put("opacity_pct", opacityPct[0]);
-                out.put("sensitivity_pct", sensPct[0]);
-                out.put("toggle_sneak", toggleSneak[0]);
-                out.put("split_touch", splitTouch[0]);
-                JSONObject pos = new JSONObject();
-                for (DraggableNode n : nodes) {
-                    JSONArray arr = new JSONArray();
-                    arr.put(Math.round(n.cx * 1000f) / 1000.0);
-                    arr.put(Math.round(n.cy * 1000f) / 1000.0);
-                    pos.put(n.id, arr);
-                }
-                out.put("positions", pos);
-                FreedomControlsManager.savePresetConfig(activity, presetId, out);
-                if (cb != null) {
-                    cb.onApplyPreset(presetId);
-                    cb.onApplyConfigJson(out.toString());
-                }
-                Toast.makeText(activity, "Saved: " + FreedomControlsManager.PRESETS[presetId].name, Toast.LENGTH_SHORT).show();
-            } catch (Throwable t) {
-                Toast.makeText(activity, "Save failed", Toast.LENGTH_SHORT).show();
-            }
-            close.run();
-        }));
-
-        bar.addView(topRow);
-
-        // Compact slider row: Size | Opacity | Sensitivity
+        // Sliders row
         LinearLayout sRow = new LinearLayout(activity);
         sRow.setOrientation(LinearLayout.HORIZONTAL);
         sRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        srlp.topMargin = StarkHudKit.dp(activity, 4);
+        sRow.addView(makeSliderBox(activity, "Size", 50, 150, sizePct[0], "%", FreedomGlassKit.GOLD, new IntCb() {
+            @Override public void onVal(int v) { sizePct[0] = v; canvas.invalidate(); }
+        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sRow.addView(makeSliderBox(activity, "Opacity", 20, 100, opacityPct[0], "%", FreedomGlassKit.ICE, new IntCb() {
+            @Override public void onVal(int v) { opacityPct[0] = v; canvas.invalidate(); }
+        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sRow.addView(makeSliderBox(activity, "Sens", 25, 250, sensPct[0], "%", FreedomGlassKit.EMERALD, new IntCb() {
+            @Override public void onVal(int v) { sensPct[0] = v; }
+        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(sRow);
 
-        sRow.addView(makeSliderBox(activity, "Size", 50, 150, sizePct[0], "%", StarkHudKit.COL_GOLD, val -> {
-            sizePct[0] = val;
-            canvas.invalidate();
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sRow.addView(makeSliderBox(activity, "Opacity", 20, 100, opacityPct[0], "%", StarkHudKit.COL_CYAN, val -> {
-            opacityPct[0] = val;
-            canvas.invalidate();
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sRow.addView(makeSliderBox(activity, "Sens", 25, 250, sensPct[0], "%", StarkHudKit.COL_EMERALD, val -> {
-            sensPct[0] = val;
-        }), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bar.addView(sRow, srlp);
+        // Action pills row
+        LinearLayout aRow = new LinearLayout(activity);
+        aRow.setOrientation(LinearLayout.HORIZONTAL);
+        aRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        al.topMargin = FreedomGlassKit.dp(activity, 6);
+
+        final Button sneakBtn = FreedomGlassKit.makeSmallButton(
+                activity,
+                toggleSneak[0] ? "Sneak: Toggle" : "Sneak: Hold",
+                toggleSneak[0] ? FreedomGlassKit.EMERALD : 0,
+                null);
+        sneakBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                toggleSneak[0] = !toggleSneak[0];
+                sneakBtn.setText(toggleSneak[0] ? "Sneak: Toggle" : "Sneak: Hold");
+                sneakBtn.setBackground(FreedomGlassKit.roundRect(
+                        activity,
+                        toggleSneak[0] ? FreedomGlassKit.EMERALD : 0xCC1A2233,
+                        FreedomGlassKit.RIM_SUBTLE, 0.8f, 10f));
+                sneakBtn.setTextColor(toggleSneak[0] ? FreedomGlassKit.DARK_INK : FreedomGlassKit.TEXT);
+            }
+        });
+        aRow.addView(sneakBtn, chipLp(activity));
+
+        final Button splitBtn = FreedomGlassKit.makeSmallButton(
+                activity,
+                splitTouch[0] ? "Aim: Crosshair" : "Aim: Tap",
+                splitTouch[0] ? FreedomGlassKit.ICE : 0,
+                null);
+        splitBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                splitTouch[0] = !splitTouch[0];
+                splitBtn.setText(splitTouch[0] ? "Aim: Crosshair" : "Aim: Tap");
+                splitBtn.setBackground(FreedomGlassKit.roundRect(
+                        activity,
+                        splitTouch[0] ? FreedomGlassKit.ICE : 0xCC1A2233,
+                        FreedomGlassKit.RIM_SUBTLE, 0.8f, 10f));
+                splitBtn.setTextColor(splitTouch[0] ? FreedomGlassKit.DARK_INK : FreedomGlassKit.TEXT);
+            }
+        });
+        aRow.addView(splitBtn, chipLp(activity));
+
+        aRow.addView(FreedomGlassKit.makeSmallButton(activity, "Reset", FreedomGlassKit.CORAL, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                FreedomControlsManager.resetPresetConfig(activity, presetId, cb);
+                FreedomGlassKit.showToast(activity, "Preset reset to default", FreedomGlassKit.ICE);
+                close.run();
+            }
+        }), chipLp(activity));
+
+        aRow.addView(FreedomGlassKit.makeSmallButton(activity, "Cancel", 0, new View.OnClickListener() {
+            @Override public void onClick(View v) { close.run(); }
+        }), chipLp(activity));
+
+        aRow.addView(FreedomGlassKit.makeSmallButton(activity, "Save & Apply", FreedomGlassKit.GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    JSONObject out = new JSONObject();
+                    out.put("size_pct", sizePct[0]);
+                    out.put("opacity_pct", opacityPct[0]);
+                    out.put("sensitivity_pct", sensPct[0]);
+                    out.put("toggle_sneak", toggleSneak[0]);
+                    out.put("split_touch", splitTouch[0]);
+                    JSONObject pos = new JSONObject();
+                    for (DraggableNode n : nodes) {
+                        JSONArray arr = new JSONArray();
+                        arr.put(Math.round(n.cx * 1000f) / 1000.0);
+                        arr.put(Math.round(n.cy * 1000f) / 1000.0);
+                        pos.put(n.id, arr);
+                    }
+                    out.put("positions", pos);
+                    FreedomControlsManager.savePresetConfig(activity, presetId, out);
+                    if (cb != null) {
+                        cb.onApplyPreset(presetId);
+                        cb.onApplyConfigJson(out.toString());
+                    }
+                    FreedomGlassKit.showToast(activity,
+                            "Saved: " + FreedomControlsManager.PRESETS[presetId].shortName,
+                            FreedomGlassKit.EMERALD);
+                } catch (Throwable t) {
+                    FreedomGlassKit.showToast(activity, "Could not save layout", FreedomGlassKit.CORAL);
+                }
+                close.run();
+            }
+        }), chipLp(activity));
+
+        bar.addView(aRow, al);
 
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        barLp.setMargins(StarkHudKit.dp(activity, 18), StarkHudKit.dp(activity, 6), StarkHudKit.dp(activity, 18), 0);
+                Math.min(FreedomGlassKit.dp(activity, 540),
+                        (int) (activity.getResources().getDisplayMetrics().widthPixels * 0.88f)),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        barLp.bottomMargin = FreedomGlassKit.dp(activity, 12);
         root.addView(bar, barLp);
 
         WindowManager.LayoutParams wp = new WindowManager.LayoutParams(
@@ -215,26 +250,33 @@ public final class FreedomControlsEditorOverlay {
         try { wm.addView(root, wp); } catch (Throwable ignored) {}
     }
 
+    private static LinearLayout.LayoutParams chipLp(Context ctx) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = FreedomGlassKit.dp(ctx, 3);
+        lp.rightMargin = FreedomGlassKit.dp(ctx, 3);
+        return lp;
+    }
+
     private interface IntCb { void onVal(int v); }
 
     private static View makeSliderBox(
-            Context ctx, String label, int min, int max, int init, String unit, int color, IntCb cb) {
+            Context ctx, String label, int min, int max, int init, String unit, int color, final IntCb cb) {
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(StarkHudKit.dp(ctx, 4), 0, StarkHudKit.dp(ctx, 4), 0);
-        TextView tv = new TextView(ctx);
-        tv.setText(label + ": " + init + unit);
+        box.setPadding(FreedomGlassKit.dp(ctx, 4), 0, FreedomGlassKit.dp(ctx, 4), 0);
+        final TextView tv = new TextView(ctx);
+        tv.setText(label + "  " + init + unit);
         tv.setTextColor(color);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.6f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         SeekBar sb = new SeekBar(ctx);
         sb.setMax(max - min);
         sb.setProgress(Math.max(0, Math.min(max - min, init - min)));
-        StarkHudKit.styleSeekBar(sb, color);
+        FreedomGlassKit.styleSeekBar(sb, color);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 int v = min + p;
-                tv.setText(label + ": " + v + unit);
+                tv.setText(label + "  " + v + unit);
                 cb.onVal(v);
             }
             @Override public void onStartTrackingTouch(SeekBar s) {}
@@ -270,16 +312,14 @@ public final class FreedomControlsEditorOverlay {
         } catch (Throwable ignored) {}
 
         if (out.isEmpty()) {
-            // Clean default coordinates mirroring Rust TouchControls when live JSON isn't populated yet
-            out.add(new DraggableNode("c_0", "Move", 0.14f, 0.74f, 0.30f));
-            out.add(new DraggableNode("c_1", "Sprint", 0.14f, 0.44f, 0.10f));
-            out.add(new DraggableNode("c_2", "Jump", 0.90f, 0.76f, 0.14f));
-            out.add(new DraggableNode("c_3", "Sneak", presetId == 2 ? 0.14f : 0.78f, 0.78f, 0.11f));
-            out.add(new DraggableNode("c_4", "Attack", presetId == 4 ? 0.84f : 0.80f, presetId == 4 ? 0.28f : 0.58f, 0.13f));
-            out.add(new DraggableNode("c_5", "Use", presetId == 4 ? 0.93f : 0.91f, presetId == 4 ? 0.42f : 0.48f, 0.12f));
-            out.add(new DraggableNode("c_12", "Offhand", 0.70f, 0.46f, 0.095f));
+            out.add(new DraggableNode("c_0", "Move", 0.14f, 0.72f, 0.30f));
+            out.add(new DraggableNode("c_1", "Sprint", 0.14f, 0.42f, 0.10f));
+            out.add(new DraggableNode("c_2", "Jump", 0.90f, 0.72f, 0.14f));
+            out.add(new DraggableNode("c_3", "Sneak", presetId == 2 ? 0.14f : 0.78f, 0.74f, 0.11f));
+            out.add(new DraggableNode("c_4", "Attack", presetId == 4 ? 0.84f : 0.80f, presetId == 4 ? 0.28f : 0.54f, 0.13f));
+            out.add(new DraggableNode("c_5", "Use", presetId == 4 ? 0.93f : 0.91f, presetId == 4 ? 0.42f : 0.44f, 0.12f));
+            out.add(new DraggableNode("c_12", "Offhand", 0.70f, 0.42f, 0.095f));
         }
-        // Apply any saved drag overrides
         JSONObject savedPos = savedCfg.optJSONObject("positions");
         if (savedPos != null) {
             Iterator<String> keys = savedPos.keys();
@@ -290,7 +330,7 @@ public final class FreedomControlsEditorOverlay {
                 for (DraggableNode n : out) {
                     if (n.id.equals(k)) {
                         n.cx = (float) Math.max(0.04, Math.min(0.96, pair.optDouble(0, n.cx)));
-                        n.cy = (float) Math.max(0.08, Math.min(0.95, pair.optDouble(1, n.cy)));
+                        n.cy = (float) Math.max(0.08, Math.min(0.84, pair.optDouble(1, n.cy)));
                     }
                 }
             }
@@ -313,7 +353,7 @@ public final class FreedomControlsEditorOverlay {
             this.nodes = nodes;
             this.sizePct = sizePct;
             this.opacityPct = opacityPct;
-            grid.setColor(0x2838BDF8);
+            grid.setColor(0x18FFFFFF);
             grid.setStrokeWidth(1f);
             text.setColor(0xFFF8FAFC);
             text.setTypeface(Typeface.DEFAULT_BOLD);
@@ -321,7 +361,7 @@ public final class FreedomControlsEditorOverlay {
         }
 
         private float radiusFor(DraggableNode n, int h) {
-            return Math.max(StarkHudKit.dp(getContext(), 20), n.baseSize * h * 0.5f * (sizePct[0] / 100f));
+            return Math.max(FreedomGlassKit.dp(getContext(), 18), n.baseSize * h * 0.46f * (sizePct[0] / 100f));
         }
 
         @Override
@@ -329,24 +369,24 @@ public final class FreedomControlsEditorOverlay {
             int w = getWidth();
             int h = getHeight();
             if (w <= 0 || h <= 0) return;
-            // Subtle tactical grid
-            int step = Math.max(40, w / 16);
+            int step = Math.max(48, w / 16);
             for (int x = step; x < w; x += step) c.drawLine(x, 0, x, h, grid);
             for (int y = step; y < h; y += step) c.drawLine(0, y, w, y, grid);
 
-            int alpha = Math.round((opacityPct[0] / 100f) * 230);
+            int alpha = Math.round((opacityPct[0] / 100f) * 215);
             for (DraggableNode n : nodes) {
                 float px = n.cx * w;
                 float py = n.cy * h;
                 float r = radiusFor(n, h);
                 boolean active = (n == dragging);
-                fill.setColor(StarkHudKit.withAlpha(active ? 0xFF1E3A5F : 0xFF0E1422, alpha));
+                fill.setColor(active ? 0xD8F5A623 : ((alpha << 24) | 0x0B101B));
                 stroke.setStyle(Paint.Style.STROKE);
-                stroke.setStrokeWidth(StarkHudKit.dp(getContext(), active ? 2.2f : 1.5f));
-                stroke.setColor(active ? StarkHudKit.COL_GOLD_BRIGHT : StarkHudKit.COL_CYAN);
+                stroke.setStrokeWidth(FreedomGlassKit.dp(getContext(), active ? 2.0f : 1.2f));
+                stroke.setColor(active ? 0xFFFFE08A : 0xAAFFFFFF);
                 c.drawCircle(px, py, r, fill);
                 c.drawCircle(px, py, r, stroke);
-                text.setTextSize(Math.max(11f, r * 0.34f));
+                text.setColor(active ? FreedomGlassKit.DARK_INK : 0xFFF8FAFC);
+                text.setTextSize(Math.max(10f, Math.min(18f, r * 0.34f)));
                 c.drawText(n.label, px, py + text.getTextSize() * 0.35f, text);
             }
         }
@@ -362,11 +402,8 @@ public final class FreedomControlsEditorOverlay {
                     dragging = null;
                     float best = Float.MAX_VALUE;
                     for (DraggableNode n : nodes) {
-                        float dx = x - n.cx * w;
-                        float dy = y - n.cy * h;
-                        float d = (float) Math.hypot(dx, dy);
-                        float hitR = radiusFor(n, h) * 1.25f;
-                        if (d <= hitR && d < best) {
+                        float d = (float) Math.hypot(x - n.cx * w, y - n.cy * h);
+                        if (d <= radiusFor(n, h) * 1.28f && d < best) {
                             best = d;
                             dragging = n;
                         }
@@ -376,7 +413,7 @@ public final class FreedomControlsEditorOverlay {
                 case MotionEvent.ACTION_MOVE:
                     if (dragging != null) {
                         dragging.cx = Math.max(0.04f, Math.min(0.96f, x / w));
-                        dragging.cy = Math.max(0.10f, Math.min(0.95f, y / h));
+                        dragging.cy = Math.max(0.08f, Math.min(0.84f, y / h));
                         invalidate();
                         return true;
                     }

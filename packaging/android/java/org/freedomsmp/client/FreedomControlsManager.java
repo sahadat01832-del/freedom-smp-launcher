@@ -145,54 +145,62 @@ public final class FreedomControlsManager {
             final LinearLayout container,
             final Callbacks cb,
             final Runnable onChanged) {
+        renderCompactCard(activity, container, cb, onChanged, null);
+    }
+
+    public static void renderCompactCard(
+            final Activity activity,
+            final LinearLayout container,
+            final Callbacks cb,
+            final Runnable onChanged,
+            final Runnable onBeforeOpenEditor) {
         final int activeId = getActivePresetId(activity);
-        LinearLayout card = StarkHudKit.makeArmorCard(activity, StarkHudKit.COL_CYAN, true);
+        LinearLayout card = FreedomGlassKit.makeCard(activity, false);
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView title = new TextView(activity);
-        title.setText("CONTROLLER PRESETS (10)  •  " + PRESETS[activeId].shortName.toUpperCase());
-        title.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.2f);
+        title.setText("Controls  •  " + PRESETS[activeId].shortName);
+        title.setTextColor(FreedomGlassKit.TEXT);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        hdr.addView(StarkHudKit.makeArmorSmallBtn(activity, "Edit Layout", StarkHudKit.COL_CYAN, v -> {
+        hdr.addView(FreedomGlassKit.makeSmallButton(activity, "Customize Layout", FreedomGlassKit.ICE, v -> {
+            if (onBeforeOpenEditor != null) onBeforeOpenEditor.run();
             FreedomControlsEditorOverlay.show(activity, activeId, cb, onChanged);
         }));
         card.addView(hdr);
 
-        for (int i = 0; i < PRESETS.length; i += 2) {
-            LinearLayout row = new LinearLayout(activity);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = StarkHudKit.dp(activity, 3);
-            for (int c = 0; c < 2; c++) {
-                if (i + c < PRESETS.length) {
-                    final PresetDef pd = PRESETS[i + c];
-                    boolean sel = pd.id == activeId;
-                    Button btn = StarkHudKit.makeArmorSmallBtn(
-                            activity,
-                            (sel ? "● " : "") + (pd.id + 1) + ". " + pd.shortName,
-                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_PANEL_ALT,
-                            v -> {
-                                applyPreset(activity, pd.id, cb);
-                                Toast.makeText(activity, "Preset: " + pd.name, Toast.LENGTH_SHORT).show();
-                                if (onChanged != null) onChanged.run();
-                            });
-                    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                    blp.rightMargin = c == 0 ? StarkHudKit.dp(activity, 3) : 0;
-                    row.addView(btn, blp);
-                }
-            }
-            card.addView(row, rlp);
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(activity);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout strip = new LinearLayout(activity);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = FreedomGlassKit.dp(activity, 6);
+        for (final PresetDef pd : PRESETS) {
+            boolean sel = pd.id == activeId;
+            Button btn = FreedomGlassKit.makeSmallButton(
+                    activity,
+                    pd.shortName,
+                    sel ? FreedomGlassKit.GOLD : 0,
+                    v -> {
+                        applyPreset(activity, pd.id, cb);
+                        FreedomGlassKit.showToast(activity, "Controls: " + pd.name, FreedomGlassKit.GOLD);
+                        if (onChanged != null) onChanged.run();
+                    });
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.rightMargin = FreedomGlassKit.dp(activity, 5);
+            strip.addView(btn, blp);
         }
+        hsv.addView(strip);
+        card.addView(hsv, slp);
         LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.topMargin = StarkHudKit.dp(activity, 5);
+        clp.topMargin = FreedomGlassKit.dp(activity, 6);
         container.addView(card, clp);
     }
 

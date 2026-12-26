@@ -44,6 +44,36 @@ impl FrameGraph {
             let culled_pct = ((tot.saturating_sub(vis)) * 100) / tot.max(1);
             lines.push(format!("Sec: {vis}/{tot} ({culled_pct}% culled)"));
         }
+        if mode == Overlay::Fps {
+            let fps = 1000.0 / frame.max(0.001);
+            let label = format!("{fps:.0} FPS");
+            let tw = atlas.font.width(&label);
+            let pill_w = tw + 18.0;
+            let pill_h = 14.0;
+            let px = 6.0;
+            let py = 6.0;
+            let dot_col = if fps >= 50.0 {
+                rgba(34, 197, 94, 255)
+            } else if fps >= 30.0 {
+                rgba(245, 166, 35, 255)
+            } else {
+                rgba(239, 68, 68, 255)
+            };
+            // Sleek Obsidian Smoked-Glass minimal FPS pill
+            batch.fill(atlas, px, py, pill_w, pill_h, rgba(11, 16, 27, 190));
+            batch.fill(atlas, px, py, pill_w, 1.0, rgba(255, 255, 255, 38));
+            batch.fill(atlas, px, py + pill_h - 1.0, pill_w, 1.0, rgba(255, 255, 255, 24));
+            batch.fill(atlas, px + 5.0, py + 5.0, 4.0, 4.0, dot_col);
+            batch.text_styled(
+                atlas,
+                &Text::literal(label),
+                px + 12.0,
+                py + 3.0,
+                rgba(248, 250, 252, 255),
+                false,
+            );
+            return;
+        }
         let width = 128.0f32.max(
             lines
                 .iter()
@@ -51,9 +81,9 @@ impl FrameGraph {
                 .fold(0.0, f32::max)
                 + 6.0,
         );
-        // Top-left offset right of the [...] touch button (never overlaps [...] or top-right tutorial toast).
-        let x = 92.0;
-        let y = 6.0;
+        // Full graph/telemetry mode kept compact at top-left
+        let x = 6.0;
+        let y = 24.0;
         let graph = if mode == Overlay::Graph { 42.0 } else { 0.0 };
         batch.fill(
             atlas,

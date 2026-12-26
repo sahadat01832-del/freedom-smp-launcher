@@ -596,21 +596,7 @@ public final class StarkHudKit {
     // 5. Custom Cyan/Gold SeekBar styling (zero stock Android look)
     // -------------------------------------------------------------------------
     public static void styleSeekBar(SeekBar sb, int accentColor) {
-        Context ctx = sb.getContext();
-        int trackH = Math.max(3, dp(ctx, 4));
-        ChamferDrawable bgTrack = new ChamferDrawable(0xFF1A2538, 0xFF2B3D5C, dp(ctx, 0.8f), dp(ctx, 1.5f), 0, false);
-        ChamferDrawable fillTrack = new ChamferDrawable(accentColor, withAlpha(accentColor, 200), 0, dp(ctx, 1.5f), 0, false);
-        LayerDrawable ld = new LayerDrawable(new Drawable[]{
-                bgTrack,
-                new ClipDrawable(fillTrack, Gravity.START, ClipDrawable.HORIZONTAL)
-        });
-        ld.setId(0, android.R.id.background);
-        ld.setId(1, android.R.id.progress);
-        sb.setProgressDrawable(ld);
-        sb.setThumb(new DiamondThumbDrawable(accentColor, dp(ctx, 14)));
-        sb.setSplitTrack(false);
-        sb.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3));
-        sb.setMinimumHeight(trackH + dp(ctx, 18));
+        FreedomGlassKit.styleSeekBar(sb, accentColor);
     }
 
     private static final class DiamondThumbDrawable extends Drawable {
@@ -659,61 +645,39 @@ public final class StarkHudKit {
     // -------------------------------------------------------------------------
     // 6. Reusable Armor Widget Factories
     // -------------------------------------------------------------------------
-    public static ChamferDrawable panelBg(Context ctx, int fillColor, int borderColor, float cutDp, boolean topAccent) {
-        return new ChamferDrawable(
-                fillColor,
-                borderColor,
-                Math.max(1f, dp(ctx, 1)),
-                dp(ctx, cutDp),
-                withAlpha(borderColor, 220),
-                topAccent);
+    public static android.graphics.drawable.GradientDrawable panelBg(Context ctx, int fillColor, int borderColor, float cutDp, boolean topAccent) {
+        boolean sel = (borderColor == COL_GOLD || borderColor == COL_GOLD_BRIGHT || borderColor == COL_CYAN || borderColor == FreedomGlassKit.GOLD);
+        return FreedomGlassKit.roundRect(
+                ctx,
+                fillColor == COL_BG ? FreedomGlassKit.SHEET_BG : (sel ? FreedomGlassKit.CARD_SEL_BG : FreedomGlassKit.CARD_BG),
+                topAccent ? FreedomGlassKit.RIM_SHEET : (sel ? FreedomGlassKit.RIM_ACTIVE : FreedomGlassKit.RIM_SUBTLE),
+                sel ? 1.1f : 0.8f,
+                Math.max(10f, Math.min(18f, cutDp + 5f)));
     }
 
-    public static ChamferDrawable pillBg(Context ctx, int fillColor, int borderColor, float cutDp) {
-        return new ChamferDrawable(
-                fillColor,
-                borderColor,
-                Math.max(1f, dp(ctx, 1)),
-                dp(ctx, cutDp),
-                withAlpha(borderColor, 180),
-                false);
+    public static android.graphics.drawable.GradientDrawable pillBg(Context ctx, int fillColor, int borderColor, float cutDp) {
+        if (fillColor == COL_GOLD || fillColor == COL_GOLD_BRIGHT || fillColor == FreedomGlassKit.GOLD) {
+            return FreedomGlassKit.goldGradient(ctx, 10f);
+        }
+        boolean subtle = (borderColor == COL_BORDER || borderColor == FreedomGlassKit.RIM_SUBTLE);
+        return FreedomGlassKit.roundRect(
+                ctx,
+                fillColor == COL_PANEL ? FreedomGlassKit.CARD_BG : fillColor,
+                subtle ? FreedomGlassKit.RIM_SUBTLE : withAlpha(borderColor, 140),
+                subtle ? 0.8f : 1f,
+                10f);
     }
 
     public static boolean isLightColor(int color) {
-        int r = (color >> 16) & 0xFF;
-        int g = (color >> 8) & 0xFF;
-        int b = color & 0xFF;
-        return (r * 299 + g * 587 + b * 114) / 1000 > 140;
+        return FreedomGlassKit.isLight(color);
     }
 
     public static Button makeArmorBtn(Context ctx, String text, int accentOrBg, View.OnClickListener click) {
-        Button b = new Button(ctx);
-        b.setAllCaps(false);
-        b.setText(text);
-        boolean solidAccent = isLightColor(accentOrBg)
-                || accentOrBg == COL_CRIMSON || accentOrBg == COL_ORANGE || accentOrBg == COL_ROSE;
-        int fill = solidAccent ? accentOrBg : COL_PANEL;
-        int stroke = solidAccent ? withAlpha(0xFFFFFFFF, 90) : COL_BORDER;
-        int textCol = isLightColor(fill) ? COL_DARK_TEXT : COL_TEXT;
-        b.setTextColor(textCol);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
-        b.setMinWidth(0);
-        b.setMinimumWidth(0);
-        b.setSingleLine(true);
-        b.setPadding(dp(ctx, 7), dp(ctx, 5), dp(ctx, 7), dp(ctx, 5));
-        b.setBackground(pillBg(ctx, fill, stroke, 5f));
-        b.setOnClickListener(click);
-        return b;
+        return FreedomGlassKit.makeButton(ctx, text, accentOrBg, click);
     }
 
     public static Button makeArmorSmallBtn(Context ctx, String text, int accentOrBg, View.OnClickListener click) {
-        Button b = makeArmorBtn(ctx, text, accentOrBg, click);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f);
-        b.setPadding(dp(ctx, 6), dp(ctx, 3.5f), dp(ctx, 6), dp(ctx, 3.5f));
-        return b;
+        return FreedomGlassKit.makeSmallButton(ctx, text, accentOrBg, click);
     }
 
     public static void setIconLabel(TextView tv, Icon icon, int iconColor, int sizeDp, int padDp) {
@@ -725,21 +689,11 @@ public final class StarkHudKit {
     }
 
     public static LinearLayout makeArmorCard(Context ctx, int borderColor, boolean topAccent) {
-        LinearLayout card = new LinearLayout(ctx);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(ctx, 7), dp(ctx, 6), dp(ctx, 7), dp(ctx, 6));
-        card.setBackground(panelBg(ctx, COL_PANEL, borderColor, 6f, topAccent));
-        return card;
+        boolean sel = (borderColor == COL_GOLD || borderColor == COL_GOLD_BRIGHT || borderColor == COL_CYAN);
+        return FreedomGlassKit.makeCard(ctx, sel);
     }
 
     public static TextView makeSectionHeader(Context ctx, String title, int color) {
-        TextView tv = new TextView(ctx);
-        tv.setText(title);
-        tv.setTextColor(color);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setLetterSpacing(0.08f);
-        tv.setPadding(dp(ctx, 2), dp(ctx, 5), 0, dp(ctx, 2));
-        return tv;
+        return FreedomGlassKit.makeSectionLabel(ctx, title);
     }
 }

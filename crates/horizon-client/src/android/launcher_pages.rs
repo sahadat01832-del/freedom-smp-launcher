@@ -1834,9 +1834,9 @@ impl Launcher {
                         .collect()
                 } else if installed {
                     vec![
-                        "• Uncapped Max FPS (260 FPS) with Vulkan non-blocking swapchain & 120Hz+ display".into(),
-                        "• Native horizon-port-pack compiler (.jar -> .hmod + .hnmod) & Modrinth auto-port".into(),
-                        "• Google Sans typography, Jetpack Compose Material You UI & GoyControl snap-grid".into(),
+                        "• Freedom Edition — Ultra-smooth 60-120 FPS Vulkan engine & 120Hz+ display".into(),
+                        "• 10 Bedrock + Java Controller Presets with live Drag-and-Drop layout studio".into(),
+                        "• 3D Proximity Voice, 22 Native Shaders, 112-Item Shop & 30+ Skin Wardrobe".into(),
                     ]
                 } else {
                     vec![

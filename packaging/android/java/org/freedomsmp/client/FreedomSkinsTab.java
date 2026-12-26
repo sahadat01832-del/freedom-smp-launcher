@@ -208,10 +208,10 @@ public final class FreedomSkinsTab {
             }
         }
 
-        // 3-Column Skin Grid with crisp head-preview avatars
-        for (int i = 0; i < list.size(); i += 3) {
-            LinearLayout grid = makeRow(activity, 3);
-            for (int col = 0; col < 3; col++) {
+        // 4-Column Skin Grid with clean rounded Obsidian-Glass avatar frames
+        for (int i = 0; i < list.size(); i += 4) {
+            LinearLayout grid = makeRow(activity, 4);
+            for (int col = 0; col < 4; col++) {
                 if (i + col < list.size()) {
                     final String[] sk = list.get(i + col);
                     final String skinId = sk[0];
@@ -220,12 +220,8 @@ public final class FreedomSkinsTab {
                     LinearLayout card = new LinearLayout(activity);
                     card.setOrientation(LinearLayout.VERTICAL);
                     card.setGravity(Gravity.CENTER_HORIZONTAL);
-                    card.setPadding(dp(activity, 5), dp(activity, 5), dp(activity, 5), dp(activity, 5));
-                    card.setBackground(StarkHudKit.panelBg(
-                            activity,
-                            sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
-                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER,
-                            5f, sel));
+                    card.setPadding(dp(activity, 5), dp(activity, 6), dp(activity, 5), dp(activity, 6));
+                    card.setBackground(FreedomGlassKit.cardBg(activity, sel));
 
                     ImageView face = new ImageView(activity);
                     final Context appCtx = activity.getApplicationContext();
@@ -233,7 +229,6 @@ public final class FreedomSkinsTab {
                     if (cachedFace != null) {
                         face.setImageBitmap(cachedFace);
                     } else if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
-                        // Phase 4: decode off the UI thread (RGB_565 + LRU cache).
                         face.setTag(skinId);
                         final ImageView faceView = face;
                         try {
@@ -257,12 +252,12 @@ public final class FreedomSkinsTab {
                         if (bmp != null) face.setImageBitmap(bmp);
                     }
                     face.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    card.addView(face, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
+                    card.addView(face, new LinearLayout.LayoutParams(dp(activity, 32), dp(activity, 32)));
 
                     TextView nm = new TextView(activity);
-                    nm.setText((sel ? "EQUIPPED • " : "") + label);
-                    nm.setTextColor(sel ? COL_GOLD_BRIGHT : COL_TEXT);
-                    nm.setTextSize(9.5f);
+                    nm.setText(label);
+                    nm.setTextColor(sel ? FreedomGlassKit.GOLD_BRIGHT : FreedomGlassKit.TEXT);
+                    nm.setTextSize(8.8f);
                     nm.setTypeface(Typeface.DEFAULT_BOLD);
                     nm.setSingleLine(true);
                     nm.setPadding(0, dp(activity, 3), 0, 0);
@@ -272,7 +267,7 @@ public final class FreedomSkinsTab {
                         @Override public void onClick(View v) {
                             prefs(activity).edit().putString(KEY_SKIN_ID, skinId).apply();
                             syncSelectedSkinAsync(activity, username, skinId, curModel, exec, ui);
-                            Toast.makeText(activity, "Skin applied: " + label, Toast.LENGTH_SHORT).show();
+                            FreedomGlassKit.showToast(activity, "Skin applied: " + label, FreedomGlassKit.GOLD);
                             onRerender.run();
                         }
                     });
