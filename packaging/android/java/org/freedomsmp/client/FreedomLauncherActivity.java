@@ -1,11 +1,13 @@
 package org.freedomsmp.client;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -63,6 +65,11 @@ public final class FreedomLauncherActivity extends Activity {
     private boolean configLoaded = false;
     private View splashRootView;
     private boolean securityLockedScreen = false;
+    private boolean micAskedThisLaunch = false;
+    private boolean awaitingMicPermission = false;
+    private FreedomGraphicsProbe.ProbeResult pendingLaunchProbe;
+    private String pendingLaunchUsername;
+    private FreedomRemoteConfig.Config pendingLaunchCfg;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final java.util.List<ObjectAnimator> splashAnimators = new java.util.ArrayList<>();
     private Runnable splashGateRunnable;
@@ -390,6 +397,58 @@ public final class FreedomLauncherActivity extends Activity {
     }
 
     private void launchGameProcess(
+            FreedomGraphicsProbe.ProbeResult probe,
+            String username,
+            FreedomRemoteConfig.Config cfg) {
+        // Request RECORD_AUDIO upfront BEFORE launching HorizonActivity (NativeActivity)
+        // so an Android system permission dialog never pauses/kills the game mid-session.
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+                && !micAskedThisLaunch
+                && !awaitingMicPermission) {
+            micAskedThisLaunch = true;
+            awaitingMicPermission = true;
+            pendingLaunchProbe = probe;
+            pendingLaunchUsername = username;
+            pendingLaunchCfg = cfg;
+            try {
+                requestPermissions(
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        FreedomFloatingMenu.REQ_RECORD_AUDIO);
+                return;
+            } catch (Throwable err) {
+                awaitingMicPermission = false;
+                pendingLaunchProbe = null;
+                pendingLaunchUsername = null;
+                pendingLaunchCfg = null;
+            }
+        }
+        proceedToGameActivity(probe, username, cfg);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == FreedomFloatingMenu.REQ_RECORD_AUDIO && awaitingMicPermission) {
+            awaitingMicPermission = false;
+            FreedomGraphicsProbe.ProbeResult p = pendingLaunchProbe;
+            String u = pendingLaunchUsername;
+            FreedomRemoteConfig.Config c = pendingLaunchCfg;
+            pendingLaunchProbe = null;
+            pendingLaunchUsername = null;
+            pendingLaunchCfg = null;
+            if (p != null && u != null && !isFinishing() && !isDestroyed()) {
+                if (grantResults == null || grantResults.length == 0
+                        || grantResults[0] != PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(this,
+                            "Mic off — you can enable it anytime in Freedom SMP -> Voice.",
+                            Toast.LENGTH_SHORT).show();
+                }
+                proceedToGameActivity(p, u, c);
+            }
+        }
+    }
+
+    private void proceedToGameActivity(
             FreedomGraphicsProbe.ProbeResult probe,
             String username,
             FreedomRemoteConfig.Config cfg) {

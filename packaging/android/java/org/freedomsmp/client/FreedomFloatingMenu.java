@@ -21,8 +21,6 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
-import android.media.audiofx.AcousticEchoCanceler;
-import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -136,6 +134,22 @@ public final class FreedomFloatingMenu {
             return t;
         }
     });
+    private final ExecutorService audioControlExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "freedom-voice-ctrl");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private final java.util.concurrent.atomic.AtomicInteger audioGeneration =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private volatile AudioRecord activeRec;
+    private volatile AudioTrack activeTrack;
+    private volatile int pendingMeterPct = 0;
+    private final Runnable meterUpdateTask = new Runnable() {
+        @Override public void run() { updateMicMeterUi(pendingMeterPct); }
+    };
 
     private volatile NativeVoiceEngine voice;
     private volatile NativeVoiceEngine.EngineState lastState = new NativeVoiceEngine.EngineState();
@@ -143,6 +157,7 @@ public final class FreedomFloatingMenu {
     private volatile boolean audioRunning = false;
     private volatile boolean paused = false;
     private volatile boolean micMuted = false;
+    private volatile boolean userMutedThisSession = false;
     private volatile boolean deafened = false;
     private volatile boolean pttMode = false;
     private volatile boolean pttHeld = false;
@@ -839,7 +854,7 @@ public final class FreedomFloatingMenu {
         } else if (orbContainer != null && isOrbEnabledPref(activity)) {
             wakeOrb();
         }
-        if (voice != null && inMultiplayerSession && hasMicPermission()) {
+        if (inMultiplayerSession && hasMicPermission()) {
             startAudioLoops();
         }
         if (mapOverlay != null) mapOverlay.onResume();
@@ -875,6 +890,7 @@ public final class FreedomFloatingMenu {
             } catch (Throwable ignored) {}
         }
         try { voiceExec.shutdown(); } catch (Throwable ignored) {}
+        try { audioControlExec.shutdown(); } catch (Throwable ignored) {}
         try { hubExec.shutdown(); } catch (Throwable ignored) {}
     }
 
@@ -893,23 +909,30 @@ public final class FreedomFloatingMenu {
     }
 
     public void onMicPermissionGranted() {
+        userMutedThisSession = false;
         micMuted = false;
         if (!paused) {
-            runVoiceTask(new Runnable() {
-                @Override public void run() {
-                    if (voice == null) initVoiceEngineOffUi();
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            if (!destroyed && !paused && hasMicPermission()) {
-                                startAudioLoops();
-                                if (panelOpen) refreshActiveTab(lastState);
-                                updateOrbStatus(lastState);
-                            }
-                        }
-                    });
-                }
-            });
+            ensureVoiceAndStartAudio();
         }
+    }
+
+    private void ensureVoiceAndStartAudio() {
+        runVoiceTask(new Runnable() {
+            @Override public void run() {
+                if (destroyed || paused) return;
+                if (voice == null) initVoiceEngineOffUi();
+                if (voice == null) return;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (!destroyed && !paused && hasMicPermission()) {
+                            startAudioLoops();
+                        }
+                        if (!destroyed && panelOpen) refreshActiveTab(lastState);
+                        if (!destroyed) updateOrbStatus(lastState);
+                    }
+                });
+            }
+        });
     }
 
     private String resolveCurrentServerKey() {
@@ -926,6 +949,9 @@ public final class FreedomFloatingMenu {
         inMultiplayerSession = true;
         voiceAuthReceivedThisSession = false;
         quietVoiceCmdSentThisSession = false;
+        if (!userMutedThisSession) {
+            micMuted = false;
+        }
         voiceDiagStatus = "Connecting UDP (" + resolveVoiceHost(null) + ":" + resolveVoicePort(0) + ")...";
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
@@ -935,41 +961,47 @@ public final class FreedomFloatingMenu {
                 mapOverlay.setServerKey(resolveCurrentServerKey());
             }
         }
-        // Automatically request microphone permission on server join if not yet granted
-        if (!hasMicPermission() && !micPermRequested) {
-            micPermRequested = true;
+        // Do NOT trigger a system permission dialog inside NativeActivity (it pauses/kills the game).
+        // FreedomLauncherActivity requests RECORD_AUDIO upfront; if denied, keep a safe in-panel retry.
+        if (!hasMicPermission()) {
             ui.post(new Runnable() {
-                @Override public void run() { ensureMicPermission(); }
+                @Override public void run() {
+                    if (!destroyed && !activity.isFinishing()) {
+                        Toast.makeText(activity,
+                                "Enable Mic in Freedom SMP -> Voice tab to talk.",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                }
             });
         }
         final String token = prefs.getTokenHex();
         final String user = currentUsername;
-        if (!token.isEmpty() && !user.isEmpty()) {
-            final String h = resolveVoiceHost(null);
-            final int p = resolveVoicePort(0);
-            runVoiceTask(new Runnable() {
-                @Override
-                public void run() {
-                    if (voice == null) initVoiceEngineOffUi();
-                    NativeVoiceEngine eng = voice;
-                    if (eng == null) return;
+        final String h = resolveVoiceHost(null);
+        final int p = resolveVoicePort(0);
+        runVoiceTask(new Runnable() {
+            @Override
+            public void run() {
+                if (voice == null) initVoiceEngineOffUi();
+                NativeVoiceEngine eng = voice;
+                if (eng == null) return;
+                if (!token.isEmpty() && !user.isEmpty()) {
                     try {
                         eng.connectToken(h, p, user, token);
                         eng.requestShopSync();
                     } catch (Throwable err) {
                         voiceDiagStatus = "UDP error: " + err.getMessage();
                     }
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            if (!destroyed && !activity.isFinishing()) {
-                                if (hasMicPermission()) startAudioLoops();
-                                pollVoiceAsync();
-                            }
-                        }
-                    });
                 }
-            });
-        }
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (!destroyed && !paused && !activity.isFinishing()) {
+                            if (hasMicPermission()) startAudioLoops();
+                            pollVoiceAsync();
+                        }
+                    }
+                });
+            }
+        });
         // CRITICAL FALLBACK (Zero-Fail Auto-Pair): If no saved valid token AND no
         // freedomsmp:voice_auth packet arrives within 2.5s, quietly send /voice ONCE so Rust
         // intercepts [Freedom Voice] Your private code: XXXX and auto-pairs automatically!
@@ -1006,6 +1038,9 @@ public final class FreedomFloatingMenu {
     public void onAutoVoiceAuth(final String username, final String code, final String host, final int port) {
         inMultiplayerSession = true;
         voiceAuthReceivedThisSession = true;
+        if (!userMutedThisSession) {
+            micMuted = false;
+        }
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
@@ -1013,12 +1048,6 @@ public final class FreedomFloatingMenu {
                 mapOverlay.setUsername(username);
                 mapOverlay.setServerKey(resolveCurrentServerKey());
             }
-        }
-        if (!hasMicPermission()) {
-            micPermRequested = true;
-            ui.post(new Runnable() {
-                @Override public void run() { ensureMicPermission(); }
-            });
         }
         final String user = currentUsername;
         final String h = resolveVoiceHost(host);
@@ -1117,43 +1146,124 @@ public final class FreedomFloatingMenu {
         }
     }
 
-    private synchronized void startAudioLoops() {
-        if (audioRunning || voice == null || !hasMicPermission()) return;
-        audioRunning = true;
+    private void startAudioLoops() {
+        if (destroyed || paused || !hasMicPermission()) return;
+        final int gen = audioGeneration.incrementAndGet();
+        try {
+            audioControlExec.execute(new Runnable() {
+                @Override public void run() {
+                    if (destroyed || paused || audioGeneration.get() != gen) return;
+                    if (voice == null) initVoiceEngineOffUi();
+                    if (voice == null || !hasMicPermission() || audioGeneration.get() != gen) return;
+                    // Guarantee previous AudioRecord/AudioTrack are fully stopped and released
+                    // BEFORE opening new ones (prevents MediaTek double-open HAL crash).
+                    stopAndReleaseActiveAudioSync();
+                    if (destroyed || paused || audioGeneration.get() != gen) return;
+                    audioRunning = true;
+                    spawnAudioThreads(gen);
+                }
+            });
+        } catch (Throwable t) {
+            android.util.Log.w("FreedomVoice", "startAudioLoops enqueue failed: " + t.getMessage());
+        }
+    }
 
-        micThread = new Thread(new Runnable() {
+    private void stopAndReleaseActiveAudioSync() {
+        audioRunning = false;
+        selfSpeaking = false;
+        Thread mt = micThread;
+        Thread pt = playThread;
+        micThread = null;
+        playThread = null;
+        AudioRecord rec = activeRec;
+        activeRec = null;
+        AudioTrack track = activeTrack;
+        activeTrack = null;
+        if (mt != null) mt.interrupt();
+        if (pt != null) pt.interrupt();
+        if (rec != null) {
+            try { rec.stop(); } catch (Throwable ignored) {}
+            try { rec.release(); } catch (Throwable ignored) {}
+        }
+        if (track != null) {
+            try { track.stop(); } catch (Throwable ignored) {}
+            try { track.release(); } catch (Throwable ignored) {}
+        }
+        if (mt != null && mt != Thread.currentThread()) {
+            try { mt.join(350L); } catch (Throwable ignored) {}
+        }
+        if (pt != null && pt != Thread.currentThread()) {
+            try { pt.join(350L); } catch (Throwable ignored) {}
+        }
+    }
+
+    private AudioRecord openSafeAudioRecord(int minBuf) {
+        int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 8);
+        int[] sources = { MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION };
+        for (int src : sources) {
+            AudioRecord candidate = null;
+            try {
+                candidate = new AudioRecord(
+                        src,
+                        SAMPLE_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize);
+                if (candidate.getState() == AudioRecord.STATE_INITIALIZED) {
+                    return candidate;
+                }
+                android.util.Log.w("FreedomVoice", "AudioRecord source=" + src + " not initialized (state=" + candidate.getState() + ")");
+                candidate.release();
+            } catch (Throwable err) {
+                android.util.Log.w("FreedomVoice", "AudioRecord source=" + src + " failed: " + err.getMessage());
+                if (candidate != null) {
+                    try { candidate.release(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private void spawnAudioThreads(final int gen) {
+        Thread mt = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                } catch (Throwable ignored) {}
                 int minBuf = AudioRecord.getMinBufferSize(
                         SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                AudioRecord rec = null;
-                AcousticEchoCanceler aec = null;
-                NoiseSuppressor ns = null;
+                if (minBuf <= 0) {
+                    android.util.Log.w("FreedomVoice", "AudioRecord.getMinBufferSize failed: " + minBuf);
+                    if (audioGeneration.get() == gen) audioRunning = false;
+                    return;
+                }
+                AudioRecord rec = openSafeAudioRecord(minBuf);
+                if (rec == null || audioGeneration.get() != gen) {
+                    if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
+                    if (audioGeneration.get() == gen) audioRunning = false;
+                    return;
+                }
+                activeRec = rec;
                 try {
-                    rec = new AudioRecord(
-                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                            SAMPLE_RATE,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            Math.max(minBuf, FRAME_SAMPLES * 4));
-                    int sessId = rec.getAudioSessionId();
-                    try {
-                        if (AcousticEchoCanceler.isAvailable()) {
-                            aec = AcousticEchoCanceler.create(sessId);
-                            if (aec != null) aec.setEnabled(true);
-                        }
-                    } catch (Throwable ignored) {}
-                    try {
-                        if (NoiseSuppressor.isAvailable()) {
-                            ns = NoiseSuppressor.create(sessId);
-                            if (ns != null) ns.setEnabled(true);
-                        }
-                    } catch (Throwable ignored) {}
                     rec.startRecording();
+                    if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                        android.util.Log.w("FreedomVoice", "AudioRecord failed to enter RECORDING state");
+                        return;
+                    }
                     short[] buf = new short[FRAME_SAMPLES];
                     long lastUiMeterMs = 0L;
-                    while (audioRunning && !Thread.currentThread().isInterrupted()) {
+                    int consecutiveErrors = 0;
+                    while (audioRunning && audioGeneration.get() == gen && !Thread.currentThread().isInterrupted()) {
                         int n = rec.read(buf, 0, FRAME_SAMPLES);
+                        if (n <= 0) {
+                            consecutiveErrors++;
+                            android.util.Log.w("FreedomVoice", "AudioRecord.read err=" + n + " (" + consecutiveErrors + "/5)");
+                            if (consecutiveErrors >= 5) break;
+                            try { Thread.sleep(25L); } catch (InterruptedException ie) { break; }
+                            continue;
+                        }
+                        consecutiveErrors = 0;
                         NativeVoiceEngine eng = voice;
                         if (n == FRAME_SAMPLES && eng != null) {
                             boolean tx = !micMuted && !deafened && (!pttMode || pttHeld);
@@ -1165,45 +1275,55 @@ public final class FreedomFloatingMenu {
                                 }
                             }
                             double rms = tx ? Math.sqrt(sumSq / (n / 4.0)) : 0.0;
-                            final int pct = tx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
+                            int pct = tx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
                             micRmsPercent = pct;
                             selfSpeaking = tx && (rms > 420.0);
                             try { eng.pushMicPcm(buf, tx, pttMode && pttHeld); } catch (Throwable ignored) {}
                             long nowMs = System.currentTimeMillis();
                             if (panelOpen && activeTab == 2 && "voice".equals(hubState.voiceSubTab) && (nowMs - lastUiMeterMs) >= 110L) {
                                 lastUiMeterMs = nowMs;
-                                ui.post(new Runnable() {
-                                    @Override public void run() { updateMicMeterUi(pct); }
-                                });
+                                pendingMeterPct = pct;
+                                ui.post(meterUpdateTask);
                             }
                         }
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    android.util.Log.w("FreedomVoice", "micThread stopped: " + t.getMessage());
                 } finally {
                     selfSpeaking = false;
                     micRmsPercent = 0;
-                    if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
-                    if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
-                    if (rec != null) {
-                        try { rec.stop(); } catch (Throwable ignored) {}
-                        try { rec.release(); } catch (Throwable ignored) {}
+                    if (activeRec == rec) activeRec = null;
+                    try { rec.stop(); } catch (Throwable ignored) {}
+                    try { rec.release(); } catch (Throwable ignored) {}
+                    if (audioGeneration.get() == gen) {
+                        audioRunning = false;
                     }
                 }
             }
         }, "freedom-voice-mic");
-        micThread.setDaemon(true);
-        micThread.start();
+        mt.setDaemon(true);
+        micThread = mt;
+        mt.start();
 
-        playThread = new Thread(new Runnable() {
+        Thread pt = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                } catch (Throwable ignored) {}
                 int minBuf = AudioTrack.getMinBufferSize(
                         SAMPLE_RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                if (minBuf <= 0) {
+                    android.util.Log.w("FreedomVoice", "AudioTrack.getMinBufferSize failed: " + minBuf);
+                    return;
+                }
                 AudioTrack track = null;
                 try {
+                    // USAGE_GAME keeps Android out of MediaTek VoIP call-routing mode
+                    // so Horizon's game audio stays clean and FPS never drops.
                     track = new AudioTrack.Builder()
                             .setAudioAttributes(new AudioAttributes.Builder()
-                                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                    .setUsage(AudioAttributes.USAGE_GAME)
                                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                                     .build())
                             .setAudioFormat(new AudioFormat.Builder()
@@ -1211,22 +1331,39 @@ public final class FreedomFloatingMenu {
                                     .setSampleRate(SAMPLE_RATE)
                                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                     .build())
-                            .setBufferSizeInBytes(Math.max(minBuf, FRAME_SAMPLES * 8))
+                            .setBufferSizeInBytes(Math.max(minBuf * 2, FRAME_SAMPLES * 12))
                             .setTransferMode(AudioTrack.MODE_STREAM)
                             .build();
+                    if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                        android.util.Log.w("FreedomVoice", "AudioTrack not initialized (state=" + track.getState() + ")");
+                        return;
+                    }
+                    if (audioGeneration.get() != gen) return;
+                    activeTrack = track;
                     track.play();
                     short[] stereo = new short[FRAME_SAMPLES * 2];
-                    while (audioRunning && !Thread.currentThread().isInterrupted()) {
+                    int consecutiveErrors = 0;
+                    while (audioRunning && audioGeneration.get() == gen && !Thread.currentThread().isInterrupted()) {
                         NativeVoiceEngine eng = voice;
                         if (eng != null && !deafened) {
                             try { eng.mixStereoPcm(stereo); } catch (Throwable ignored) {}
-                            track.write(stereo, 0, stereo.length);
+                            int wrote = track.write(stereo, 0, stereo.length);
+                            if (wrote <= 0) {
+                                consecutiveErrors++;
+                                android.util.Log.w("FreedomVoice", "AudioTrack.write err=" + wrote + " (" + consecutiveErrors + "/5)");
+                                if (consecutiveErrors >= 5) break;
+                                Thread.sleep(25L);
+                                continue;
+                            }
+                            consecutiveErrors = 0;
                         } else {
-                            Thread.sleep(20);
+                            Thread.sleep(20L);
                         }
                     }
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    android.util.Log.w("FreedomVoice", "playThread stopped: " + t.getMessage());
                 } finally {
+                    if (activeTrack == track) activeTrack = null;
                     if (track != null) {
                         try { track.stop(); } catch (Throwable ignored) {}
                         try { track.release(); } catch (Throwable ignored) {}
@@ -1234,24 +1371,30 @@ public final class FreedomFloatingMenu {
                 }
             }
         }, "freedom-voice-play");
-        playThread.setDaemon(true);
-        playThread.start();
+        pt.setDaemon(true);
+        playThread = pt;
+        pt.start();
     }
 
-    private synchronized void stopAudioLoops() {
+    private void stopAudioLoops() {
+        final int gen = audioGeneration.incrementAndGet();
         audioRunning = false;
         selfSpeaking = false;
-        Thread mt = micThread;
-        Thread pt = playThread;
-        micThread = null;
-        playThread = null;
-        if (mt != null) mt.interrupt();
-        if (pt != null) pt.interrupt();
-        // Phase 4: non-blocking audio stop. Interrupt only; the daemon threads
-        // exit on their own instead of blocking the main thread for 500 ms.
-        if (!dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
-            try { if (mt != null && mt != Thread.currentThread()) mt.join(250L); } catch (Throwable ignored) {}
-            try { if (pt != null && pt != Thread.currentThread()) pt.join(250L); } catch (Throwable ignored) {}
+        micRmsPercent = 0;
+        ui.removeCallbacks(meterUpdateTask);
+        try {
+            audioControlExec.execute(new Runnable() {
+                @Override public void run() {
+                    if (audioGeneration.get() >= gen) {
+                        stopAndReleaseActiveAudioSync();
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            Thread mt = micThread;
+            Thread pt = playThread;
+            if (mt != null) mt.interrupt();
+            if (pt != null) pt.interrupt();
         }
     }
 
@@ -1355,6 +1498,8 @@ public final class FreedomFloatingMenu {
                                 ui.removeCallbacks(singleTapRunnable);
                                 lastTapTime = 0;
                                 micMuted = !micMuted;
+                                userMutedThisSession = micMuted;
+                                if (!micMuted && hasMicPermission() && !audioRunning) ensureVoiceAndStartAudio();
                                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                                 Toast.makeText(activity, micMuted ? "Mic Muted" : "Mic Unmuted", Toast.LENGTH_SHORT).show();
                                 if (muteDotView != null) muteDotView.setVisibility(micMuted ? View.VISIBLE : View.GONE);
@@ -1552,7 +1697,8 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 micMuted = !micMuted;
-                if (!micMuted && !audioRunning) startAudioLoops();
+                userMutedThisSession = micMuted;
+                if (!micMuted && !audioRunning) ensureVoiceAndStartAudio();
                 updateOrbStatus(lastState);
                 updateFooterMicBtn();
                 if (panelOpen && activeTab == 2) {
@@ -2076,8 +2222,9 @@ public final class FreedomFloatingMenu {
         modeBar.addView(makePillBtn("🌍 3D Prox", proxActive ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 micMuted = false;
+                userMutedThisSession = false;
                 prefs.setTeamMode(2);
-                if (!audioRunning && hasMicPermission()) startAudioLoops();
+                if (!audioRunning && hasMicPermission()) ensureVoiceAndStartAudio();
                 runVoiceTask(new Runnable() {
                     @Override public void run() {
                         NativeVoiceEngine eng = voice;
@@ -2095,8 +2242,9 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 micMuted = false;
+                userMutedThisSession = false;
                 prefs.setTeamMode(1);
-                if (!audioRunning && hasMicPermission()) startAudioLoops();
+                if (!audioRunning && hasMicPermission()) ensureVoiceAndStartAudio();
                 runVoiceTask(new Runnable() {
                     @Override public void run() {
                         NativeVoiceEngine eng = voice;
@@ -2110,6 +2258,7 @@ public final class FreedomFloatingMenu {
         modeBar.addView(makePillBtn("🔇 Mute", micMuted ? COL_ROSE : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 micMuted = true;
+                userMutedThisSession = true;
                 updateOrbStatus(lastState);
                 refreshActiveTab(lastState);
             }
@@ -2126,7 +2275,8 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 micMuted = !micMuted;
-                if (!micMuted && !audioRunning) startAudioLoops();
+                userMutedThisSession = micMuted;
+                if (!micMuted && !audioRunning) ensureVoiceAndStartAudio();
                 refreshActiveTab(lastState);
                 updateOrbStatus(lastState);
             }

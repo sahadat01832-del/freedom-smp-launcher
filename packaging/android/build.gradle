@@ -46,8 +46,8 @@ android {
         applicationId providers.gradleProperty('appId').getOrElse('org.freedomsmp.client')
         minSdk providers.gradleProperty('minSdk').getOrElse('28').toInteger()
         targetSdk 35
-        versionCode providers.gradleProperty('devVersionCode').getOrElse('28').toInteger()
-        versionName '1.8.0' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
+        versionCode providers.gradleProperty('devVersionCode').getOrElse('29').toInteger()
+        versionName '1.8.1' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
         buildConfigField "String", "PRIMARY_CONFIG_URL", '"' + providers.gradleProperty('primaryConfigUrl').getOrElse('https://sahadat01832-del.github.io/freedom-smp-config/config.json') + '"'
         buildConfigField "String", "BACKUP_GITHUB_CONFIG_URL", '"https://sahadat01832-del.github.io/freedom-smp-config/config.json"'
         buildConfigField "String", "GITHUB_UPDATE_REPO", '"sahadat01832-del/freedom-smp-config"'

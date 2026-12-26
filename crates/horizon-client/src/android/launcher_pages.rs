@@ -1718,11 +1718,19 @@ impl Launcher {
                 } else {
                     "FPS: 120 Hz Balanced".to_owned()
                 };
-                let ctrl_tag = format!(
-                    "Controls: {} ({})",
-                    touch_cfg.control_style.label(),
-                    touch_cfg.preset_name
-                );
+                let ctrl_tag = if touch_cfg
+                    .preset_name
+                    .to_ascii_lowercase()
+                    .contains("default")
+                {
+                    format!("Controls: {}", touch_cfg.control_style.label())
+                } else {
+                    format!(
+                        "Controls: {} ({})",
+                        touch_cfg.control_style.label(),
+                        touch_cfg.preset_name
+                    )
+                };
                 let mut chip_x = content_x + 16.0;
                 let auto_join_tag = if self.catalog.config.auto_join_freedom {
                     "Auto-Join Freedom SMP: ON"

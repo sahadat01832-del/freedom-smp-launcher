@@ -2,6 +2,7 @@ package org.pumpkinvoice.app;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public final class NativeVoiceEngine {
     static {
@@ -119,95 +120,217 @@ public final class NativeVoiceEngine {
         public String shopResult = "";
     }
 
-    private long handle;
+    private volatile long handle;
+    private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
 
     public NativeVoiceEngine() {
         this.handle = nativeCreate();
     }
 
-    public synchronized void close() {
-        if (handle != 0) {
-            nativeDestroy(handle);
-            handle = 0;
+    public void close() {
+        rwLock.writeLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) {
+                handle = 0;
+                nativeDestroy(h);
+            }
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
     public String pair(String host, int port, String username, String code) {
-        return handle == 0 ? "ERR:Closed" : nativePair(handle, host, port, username, code);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            return h == 0 ? "ERR:Closed" : nativePair(h, host, port, username, code);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public String connectToken(String host, int port, String username, String tokenHex) {
-        return handle == 0 ? "ERR:Closed" : nativeConnectToken(handle, host, port, username, tokenHex);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            return h == 0 ? "ERR:Closed" : nativeConnectToken(h, host, port, username, tokenHex);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void disconnect() {
-        if (handle != 0) nativeDisconnect(handle);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeDisconnect(h);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setRange(int range) {
-        if (handle != 0) nativeSetRange(handle, range);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetRange(h, range);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setNoiseGate(float threshold) {
-        if (handle != 0) nativeSetNoiseGate(handle, threshold);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetNoiseGate(h, threshold);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setDeafen(boolean deafened) {
-        if (handle != 0) nativeSetDeafen(handle, deafened);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetDeafen(h, deafened);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setMegaphone(boolean enabled) {
-        if (handle != 0) nativeSetMegaphone(handle, enabled);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetMegaphone(h, enabled);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setTeam(int mode, String teamName) {
-        if (handle != 0) nativeSetTeam(handle, mode, teamName == null ? "" : teamName);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetTeam(h, mode, teamName == null ? "" : teamName);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void sendTeamInvite(String target, String teamName) {
-        if (handle != 0) nativeSendTeamInvite(handle, target == null ? "" : target, teamName == null ? "" : teamName);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSendTeamInvite(h, target == null ? "" : target, teamName == null ? "" : teamName);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void respondTeamInvite(boolean accept, String from, String teamName) {
-        if (handle != 0) nativeRespondTeamInvite(handle, accept, from == null ? "" : from, teamName == null ? "" : teamName);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeRespondTeamInvite(h, accept, from == null ? "" : from, teamName == null ? "" : teamName);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void adminCmd(int action, String target) {
-        if (handle != 0) nativeAdminCmd(handle, action, target == null ? "" : target);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeAdminCmd(h, action, target == null ? "" : target);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void setPlayerAudio(String player, float vol, boolean muted) {
-        if (handle != 0) nativeSetPlayerAudio(handle, player, vol, muted);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSetPlayerAudio(h, player, vol, muted);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void teamManage(int action, String target) {
-        if (handle != 0) nativeTeamManage(handle, action, target == null ? "" : target);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeTeamManage(h, action, target == null ? "" : target);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void requestShopSync() {
-        if (handle != 0) nativeRequestShopSync(handle, 0);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeRequestShopSync(h, 0);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void buyShopItem(int itemId) {
-        if (handle != 0) nativeBuyShopItem(handle, itemId);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeBuyShopItem(h, itemId);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public void sellShopItem(int itemId) {
-        if (handle != 0) nativeSellShopItem(handle, itemId);
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h != 0) nativeSellShopItem(h, itemId);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public int pushMicPcm(short[] pcm, boolean transmitEnabled, boolean bypassGate) {
-        return handle == 0 ? 0 : nativePushMicPcm(handle, pcm, transmitEnabled, bypassGate);
+        if (!rwLock.readLock().tryLock()) return 0;
+        try {
+            long h = handle;
+            return h == 0 ? 0 : nativePushMicPcm(h, pcm, transmitEnabled, bypassGate);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public int mixStereoPcm(short[] stereoOut) {
-        return handle == 0 ? 0 : nativeMixStereoPcm(handle, stereoOut);
+        if (!rwLock.readLock().tryLock()) return 0;
+        try {
+            long h = handle;
+            return h == 0 ? 0 : nativeMixStereoPcm(h, stereoOut);
+        } finally {
+            rwLock.readLock().unlock();
+        }
     }
 
     public EngineState pollState() {
         EngineState st = new EngineState();
-        if (handle == 0) return st;
-        String raw = nativePollState(handle);
+        String raw;
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h == 0) return st;
+            raw = nativePollState(h);
+        } finally {
+            rwLock.readLock().unlock();
+        }
         if (raw == null || raw.isEmpty()) return st;
         String[] lines = raw.split("\n");
         for (String line : lines) {
