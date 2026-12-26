@@ -1269,8 +1269,10 @@ impl Launcher {
         // Keep ui.w and ui.h synchronized with Launcher::ui_density(). When the soft keyboard is
         // active, compute ime_top_dp and bias scroll offsets / modal Y positions instead of shrinking ui.h.
         let ime_top_dp = if self.catalog.editing.is_some() {
-            crate::native_ime::viewport_bottom()
-                .map(|bottom_px| (bottom_px as f32 / ui.density).clamp(110.0, ui.h))
+            crate::native_ime::viewport_bottom().map(|bottom_px| {
+                let max_h = ui.h.max(0.0);
+                (bottom_px as f32 / ui.density).clamp(110.0_f32.min(max_h), max_h)
+            })
         } else {
             None
         };
@@ -1758,8 +1760,13 @@ impl Launcher {
                         Icon::Gamepad,
                     ),
                 ] {
+                    let chip_max = ((content_w - 32.0) * 0.46).max(0.0);
+                    if chip_max < 24.0 {
+                        break;
+                    }
+                    let chip_min = 92.0_f32.min(chip_max);
                     let cw_chip = (ui.measure(Face::SemiBold, 10.5, lbl) + 34.0)
-                        .clamp(92.0, (content_w - 32.0) * 0.46);
+                        .clamp(chip_min, chip_max);
                     if chip_x + cw_chip > content_x + content_w - 12.0 {
                         break;
                     }
@@ -4308,7 +4315,9 @@ impl Launcher {
                     4.0,
                     my3_border(),
                 );
-                let fill_w = (track_w * progress).clamp(4.0, track_w);
+                let safe_track_w = track_w.max(0.0);
+                let fill_w = (safe_track_w * (*progress).clamp(0.0, 1.0))
+                    .clamp(4.0_f32.min(safe_track_w), safe_track_w);
                 ui.rounded(
                     track_r[0],
                     track_r[1],

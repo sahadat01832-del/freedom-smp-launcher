@@ -1350,7 +1350,6 @@ pub fn draw_ui(ui: &mut Ui<'_>) {
         let fill_ratio = s
             .progress
             .unwrap_or_else(|| ((elapsed * 0.45).sin().abs() * 0.55 + 0.35).clamp(0.15, 0.95));
-        let _fill_w = (pb_w * fill_ratio).clamp(8.0, pb_w);
         ui.m3_wavy_progress(
             pb_x,
             pb_y,
