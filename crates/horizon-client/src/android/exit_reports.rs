@@ -243,7 +243,7 @@ pub fn install(home: &Path) {
         // Graphics adapter, backend, render settings and resource packs, so the
         // report names the exact GPU/backend/shader state that failed.
         let mut details = String::new();
-        for (key, value) in crate::crash::system_details("client") {
+        for (key, value) in horizon_client::crash::system_details("client") {
             let _ = std::fmt::Write::write_fmt(
                 &mut details,
                 format_args!("{key}: {value}\n"),
