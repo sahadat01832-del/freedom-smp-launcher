@@ -92,6 +92,8 @@ public final class FreedomHubTabs {
         public List<FreedomEconomyClient.TradeOffer> outgoingTrades = new ArrayList<>();
         public List<FreedomEconomyClient.TpaRequest> incomingTpa = new ArrayList<>();
         public boolean busy = false;
+        public boolean catalogFetchFailed = false;
+        public long lastCatalogAutoFetchMs = 0L;
     }
 
     private FreedomHubTabs() {}
@@ -133,7 +135,7 @@ public final class FreedomHubTabs {
                     long bal = FreedomEconomyClient.fetchBalance(activity, username);
                     if (bal >= 0L) st.economyBalance = bal;
                     List<FreedomEconomyClient.OnlineEntry> online = FreedomEconomyClient.fetchOnlinePlayers(activity);
-                    if (!online.isEmpty()) st.onlinePlayers = online;
+                    if (online != null) st.onlinePlayers = online;
                     FreedomEconomyClient.InboxResult inbox = FreedomEconomyClient.fetchTradeInbox(activity, username);
                     if (inbox.ok) {
                         st.incomingTrades = inbox.incoming;
@@ -281,8 +283,33 @@ public final class FreedomHubTabs {
         // Filter & Sort Catalog
         List<FreedomEconomyClient.CatalogItem> source = FreedomEconomyClient.getCachedCatalog();
         if (source.isEmpty()) {
-            container.addView(makeInfo(activity, "Loading 112-item catalog... Tap ↻ to sync.", COL_MUTED));
-            refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
+            long now = System.currentTimeMillis();
+            if (!st.catalogFetchFailed && (now - st.lastCatalogAutoFetchMs) >= 15_000L) {
+                st.lastCatalogAutoFetchMs = now;
+                container.addView(makeInfo(activity, "Syncing 112-item catalog...", COL_MUTED));
+                exec.execute(new Runnable() {
+                    @Override public void run() {
+                        List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, false);
+                        st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                host.onRefreshActiveTab();
+                            }
+                        });
+                    }
+                });
+            } else {
+                container.addView(makeInfo(activity,
+                        "Shop catalog offline right now. Check server connection and retry.", COL_MUTED));
+                container.addView(makePillBtn(activity, "↻ Retry Shop Sync", COL_CYAN, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        st.catalogFetchFailed = false;
+                        st.lastCatalogAutoFetchMs = 0L;
+                        refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                    }
+                }), fullLp(activity, 4));
+            }
             return;
         }
         boolean selling = "sell".equals(st.shopMode);
@@ -570,11 +597,14 @@ public final class FreedomHubTabs {
                     }
                 } catch (Throwable ignored) {}
                 final long askPrice = price;
+                if (st.busy) return;
+                st.busy = true;
                 exec.execute(new Runnable() {
                     @Override public void run() {
                         final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTradeOffer(activity, username, buyer, items, askPrice);
                         ui.post(new Runnable() {
                             @Override public void run() {
+                                st.busy = false;
                                 if (activity.isFinishing() || activity.isDestroyed()) return;
                                 Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
                                 if (res.ok) {
@@ -676,12 +706,15 @@ public final class FreedomHubTabs {
             final String tradeId,
             final String action,
             final long counterPrice) {
+        if (st.busy) return;
+        st.busy = true;
         exec.execute(new Runnable() {
             @Override public void run() {
                 final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTrade(activity, tradeId, username, action, counterPrice);
                 if (res.balance >= 0L) st.economyBalance = res.balance;
                 ui.post(new Runnable() {
                     @Override public void run() {
+                        st.busy = false;
                         if (activity.isFinishing() || activity.isDestroyed()) return;
                         Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
                         refreshEconomyDataAsync(activity, username, st, exec, ui, host, false);
@@ -877,11 +910,15 @@ public final class FreedomHubTabs {
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 row.addView(makeSmallBtn(activity, "Accept", COL_EMERALD, new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        if (st.busy) return;
+                        st.busy = true;
                         exec.execute(new Runnable() {
                             @Override public void run() {
                                 final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTpa(activity, tr.tpaId, username, "accept");
                                 ui.post(new Runnable() {
                                     @Override public void run() {
+                                        st.busy = false;
+                                        if (activity.isFinishing() || activity.isDestroyed()) return;
                                         Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
                                         refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
                                     }
@@ -892,11 +929,15 @@ public final class FreedomHubTabs {
                 }));
                 row.addView(makeSmallBtn(activity, "Deny", COL_ROSE, new View.OnClickListener() {
                     @Override public void onClick(View v) {
+                        if (st.busy) return;
+                        st.busy = true;
                         exec.execute(new Runnable() {
                             @Override public void run() {
                                 final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.respondTpa(activity, tr.tpaId, username, "deny");
                                 ui.post(new Runnable() {
                                     @Override public void run() {
+                                        st.busy = false;
+                                        if (activity.isFinishing() || activity.isDestroyed()) return;
                                         Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
                                         refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
                                     }
@@ -929,11 +970,17 @@ public final class FreedomHubTabs {
             row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             row.addView(makeSmallBtn(activity, "TPA", COL_EMERALD, new View.OnClickListener() {
                 @Override public void onClick(View v) {
+                    if (st.busy) return;
+                    st.busy = true;
                     exec.execute(new Runnable() {
                         @Override public void run() {
                             final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTpa(activity, username, p.username, "tpa");
                             ui.post(new Runnable() {
-                                @Override public void run() { Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show(); }
+                                @Override public void run() {
+                                    st.busy = false;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                }
                             });
                         }
                     });
@@ -941,11 +988,17 @@ public final class FreedomHubTabs {
             }));
             row.addView(makeSmallBtn(activity, "Here", COL_CYAN, new View.OnClickListener() {
                 @Override public void onClick(View v) {
+                    if (st.busy) return;
+                    st.busy = true;
                     exec.execute(new Runnable() {
                         @Override public void run() {
                             final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sendTpa(activity, username, p.username, "tpahere");
                             ui.post(new Runnable() {
-                                @Override public void run() { Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show(); }
+                                @Override public void run() {
+                                    st.busy = false;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                }
                             });
                         }
                     });

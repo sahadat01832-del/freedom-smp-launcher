@@ -54,6 +54,16 @@ public final class FreedomSkinsTab {
     private static final String KEY_EVENT_PACK_KIND = "active_event_pack_kind";
     private static final String KEY_EVENT_PACK_ID = "active_event_pack_id";
     private static final int MAX_SKIN_BYTES = 64 * 1024;
+    private static final ExecutorService SKIN_SYNC_EXEC = java.util.concurrent.Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+        @Override public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "freedom-skin-sync");
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    private static final java.util.Map<String, String> REMOTE_SKIN_SHAS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static volatile long lastRemoteSkinPollMs = 0L;
 
     private static final int COL_CARD = 0xFF0F172A;
     private static final int COL_CARD_SEL = 0xFF162238;
@@ -275,35 +285,58 @@ public final class FreedomSkinsTab {
         }
     }
 
-    public static void handlePickedSkinUri(Activity activity, Uri uri, String username, ExecutorService exec, Handler ui) {
-        if (uri == null) return;
-        try (InputStream is = activity.getContentResolver().openInputStream(uri)) {
-            if (is == null) return;
-            byte[] bytes = readBytesBounded(is, MAX_SKIN_BYTES);
-            if (bytes == null || bytes.length < 24 || bytes[0] != (byte) 0x89 || bytes[1] != 0x50) {
-                Toast.makeText(activity, "Invalid PNG skin (max 64KB)", Toast.LENGTH_SHORT).show();
-                return;
+    public static void handlePickedSkinUri(
+            final Activity activity,
+            final Uri uri,
+            final String username,
+            final ExecutorService exec,
+            final Handler ui) {
+        if (uri == null || activity == null) return;
+        final Context appCtx = activity.getApplicationContext();
+        SKIN_SYNC_EXEC.execute(new Runnable() {
+            @Override public void run() {
+                try (InputStream is = appCtx.getContentResolver().openInputStream(uri)) {
+                    if (is == null) {
+                        ui.post(() -> Toast.makeText(appCtx, "Could not open skin file", Toast.LENGTH_SHORT).show());
+                        return;
+                    }
+                    byte[] bytes = readBytesBounded(is, MAX_SKIN_BYTES);
+                    if (bytes == null || bytes.length < 24 || bytes[0] != (byte) 0x89 || bytes[1] != 0x50) {
+                        ui.post(() -> Toast.makeText(appCtx, "Invalid PNG skin (max 64KB)", Toast.LENGTH_SHORT).show());
+                        return;
+                    }
+                    Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    if (bmp == null || bmp.getWidth() != 64 || (bmp.getHeight() != 64 && bmp.getHeight() != 32)) {
+                        if (bmp != null) bmp.recycle();
+                        ui.post(() -> Toast.makeText(appCtx, "Skin must be 64×64 or 64×32 PNG", Toast.LENGTH_SHORT).show());
+                        return;
+                    }
+                    bmp.recycle();
+                    File dir = new File(appCtx.getFilesDir(), "custom_skins");
+                    if (!dir.exists()) dir.mkdirs();
+                    String fname = "custom_" + (System.currentTimeMillis() / 1000L) + ".png";
+                    File target = new File(dir, fname);
+                    File tmp = new File(dir, fname + ".tmp");
+                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    if (!tmp.renameTo(target)) {
+                        try (FileOutputStream fos = new FileOutputStream(target)) {
+                            fos.write(bytes);
+                            fos.flush();
+                        }
+                        tmp.delete();
+                    }
+                    String skinId = "custom:" + fname;
+                    prefs(appCtx).edit().putString(KEY_SKIN_ID, skinId).apply();
+                    syncSelectedSkinAsync(appCtx, username, skinId, getSelectedModel(appCtx), exec, ui);
+                    ui.post(() -> Toast.makeText(appCtx, "Custom skin applied!", Toast.LENGTH_SHORT).show());
+                } catch (Throwable t) {
+                    ui.post(() -> Toast.makeText(appCtx, "Failed to import skin", Toast.LENGTH_SHORT).show());
+                }
             }
-            Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
-            if (bmp == null || bmp.getWidth() != 64 || (bmp.getHeight() != 64 && bmp.getHeight() != 32)) {
-                Toast.makeText(activity, "Skin must be 64×64 or 64×32 PNG", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            bmp.recycle();
-            File dir = new File(activity.getFilesDir(), "custom_skins");
-            if (!dir.exists()) dir.mkdirs();
-            String fname = "custom_" + (System.currentTimeMillis() / 1000L) + ".png";
-            try (FileOutputStream fos = new FileOutputStream(new File(dir, fname))) {
-                fos.write(bytes);
-                fos.flush();
-            }
-            String skinId = "custom:" + fname;
-            prefs(activity).edit().putString(KEY_SKIN_ID, skinId).apply();
-            syncSelectedSkinAsync(activity, username, skinId, getSelectedModel(activity), exec, ui);
-            Toast.makeText(activity, "Custom skin imported & synced!", Toast.LENGTH_SHORT).show();
-        } catch (Throwable t) {
-            Toast.makeText(activity, "Failed to import skin", Toast.LENGTH_SHORT).show();
-        }
+        });
     }
 
     private static Bitmap loadFacePreview(Context ctx, String skinId) {
@@ -342,13 +375,26 @@ public final class FreedomSkinsTab {
 
     private static byte[] loadSkinBytes(Context ctx, String skinId) {
         try {
+            if (skinId == null || skinId.isEmpty()) return null;
             if (skinId.startsWith("custom:")) {
-                File f = new File(new File(ctx.getFilesDir(), "custom_skins"), skinId.substring("custom:".length()));
+                String rawName = skinId.substring("custom:".length());
+                if (rawName.contains("..") || rawName.contains("/") || rawName.contains("\\")
+                        || !rawName.toLowerCase(Locale.ROOT).endsWith(".png")) {
+                    return null;
+                }
+                File customDir = new File(ctx.getFilesDir(), "custom_skins");
+                File f = new File(customDir, rawName);
+                if (!f.getCanonicalPath().startsWith(customDir.getCanonicalPath() + File.separator)) {
+                    return null;
+                }
                 if (f.isFile()) {
                     try (FileInputStream fis = new FileInputStream(f)) {
                         return readBytesBounded(fis, MAX_SKIN_BYTES);
                     }
                 }
+                return null;
+            }
+            if (skinId.contains("..") || skinId.contains("/") || skinId.contains("\\")) {
                 return null;
             }
             try (InputStream is = ctx.getAssets().open("starter_skins/" + skinId)) {
@@ -362,19 +408,28 @@ public final class FreedomSkinsTab {
     private static void syncSelectedSkinAsync(
             final Context ctx, final String username, final String skinId, final String model,
             ExecutorService exec, final Handler ui) {
-        exec.execute(new Runnable() {
+        final Context appCtx = ctx.getApplicationContext();
+        SKIN_SYNC_EXEC.execute(new Runnable() {
             @Override public void run() {
-                byte[] bytes = loadSkinBytes(ctx, skinId);
+                byte[] bytes = loadSkinBytes(appCtx, skinId);
                 if (bytes == null) return;
                 // Write locally so Horizon's official appearance loader (`horizon-appearance.json`)
                 // AND `horizon_skin/active_skin.png` apply the selected skin offline too.
                 try {
-                    File localDir = new File(ctx.getFilesDir(), "horizon_skin");
+                    File localDir = new File(appCtx.getFilesDir(), "horizon_skin");
                     if (!localDir.exists()) localDir.mkdirs();
                     File skinFile = new File(localDir, "active_skin.png");
-                    try (FileOutputStream fos = new FileOutputStream(skinFile)) {
+                    File tmpSkin = new File(localDir, "active_skin.png.tmp");
+                    try (FileOutputStream fos = new FileOutputStream(tmpSkin)) {
                         fos.write(bytes);
                         fos.flush();
+                    }
+                    if (!tmpSkin.renameTo(skinFile)) {
+                        try (FileOutputStream fos = new FileOutputStream(skinFile)) {
+                            fos.write(bytes);
+                            fos.flush();
+                        }
+                        tmpSkin.delete();
                     }
                     try (FileOutputStream mfos = new FileOutputStream(new File(localDir, "active_skin_model.txt"))) {
                         mfos.write((model != null ? model : "classic").getBytes(StandardCharsets.UTF_8));
@@ -385,24 +440,87 @@ public final class FreedomSkinsTab {
                     app.put("skin", skinFile.getAbsolutePath());
                     app.put("slim", "slim".equalsIgnoreCase(model));
                     app.put("hide_cape", false);
-                    try (FileOutputStream afos = new FileOutputStream(new File(ctx.getFilesDir(), "horizon-appearance.json"))) {
+                    File jsonFile = new File(appCtx.getFilesDir(), "horizon-appearance.json");
+                    File tmpJson = new File(appCtx.getFilesDir(), "horizon-appearance.json.tmp");
+                    try (FileOutputStream afos = new FileOutputStream(tmpJson)) {
                         afos.write(app.toString().getBytes(StandardCharsets.UTF_8));
                         afos.flush();
                     }
-                } catch (Throwable ignored) {}
+                    if (!tmpJson.renameTo(jsonFile)) {
+                        try (FileOutputStream afos = new FileOutputStream(jsonFile)) {
+                            afos.write(app.toString().getBytes(StandardCharsets.UTF_8));
+                            afos.flush();
+                        }
+                        tmpJson.delete();
+                    }
+                    // Live reload directly into the running Rust atlas without restarting!
+                    boolean reloaded = dev.horizon.android.HorizonActivity.reloadLocalAppearance(appCtx);
+                    android.util.Log.d("FreedomSkins", "Local skin reload live=" + reloaded);
+                } catch (Throwable t) {
+                    android.util.Log.w("FreedomSkins", "Local skin write failed", t);
+                }
                 if (username == null || username.trim().isEmpty()) return;
                 try {
                     JSONObject body = new JSONObject();
                     body.put("username", username.trim());
-                    body.put("device_hash", FreedomSecurityManager.computeDeviceHash(ctx));
-                    String tok = FreedomSecurityManager.getSessionToken(ctx);
+                    body.put("device_hash", FreedomSecurityManager.computeDeviceHash(appCtx));
+                    String tok = FreedomSecurityManager.getSessionToken(appCtx);
                     if (!tok.isEmpty()) body.put("session_token", tok);
                     body.put("model", model);
                     body.put("skin_id", skinId);
                     body.put("png_b64", Base64.encodeToString(bytes, Base64.NO_WRAP));
-                    String res = FreedomSecurityManager.apiPost(ctx, "/api/features/skin/set", body, 6000);
+                    String res = FreedomSecurityManager.apiPost(appCtx, "/api/features/skin/set", body, 8000);
                     if (res == null) {
                         android.util.Log.d("FreedomSkins", "Skin cloud sync skipped/offline (applied locally)");
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    /**
+     * Fetches skins of online players from the Freedom SMP relay (`OP_API_PROXY`) and registers
+     * changed PNGs directly into the Rust renderer atlas so everyone sees each other's skins live.
+     */
+    public static void syncRemoteSkinsAsync(final Context ctx, final String selfUsername) {
+        long now = System.currentTimeMillis();
+        if (now - lastRemoteSkinPollMs < 15_000L) return;
+        lastRemoteSkinPollMs = now;
+        final Context appCtx = ctx.getApplicationContext();
+        final String selfKey = selfUsername != null ? selfUsername.trim().toLowerCase(Locale.ROOT) : "";
+        SKIN_SYNC_EXEC.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    String raw = FreedomSecurityManager.apiGet(appCtx, "/api/features/skins/list?online_only=1", 6000);
+                    if (raw == null || raw.isEmpty()) return;
+                    JSONObject o = new JSONObject(raw);
+                    if (!o.optBoolean("ok", false)) return;
+                    JSONArray arr = o.optJSONArray("skins");
+                    if (arr == null) return;
+                    int fetched = 0;
+                    for (int i = 0; i < arr.length() && fetched < 12; i++) {
+                        JSONObject item = arr.optJSONObject(i);
+                        if (item == null) continue;
+                        String uname = item.optString("username", "").trim();
+                        if (uname.isEmpty()) continue;
+                        String key = uname.toLowerCase(Locale.ROOT);
+                        if (key.equals(selfKey)) continue;
+                        String sha = item.optString("sha256", "").trim();
+                        String prevSha = REMOTE_SKIN_SHAS.get(key);
+                        if (!sha.isEmpty() && sha.equals(prevSha)) continue;
+                        String enc = URLEncoder.encode(uname, "UTF-8");
+                        String detail = FreedomSecurityManager.apiGet(appCtx, "/api/features/skin/get?username=" + enc, 6000);
+                        if (detail == null || detail.isEmpty()) continue;
+                        JSONObject d = new JSONObject(detail);
+                        if (!d.optBoolean("ok", false)) continue;
+                        String pngB64 = d.optString("png_b64", "");
+                        if (pngB64.isEmpty()) continue;
+                        byte[] pngBytes = Base64.decode(pngB64, Base64.DEFAULT);
+                        boolean slim = "slim".equalsIgnoreCase(d.optString("model", "classic"));
+                        if (dev.horizon.android.HorizonActivity.registerRemoteSkin(uname, pngBytes, slim)) {
+                            if (!sha.isEmpty()) REMOTE_SKIN_SHAS.put(key, sha);
+                            fetched++;
+                        }
                     }
                 } catch (Throwable ignored) {}
             }
@@ -568,14 +686,32 @@ public final class FreedomSkinsTab {
         if (username == null || username.trim().isEmpty()) return;
 
         final Context appCtx = activity.getApplicationContext();
-        exec.execute(new Runnable() {
+        SKIN_SYNC_EXEC.execute(new Runnable() {
             @Override public void run() {
                 try {
                     String u = URLEncoder.encode(username.trim(), "UTF-8");
                     String raw = FreedomSecurityManager.apiGet(appCtx, "/api/features/profile?username=" + u, 5000);
-                    if (raw == null || raw.isEmpty()) return;
+                    if (raw == null || raw.isEmpty()) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                sub.setText("Server offline — playing locally. Level syncs automatically.");
+                                sub.setTextColor(COL_MUTED);
+                            }
+                        });
+                        return;
+                    }
                     JSONObject o = new JSONObject(raw);
-                    if (!o.optBoolean("ok", false)) return;
+                    if (!o.optBoolean("ok", false)) {
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                sub.setText("Profile unavailable right now. Reopen tab to retry.");
+                                sub.setTextColor(COL_MUTED);
+                            }
+                        });
+                        return;
+                    }
                     final int level = o.optInt("level", 1);
                     final long ap = o.optLong("ap", 0L);
                     final long nextAp = Math.max(ap + 1L, o.optLong("next_level_ap", 100L));
@@ -593,7 +729,15 @@ public final class FreedomSkinsTab {
                             barFill.setScaleX(pct);
                         }
                     });
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (activity.isFinishing() || activity.isDestroyed()) return;
+                            sub.setText("Could not load profile (offline).");
+                            sub.setTextColor(COL_MUTED);
+                        }
+                    });
+                }
             }
         });
     }

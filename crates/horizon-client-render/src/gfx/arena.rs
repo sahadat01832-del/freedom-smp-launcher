@@ -254,9 +254,15 @@ impl Arena {
     fn span(vertices: u64) -> u64 {
         vertices.max(1).next_multiple_of(GRAIN)
     }
-    /// Bytes of every page's buffer (allocated capacity, including free ranges).
+    /// Bytes of every page's buffer (allocated capacity, including free ranges and cached spares).
     pub fn bytes(&self) -> u64 {
-        self.pages.iter().flatten().map(|p| p.capacity).sum::<u64>() * self.stride
+        let pages: u64 = self.pages.iter().flatten().map(|p| p.capacity).sum();
+        let spares: u64 = self.spare.iter().map(|(_, cap, _)| *cap).sum();
+        pages.saturating_add(spares).saturating_mul(self.stride)
+    }
+    /// Drops cached empty spare buffers (up to 2 × 32 MiB on Android 64-bit) under memory pressure.
+    pub fn clear_spare(&mut self) {
+        self.spare.clear();
     }
     /// Bytes currently occupied by live allocations across all pages.
     pub fn live_bytes(&self) -> u64 {

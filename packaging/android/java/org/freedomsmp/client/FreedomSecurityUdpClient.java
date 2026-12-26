@@ -297,6 +297,18 @@ public final class FreedomSecurityUdpClient {
             String query,
             String body,
             String secret) {
+        return apiProxy(host, port, method, path, query, body, secret, 4500);
+    }
+
+    public static ApiResponse apiProxy(
+            String host,
+            int port,
+            String method,
+            String path,
+            String query,
+            String body,
+            String secret,
+            int timeoutMs) {
         if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535 || path == null || path.isEmpty()) {
             return null;
         }
@@ -358,17 +370,23 @@ public final class FreedomSecurityUdpClient {
         int respReceived = 0;
         boolean[] acked = new boolean[chunkTotal];
 
+        int overallTimeoutMs = Math.max(2500, Math.min(20_000, timeoutMs));
+        long overallDeadline = System.currentTimeMillis() + overallTimeoutMs;
         try (DatagramSocket socket = new DatagramSocket()) {
             socket.setReceiveBufferSize(128 * 1024);
             byte[] recvBuf = new byte[MAX_FRAME_BYTES + 64];
 
-            // Upload request chunks (per-chunk ACK + retry for multi-chunk requests like skins).
+            // Upload request chunks (per-chunk ACK + exponential backoff retry for multi-chunk requests like skins).
             if (chunkTotal > 1) {
                 for (int i = 0; i < chunkTotal; i++) {
+                    if (System.currentTimeMillis() >= overallDeadline) return null;
                     boolean chunkDone = acked[i] || respChunkTotal > 0;
                     for (int attempt = 0; attempt < MAX_ATTEMPTS && !chunkDone; attempt++) {
+                        long now = System.currentTimeMillis();
+                        if (now >= overallDeadline) return null;
                         socket.send(new DatagramPacket(reqFrames[i], reqFrames[i].length, address, port));
-                        long deadline = System.currentTimeMillis() + 650L;
+                        long waitMs = Math.min(450L << Math.min(attempt, 2), Math.max(200L, overallDeadline - now));
+                        long deadline = now + waitMs;
                         while (true) {
                             long rem = deadline - System.currentTimeMillis();
                             if (rem <= 0L) break;
@@ -421,12 +439,15 @@ public final class FreedomSecurityUdpClient {
 
             // Receive all response chunks with selective resend pulls (up to 4 rounds).
             for (int round = 0; round < 4 && (respChunkTotal <= 0 || respReceived < respChunkTotal); round++) {
+                if (System.currentTimeMillis() >= overallDeadline) break;
                 if (round > 0) {
                     if (respChunkTotal <= 0) {
-                        for (byte[] rf : reqFrames) {
+                        for (int i = 0; i < reqFrames.length; i++) {
+                            if (acked[i]) continue;
+                            byte[] rf = reqFrames[i];
                             socket.send(new DatagramPacket(rf, rf.length, address, port));
                             if (reqFrames.length > 1) {
-                                try { Thread.sleep(3L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return null; }
+                                try { Thread.sleep(4L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return null; }
                             }
                         }
                     } else {
@@ -450,7 +471,8 @@ public final class FreedomSecurityUdpClient {
                         }
                     }
                 }
-                long idleMs = (respChunkTotal <= 0) ? 1000L : 500L;
+                long remBudget = Math.max(100L, overallDeadline - System.currentTimeMillis());
+                long idleMs = Math.min(remBudget, (respChunkTotal <= 0) ? (850L + round * 250L) : 500L);
                 long deadline = System.currentTimeMillis() + idleMs;
                 while (respChunkTotal <= 0 || respReceived < respChunkTotal) {
                     long rem = deadline - System.currentTimeMillis();

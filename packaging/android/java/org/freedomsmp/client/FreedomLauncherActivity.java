@@ -642,11 +642,86 @@ public final class FreedomLauncherActivity extends Activity {
         downloadBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                try {
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(cfg.apkDownloadUrl)));
-                } catch (Throwable e) {
-                    Toast.makeText(FreedomLauncherActivity.this,
-                            "Open in browser: " + cfg.apkDownloadUrl, Toast.LENGTH_LONG).show();
+                final String url = cfg.apkDownloadUrl != null ? cfg.apkDownloadUrl.trim() : "";
+                if (!url.startsWith("https://")) {
+                    Toast.makeText(FreedomLauncherActivity.this, "Blocked non-HTTPS update URL", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (url.toLowerCase(java.util.Locale.ROOT).contains(".apk")) {
+                    downloadBtn.setEnabled(false);
+                    downloadBtn.setText("Downloading & Verifying...");
+                    new Thread(new Runnable() {
+                        @Override public void run() {
+                            java.io.File outDir = new java.io.File(getFilesDir(), "updates");
+                            if (!outDir.exists()) outDir.mkdirs();
+                            java.io.File part = new java.io.File(outDir, "freedom_update.apk.part");
+                            java.io.File dst = new java.io.File(outDir, "freedom_update.apk");
+                            java.net.HttpURLConnection conn = null;
+                            try {
+                                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                                conn.setConnectTimeout(10000);
+                                conn.setReadTimeout(60000);
+                                conn.setInstanceFollowRedirects(true);
+                                int code = conn.getResponseCode();
+                                if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code);
+                                long expectedLen = conn.getContentLengthLong();
+                                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                                long total = 0L;
+                                try (java.io.InputStream is = conn.getInputStream();
+                                     java.io.FileOutputStream fos = new java.io.FileOutputStream(part)) {
+                                    byte[] buf = new byte[65536];
+                                    int n;
+                                    while ((n = is.read(buf)) > 0) {
+                                        total += n;
+                                        if (total > 256L * 1024L * 1024L) throw new java.io.IOException("APK too large");
+                                        md.update(buf, 0, n);
+                                        fos.write(buf, 0, n);
+                                    }
+                                    fos.flush();
+                                }
+                                if (total == 0L || (expectedLen > 0L && total != expectedLen)) {
+                                    throw new java.io.IOException("Incomplete download");
+                                }
+                                if (cfg.apkSha256 != null && cfg.apkSha256.length() == 64) {
+                                    byte[] dig = md.digest();
+                                    StringBuilder hex = new StringBuilder(dig.length * 2);
+                                    for (byte b : dig) hex.append(String.format("%02x", b & 0xff));
+                                    if (!cfg.apkSha256.equalsIgnoreCase(hex.toString())) {
+                                        throw new SecurityException("SHA-256 mismatch");
+                                    }
+                                }
+                                if (dst.exists()) dst.delete();
+                                if (!part.renameTo(dst)) throw new java.io.IOException("Rename failed");
+                                mainHandler.post(() -> {
+                                    downloadBtn.setEnabled(true);
+                                    downloadBtn.setText("Install Verified Update");
+                                    dev.horizon.android.HorizonActivity.installApk(
+                                            FreedomLauncherActivity.this, dst.getAbsolutePath());
+                                });
+                            } catch (final Throwable t) {
+                                try { part.delete(); } catch (Throwable ignored) {}
+                                mainHandler.post(() -> {
+                                    downloadBtn.setEnabled(true);
+                                    downloadBtn.setText("Download Latest APK");
+                                    Toast.makeText(FreedomLauncherActivity.this,
+                                            "Verified update failed (" + t.getMessage() + "), opening browser...",
+                                            Toast.LENGTH_LONG).show();
+                                    try {
+                                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                                    } catch (Throwable ignored) {}
+                                });
+                            } finally {
+                                if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+                            }
+                        }
+                    }, "freedom-forced-update").start();
+                } else {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Throwable e) {
+                        Toast.makeText(FreedomLauncherActivity.this,
+                                "Open in browser: " + url, Toast.LENGTH_LONG).show();
+                    }
                 }
             }
         });

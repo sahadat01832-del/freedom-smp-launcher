@@ -136,6 +136,20 @@ public final class FreedomGraphicsProbe {
         boolean justDowngraded = false;
         int failedTier = 0;
 
+        // Inspect historical process exit reasons (Android 11+ / API 30+) so
+        // swiping the app out of Recents (`REASON_USER_REQUESTED` / remove task)
+        // or normal exit NEVER blacklists Vulkan or triggers Safe Ultra-Low Mode.
+        boolean lastExitWasUserOrNormal = wasLastExitBenign(ctx);
+        if (lastExitWasUserOrNormal && (pending != 0 || !sp.getBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true))) {
+            android.util.Log.i("FreedomGraphicsProbe",
+                    "Ignoring pending boot guard / unclean exit marker after benign exit (e.g. Recents swipe).");
+            sp.edit()
+                    .putInt(KEY_BOOT_PENDING, 0)
+                    .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
+                    .apply();
+            pending = 0;
+        }
+
         // Progressive Crash-Fallback State Machine:
         // Crash #1 on Vulkan (Tier 1 or Tier 2) blacklists BOTH Vulkan tiers and immediately
         // downgrades next launch to OpenGL ES 3.2 (Tier 3) + Safe Ultra-Low Mode.
@@ -780,5 +794,35 @@ public final class FreedomGraphicsProbe {
                 .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                 .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                 .apply();
+    }
+
+    /**
+     * Returns true when Android 11+ (API 30+) confirms the most recent process exit
+     * was user-initiated (Recents swipe / `remove task`), app self-exit, permission
+     * change, or OS package update — NOT a crash, native crash, ANR, or signal kill.
+     */
+    private static boolean wasLastExitBenign(Context ctx) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false;
+        }
+        try {
+            ActivityManager am = (ActivityManager) ctx.getApplicationContext()
+                    .getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            java.util.List<android.app.ApplicationExitInfo> exits =
+                    am.getHistoricalProcessExitReasons(ctx.getPackageName(), 0, 2);
+            if (exits == null || exits.isEmpty()) return false;
+            int reason = exits.get(0).getReason();
+            return reason == android.app.ApplicationExitInfo.REASON_USER_REQUESTED
+                    || reason == android.app.ApplicationExitInfo.REASON_USER_STOPPED
+                    || reason == android.app.ApplicationExitInfo.REASON_EXIT_SELF
+                    || reason == android.app.ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE
+                    || reason == android.app.ApplicationExitInfo.REASON_PACKAGE_UPDATED
+                    || reason == android.app.ApplicationExitInfo.REASON_PERMISSION_CHANGE
+                    || reason == android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
+                    || reason == android.app.ApplicationExitInfo.REASON_OTHER;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 }

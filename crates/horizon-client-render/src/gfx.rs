@@ -448,7 +448,11 @@ const SECTION_UPLOAD_CHUNK: u64 = 4 << 20;
 pub mod upload_budget;
 /// Section copies are submitted early past this many staged bytes, which
 /// bounds the staging memory frames that are not drawn can hold.
-const SECTION_COPY_LIMIT: u64 = 64 << 20;
+const SECTION_COPY_LIMIT: u64 = if cfg!(target_os = "android") {
+    16 << 20
+} else {
+    64 << 20
+};
 pub struct Frame<'a> {
     pub camera: DVec3,
     pub yaw: f32,
@@ -1231,17 +1235,21 @@ impl PreparedTextures {
             return self;
         }
         let levels = self.sprites[0].1;
-        let all: Vec<u8> = self
-            .sprites
-            .drain(..)
-            .flat_map(|(bytes, _)| bytes)
-            .collect();
+        let mut all = Vec::new();
+        for (mut bytes, _) in self.sprites.drain(..) {
+            all.append(&mut bytes);
+        }
         // Every layer's mip levels are contiguous (layer major).
         let layer_bytes = all.len() / layers as usize;
-        self.sprites = all
-            .chunks(layer_bytes * split as usize)
-            .map(|chunk| (chunk.to_vec(), levels))
-            .collect();
+        let chunk_bytes = layer_bytes * split as usize;
+        self.sprites = Vec::with_capacity(all.len().div_ceil(chunk_bytes));
+        let mut rest = all;
+        while !rest.is_empty() {
+            let take = chunk_bytes.min(rest.len());
+            let tail = rest.split_off(take);
+            self.sprites.push((rest, levels));
+            rest = tail;
+        }
         self.split = split;
         self
     }
@@ -5902,6 +5910,8 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         if let Some(flat) = &mut self.flat {
             flat.trim(|page| self.arena.has_page(page));
         }
+        self.arena.clear_spare();
+        self.sorted_indices.clear_spare();
         if aggressive {
             self.oit = None;
             // Phase 4 trim cascade: release TAA history, world target and the
@@ -5913,6 +5923,8 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             }
             self.invalidate_menu_blur();
             let _ = self.device.poll(wgpu::PollType::Poll);
+            self.uploads.recall();
+            self.section_uploads.recall();
         }
         self.publish_phase4_telemetry();
     }

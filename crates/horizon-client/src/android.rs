@@ -195,7 +195,7 @@ pub extern "system" fn freedom_native_get_live_diag_info<'local>(
     let scale = horizon_client::freedom_bridge::live_render_scale_pct();
     let phase4 = horizon_client::gfx::freedom_phase4_diag();
     let thermal = horizon_client::freedom_bridge::thermal_status();
-    let stall = horizon_client::freedom_bridge::take_ui_stall_ms();
+    let stall = horizon_client::freedom_bridge::peek_ui_stall_ms();
     let summary = format!(
         "{} | Scale {}% | {:.0} FPS | {} | Thermal {} Stall {}ms",
         gpu, scale, fps, phase4, thermal, stall
@@ -411,6 +411,52 @@ pub extern "system" fn freedom_native_set_nameplate_hud(
     enabled: jni::sys::jboolean,
 ) {
     horizon_client::freedom_bridge::set_nameplate_hud_enabled(enabled != 0);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeReloadLocalAppearance")]
+pub extern "system" fn freedom_native_reload_local_appearance(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    game_home: jni::objects::JString<'_>,
+) -> jni::sys::jboolean {
+    let Ok(s) = env.get_string(&game_home) else {
+        return 0;
+    };
+    let home = std::path::PathBuf::from(s.to_string_lossy().as_ref());
+    match horizon_client::skins::appearance::configure(&home) {
+        Ok(()) => 1,
+        Err(e) => {
+            log::warn!("Live local skin reload failed: {e}");
+            0
+        }
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRegisterRemoteSkin")]
+pub extern "system" fn freedom_native_register_remote_skin(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    username: jni::objects::JString<'_>,
+    png_bytes: jni::objects::JByteArray<'_>,
+    slim: jni::sys::jboolean,
+) -> jni::sys::jboolean {
+    let Ok(u) = env.get_string(&username) else {
+        return 0;
+    };
+    let Ok(bytes) = env.convert_byte_array(&png_bytes) else {
+        return 0;
+    };
+    match horizon_client::skins::appearance::set_remote_skin(
+        u.to_string_lossy().as_ref(),
+        &bytes,
+        slim != 0,
+    ) {
+        Ok(()) => 1,
+        Err(e) => {
+            log::debug!("Remote skin rejected: {e}");
+            0
+        }
+    }
 }
 
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSendQuickCommand")]

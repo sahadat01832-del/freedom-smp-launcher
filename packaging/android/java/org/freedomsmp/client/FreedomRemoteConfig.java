@@ -78,6 +78,7 @@ public final class FreedomRemoteConfig {
         public final String latestVersionName;
         public final int minSupportedVersionCode;
         public final String apkDownloadUrl;
+        public final String apkSha256;
         public final String updateChangelog;
         public final boolean maintenance;
         public final String maintenanceMessage;
@@ -98,6 +99,7 @@ public final class FreedomRemoteConfig {
                 String latestVersionName,
                 int minSupportedVersionCode,
                 String apkDownloadUrl,
+                String apkSha256,
                 String updateChangelog,
                 boolean maintenance,
                 String maintenanceMessage,
@@ -116,6 +118,7 @@ public final class FreedomRemoteConfig {
             this.latestVersionName = latestVersionName;
             this.minSupportedVersionCode = minSupportedVersionCode;
             this.apkDownloadUrl = apkDownloadUrl;
+            this.apkSha256 = apkSha256 != null ? apkSha256.trim().toLowerCase(java.util.Locale.ROOT) : "";
             this.updateChangelog = updateChangelog;
             this.maintenance = maintenance;
             this.maintenanceMessage = maintenanceMessage;
@@ -264,8 +267,10 @@ public final class FreedomRemoteConfig {
             String latestName = obj.optString("latest_version_name", BuildConfig.VERSION_NAME);
             int minCode = obj.optInt("min_supported_version_code", 1);
             String defaultReleaseUrl = "https://github.com/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases/latest";
-            String apkUrl = obj.optString("apk_download_url", defaultReleaseUrl);
-            if (apkUrl == null || apkUrl.trim().isEmpty()) apkUrl = defaultReleaseUrl;
+            String apkUrl = obj.optString("direct_apk_url", obj.optString("apk_download_url", defaultReleaseUrl)).trim();
+            if (apkUrl.isEmpty() || !apkUrl.startsWith("https://")) apkUrl = defaultReleaseUrl;
+            String apkSha256 = obj.optString("apk_sha256", "").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!apkSha256.matches("[0-9a-f]{64}")) apkSha256 = "";
             String changelog = obj.optString("update_changelog", "New Freedom SMP update available.");
             boolean maintenance = obj.optBoolean("maintenance", obj.optBoolean("maintenance_mode", false));
             String securityUdpHost = obj.optString("security_udp_host", "").trim();
@@ -310,7 +315,7 @@ public final class FreedomRemoteConfig {
             String rawServersJson = serializeServers(servers);
             return new Config(
                     schemaVersion, latestCode, latestName, minCode,
-                    apkUrl, changelog, maintenance, maintMsg, announcement,
+                    apkUrl, apkSha256, changelog, maintenance, maintMsg, announcement,
                     voiceHost, voicePort, servers, rawServersJson, source,
                     securityApiUrl, securityUdpHost, securityUdpPort, appealContact);
         } catch (Throwable ignored) {
@@ -328,6 +333,7 @@ public final class FreedomRemoteConfig {
                 BuildConfig.VERSION_NAME,
                 1,
                 "https://github.com/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases/latest",
+                "",
                 "Freedom SMP Official Launcher",
                 false,
                 "",

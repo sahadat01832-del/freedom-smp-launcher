@@ -4905,6 +4905,18 @@ impl Game<'_> {
         let mut slim = std::collections::HashSet::new();
         // PlayerSkin.cape of each resolved skin.
         let mut capes: HashMap<u128, String> = HashMap::new();
+        let uuid_names: HashMap<u128, String> = r
+            .level_players
+            .iter()
+            .filter_map(|(id, &uuid)| {
+                let name = r
+                    .tab_players
+                    .get(&uuid)
+                    .map(|p| p.name.clone())
+                    .or_else(|| r.level_player_names.get(id).cloned())?;
+                Some((uuid, name))
+            })
+            .collect();
         for (uuid, textures) in entries {
             // PlayerInfo.createSkinLookup: only the local player's own skin
             // may be unsigned.
@@ -4924,12 +4936,45 @@ impl Game<'_> {
                 resolved.push((uuid, skin));
             }
         }
+        // Live remote skins synced from the Freedom SMP server relay (`OP_API_PROXY`).
+        for (uuid, name) in uuid_names {
+            if uuid == local {
+                continue;
+            }
+            if let Some(remote_skin) = horizon_client::skins::appearance::remote_skin(&name) {
+                let key = format!("horizon/remote_skin/{}", name.trim().to_ascii_lowercase());
+                let cached_gen = REMOTE_SKIN_GENS.with(|cell| {
+                    cell.borrow().get(&key).copied().unwrap_or(u64::MAX)
+                });
+                let needs_upload = cached_gen != remote_skin.revision
+                    || !self.skin_slots.contains(&key)
+                    || !self.gui.atlas.sprites.contains_key(&key);
+                if needs_upload {
+                    self.store_skin(key.clone(), remote_skin.rgba.clone());
+                    REMOTE_SKIN_GENS.with(|cell| {
+                        cell.borrow_mut().insert(key.clone(), remote_skin.revision);
+                    });
+                }
+                resolved.retain(|(u, _)| *u != uuid);
+                resolved.push((uuid, key));
+                slim.remove(&uuid);
+                if remote_skin.slim {
+                    slim.insert(uuid);
+                }
+            }
+        }
         // A frontend's local override changes this viewer only, never the
         // server's profile properties or the account's cloud appearance.
         if let Some(appearance) = horizon_client::skins::appearance::current() {
             if let Some((rgba, is_slim)) = &appearance.skin {
                 const LOCAL: &str = "horizon/offline_skin";
-                if !self.skin_slots.contains(LOCAL) || !self.gui.atlas.sprites.contains_key(LOCAL) {
+                let local_gen = horizon_client::skins::appearance::local_generation();
+                let prev_gen = LAST_LOCAL_SKIN_GEN.swap(local_gen, std::sync::atomic::Ordering::AcqRel);
+                let changed = prev_gen != local_gen;
+                if changed
+                    || !self.skin_slots.contains(LOCAL)
+                    || !self.gui.atlas.sprites.contains_key(LOCAL)
+                {
                     self.store_skin(LOCAL.into(), rgba.clone());
                 }
                 resolved.retain(|(uuid, _)| *uuid != local);
@@ -5153,7 +5198,10 @@ impl Game<'_> {
         uuid: u128,
         (skin, slim): (String, bool),
     ) -> (String, bool) {
-        if (skin.starts_with("skins/") || skin == "horizon/offline_skin") && !self.again_skin(&skin)
+        if (skin.starts_with("skins/")
+            || skin == "horizon/offline_skin"
+            || skin.starts_with("horizon/remote_skin/"))
+            && !self.again_skin(&skin)
         {
             let skin = horizon_client::tab_list::default_skin(uuid);
             return (skin.to_owned(), skin.contains("/slim/"));
@@ -9741,6 +9789,13 @@ impl Remote {
 /// entity whose entry is gone the profile it kept. `kept` first takes, for each
 /// player entity without one, its entry's textures (`AbstractClientPlayer.getPlayerInfo`
 /// looks the PlayerInfo up once and holds it, removed from the list or not).
+static LAST_LOCAL_SKIN_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+thread_local! {
+    static REMOTE_SKIN_GENS: std::cell::RefCell<HashMap<String, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
 fn skin_entries(
     level_players: &HashMap<i32, u128>,
     listed: &HashMap<u128, horizon_client::skins::Textures>,

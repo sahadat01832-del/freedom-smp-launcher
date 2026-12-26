@@ -105,6 +105,7 @@ public final class FreedomWorldMapStore {
         final Bitmap bmp;
         final short[] heights;
         boolean dirty = false;
+        long dirtyVersion = 0L;
 
         Region(String key, String layerKey, int rx, int rz, Bitmap bmp, short[] heights) {
             this.key = key;
@@ -113,6 +114,29 @@ public final class FreedomWorldMapStore {
             this.rz = rz;
             this.bmp = bmp;
             this.heights = heights;
+        }
+    }
+
+    private static final class RawRegionSnapshot {
+        final Region regionRef;
+        final String layerKey;
+        final int rx;
+        final int rz;
+        final long version;
+        final int[] pixels;
+        final short[] heights;
+        final File dst;
+
+        RawRegionSnapshot(Region regionRef, String layerKey, int rx, int rz, long version,
+                          int[] pixels, short[] heights, File dst) {
+            this.regionRef = regionRef;
+            this.layerKey = layerKey;
+            this.rx = rx;
+            this.rz = rz;
+            this.version = version;
+            this.pixels = pixels;
+            this.heights = heights;
+            this.dst = dst;
         }
     }
 
@@ -130,6 +154,7 @@ public final class FreedomWorldMapStore {
     private String serverKey = "freedom_smp";
     private final LinkedHashMap<String, Region> lru = new LinkedHashMap<>(16, 0.75f, true);
     private final Map<String, Set<Long>> diskIndex = new HashMap<>();
+    private final Map<String, Integer> cachedRegionCounts = new HashMap<>();
     private final Set<String> indexedLayers = new HashSet<>();
     private final Set<String> loadingKeys = new HashSet<>();
     private final int[] stampScratch = new int[TEX_SIZE * TEX_SIZE];
@@ -164,6 +189,7 @@ public final class FreedomWorldMapStore {
             }
             lru.clear();
             diskIndex.clear();
+            cachedRegionCounts.clear();
             indexedLayers.clear();
             loadingKeys.clear();
             serverKey = next;
@@ -216,23 +242,82 @@ public final class FreedomWorldMapStore {
                         Set<Long> cur = diskIndex.get(layerKey);
                         if (cur == null) diskIndex.put(layerKey, found);
                         else cur.addAll(found);
+                        recountLayerLocked(layerKey);
                     }
                 }
             }
         });
     }
 
+    private void recountLayerLocked(String layerKey) {
+        Set<Long> disk = diskIndex.get(layerKey);
+        int count = disk != null ? disk.size() : 0;
+        for (Region r : lru.values()) {
+            if (r.layerKey.equals(layerKey) && (disk == null || !disk.contains(packCoords(r.rx, r.rz)))) {
+                count++;
+            }
+        }
+        cachedRegionCounts.put(layerKey, count);
+    }
+
     public int regionCount(String layerKey) {
         ensureLayerIndexedAsync(layerKey);
         synchronized (lock) {
-            Set<Long> out = new HashSet<>();
-            Set<Long> disk = diskIndex.get(layerKey);
-            if (disk != null) out.addAll(disk);
-            for (Region r : lru.values()) {
-                if (r.layerKey.equals(layerKey)) out.add(packCoords(r.rx, r.rz));
-            }
-            return out.size();
+            Integer c = cachedRegionCounts.get(layerKey);
+            return c != null ? c : 0;
         }
+    }
+
+    /**
+     * Copies a centered `size x size` block grid of ARGB colors + elevation heights
+     * from cached regions into caller-owned arrays for true 3D isometric relief rasterization.
+     */
+    public boolean sampleArea(
+            String layerKey, int centerX, int centerZ, int size, int step,
+            int[] outArgb, short[] outHeight) {
+        if (size <= 0 || step <= 0 || outArgb.length < size * size || outHeight.length < size * size) {
+            return false;
+        }
+        int half = (size / 2) * step;
+        int startX = centerX - half;
+        int startZ = centerZ - half;
+        boolean any = false;
+        synchronized (lock) {
+            int lastRx = Integer.MIN_VALUE;
+            int lastRz = Integer.MIN_VALUE;
+            Region cur = null;
+            for (int gz = 0; gz < size; gz++) {
+                int wz = startZ + gz * step;
+                int rz = Math.floorDiv(wz, REGION_SIZE);
+                int lz = wz - (rz << REGION_SHIFT);
+                int rowOff = gz * size;
+                for (int gx = 0; gx < size; gx++) {
+                    int wx = startX + gx * step;
+                    int rx = Math.floorDiv(wx, REGION_SIZE);
+                    if (rx != lastRx || rz != lastRz) {
+                        lastRx = rx;
+                        lastRz = rz;
+                        cur = lru.get(mapKey(layerKey, rx, rz));
+                    }
+                    int idx = rowOff + gx;
+                    if (cur == null || cur.bmp.isRecycled()) {
+                        outArgb[idx] = 0;
+                        outHeight[idx] = HEIGHT_EMPTY;
+                        continue;
+                    }
+                    int lx = wx - (rx << REGION_SHIFT);
+                    short hv = cur.heights[(lz << REGION_SHIFT) + lx];
+                    outHeight[idx] = hv;
+                    if (hv == HEIGHT_EMPTY) {
+                        outArgb[idx] = 0;
+                    } else {
+                        outArgb[idx] = cur.bmp.getPixel(lx, lz);
+                        any = true;
+                    }
+                }
+            }
+        }
+        return any;
     }
 
     /**
@@ -299,13 +384,16 @@ public final class FreedomWorldMapStore {
                     if (changed) {
                         reg.bmp.setPixels(stampScratch, 0, w, lx0, lz0, w, h);
                         reg.dirty = true;
+                        reg.dirtyVersion++;
                         anyChanged = true;
                         Set<Long> set = diskIndex.get(layerKey);
                         if (set == null) {
                             set = new HashSet<>();
                             diskIndex.put(layerKey, set);
                         }
-                        set.add(packCoords(rx, rz));
+                        if (set.add(packCoords(rx, rz))) {
+                            recountLayerLocked(layerKey);
+                        }
                     }
                 }
             }
@@ -414,6 +502,7 @@ public final class FreedomWorldMapStore {
             }
             evictIfNeededLocked();
             lru.put(k, loaded);
+            recountLayerLocked(layerKey);
             return loaded;
         }
     }
@@ -425,11 +514,13 @@ public final class FreedomWorldMapStore {
             Region victim = it.next().getValue();
             it.remove();
             if (victim.dirty && !victim.bmp.isRecycled()) {
-                final byte[] snapshot = encodeRegion(victim);
-                final File target = new File(layerDirLocked(victim.layerKey), "r." + victim.rx + "." + victim.rz + ".bin");
-                if (snapshot != null) {
+                final RawRegionSnapshot snap = captureRawSnapshotLocked(victim);
+                if (snap != null) {
                     ioExec.execute(new Runnable() {
-                        @Override public void run() { writeAtomic(target, snapshot); }
+                        @Override public void run() {
+                            byte[] encoded = compressSnapshot(snap);
+                            if (encoded != null) writeAtomic(snap.dst, encoded);
+                        }
                     });
                 }
             }
@@ -438,49 +529,59 @@ public final class FreedomWorldMapStore {
     }
 
     public void flushDirtyAsync() {
-        final List<Map.Entry<File, byte[]>> pending = new ArrayList<>();
+        final List<RawRegionSnapshot> pending = new ArrayList<>();
         synchronized (lock) {
             for (Region r : lru.values()) {
                 if (!r.dirty || r.bmp.isRecycled()) continue;
-                byte[] encoded = encodeRegion(r);
-                if (encoded != null) {
-                    File dst = new File(layerDirLocked(r.layerKey), "r." + r.rx + "." + r.rz + ".bin");
-                    pending.add(new java.util.AbstractMap.SimpleEntry<>(dst, encoded));
-                    r.dirty = false;
-                }
+                RawRegionSnapshot snap = captureRawSnapshotLocked(r);
+                if (snap != null) pending.add(snap);
             }
         }
         if (pending.isEmpty()) return;
         ioExec.execute(new Runnable() {
             @Override public void run() {
-                for (Map.Entry<File, byte[]> e : pending) {
-                    writeAtomic(e.getKey(), e.getValue());
+                for (RawRegionSnapshot snap : pending) {
+                    byte[] encoded = compressSnapshot(snap);
+                    if (encoded != null && writeAtomic(snap.dst, encoded)) {
+                        synchronized (lock) {
+                            if (snap.regionRef.dirtyVersion == snap.version) {
+                                snap.regionRef.dirty = false;
+                            }
+                        }
+                    }
                 }
             }
         });
     }
 
     private void flushDirtyLocked(boolean sync) {
-        List<Map.Entry<File, byte[]>> pending = new ArrayList<>();
+        final List<RawRegionSnapshot> pending = new ArrayList<>();
         for (Region r : lru.values()) {
             if (!r.dirty || r.bmp.isRecycled()) continue;
-            byte[] encoded = encodeRegion(r);
-            if (encoded != null) {
-                File dst = new File(layerDirLocked(r.layerKey), "r." + r.rx + "." + r.rz + ".bin");
-                pending.add(new java.util.AbstractMap.SimpleEntry<>(dst, encoded));
-                r.dirty = false;
-            }
+            RawRegionSnapshot snap = captureRawSnapshotLocked(r);
+            if (snap != null) pending.add(snap);
         }
         if (pending.isEmpty()) return;
         if (sync) {
-            for (Map.Entry<File, byte[]> e : pending) {
-                writeAtomic(e.getKey(), e.getValue());
+            for (RawRegionSnapshot snap : pending) {
+                byte[] encoded = compressSnapshot(snap);
+                if (encoded != null && writeAtomic(snap.dst, encoded) && snap.regionRef.dirtyVersion == snap.version) {
+                    snap.regionRef.dirty = false;
+                }
             }
         } else {
-            final List<Map.Entry<File, byte[]>> copy = pending;
             ioExec.execute(new Runnable() {
                 @Override public void run() {
-                    for (Map.Entry<File, byte[]> e : copy) writeAtomic(e.getKey(), e.getValue());
+                    for (RawRegionSnapshot snap : pending) {
+                        byte[] encoded = compressSnapshot(snap);
+                        if (encoded != null && writeAtomic(snap.dst, encoded)) {
+                            synchronized (lock) {
+                                if (snap.regionRef.dirtyVersion == snap.version) {
+                                    snap.regionRef.dirty = false;
+                                }
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -494,16 +595,30 @@ public final class FreedomWorldMapStore {
             }
             lru.clear();
         }
-        try { ioExec.shutdown(); } catch (Throwable ignored) {}
+        try {
+            ioExec.shutdown();
+            ioExec.awaitTermination(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
     }
 
-    private static byte[] encodeRegion(Region r) {
+    private RawRegionSnapshot captureRawSnapshotLocked(Region r) {
         try {
             int[] pixels = new int[REGION_LEN];
             r.bmp.getPixels(pixels, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
+            short[] heights = java.util.Arrays.copyOf(r.heights, r.heights.length);
+            File dst = new File(layerDirLocked(r.layerKey), "r." + r.rx + "." + r.rz + ".bin");
+            return new RawRegionSnapshot(r, r.layerKey, r.rx, r.rz, r.dirtyVersion, pixels, heights, dst);
+        } catch (Throwable t) {
+            Log.w(TAG, "captureRawSnapshot failed: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static byte[] compressSnapshot(RawRegionSnapshot snap) {
+        try {
             ByteBuffer raw = ByteBuffer.allocate(RAW_BYTES_LEN).order(ByteOrder.BIG_ENDIAN);
-            for (int px : pixels) raw.putInt(px);
-            for (short h : r.heights) raw.putShort(h);
+            for (int px : snap.pixels) raw.putInt(px);
+            for (short h : snap.heights) raw.putShort(h);
             byte[] rawBytes = raw.array();
             Deflater def = new Deflater(Deflater.BEST_SPEED);
             def.setInput(rawBytes);
@@ -520,14 +635,14 @@ public final class FreedomWorldMapStore {
             DataOutputStream dos = new DataOutputStream(out);
             dos.writeInt(FILE_MAGIC);
             dos.writeByte(FILE_VERSION);
-            dos.writeInt(r.rx);
-            dos.writeInt(r.rz);
+            dos.writeInt(snap.rx);
+            dos.writeInt(snap.rz);
             dos.writeInt(deflated.length);
             dos.write(deflated);
             dos.flush();
             return out.toByteArray();
         } catch (Throwable t) {
-            Log.w(TAG, "encodeRegion failed: " + t.getMessage());
+            Log.w(TAG, "compressSnapshot failed: " + t.getMessage());
             return null;
         }
     }
@@ -571,7 +686,7 @@ public final class FreedomWorldMapStore {
         }
     }
 
-    private static void writeAtomic(File dst, byte[] bytes) {
+    private static boolean writeAtomic(File dst, byte[] bytes) {
         try {
             File parent = dst.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
@@ -580,9 +695,17 @@ public final class FreedomWorldMapStore {
                 bos.write(bytes);
                 bos.flush();
             }
-            tmp.renameTo(dst);
+            if (!tmp.renameTo(dst)) {
+                try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(dst), 16384)) {
+                    bos.write(bytes);
+                    bos.flush();
+                }
+                tmp.delete();
+            }
+            return true;
         } catch (Throwable t) {
             Log.w(TAG, "writeAtomic failed: " + t.getMessage());
+            return false;
         }
     }
 

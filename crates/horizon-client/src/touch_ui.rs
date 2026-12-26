@@ -3925,7 +3925,11 @@ impl TouchUi {
                     ui.rounded(rx + 3.5, rcy + 3.5, 7.0, 7.0, 3.5, accent_hi);
                 }
                 let title = if preset.is_default {
-                    format!("{} (Protected Default)", preset.name)
+                    if preset.name.to_ascii_lowercase().contains("default") {
+                        preset.name.clone()
+                    } else {
+                        format!("{} (Default)", preset.name)
+                    }
                 } else {
                     preset.name.clone()
                 };

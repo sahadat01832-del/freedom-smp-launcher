@@ -210,11 +210,9 @@ public final class FreedomFloatingMenu {
                         "New Trade Offer (" + incomingCount + ")! Open Freedom SMP -> Shop -> Trade",
                         Toast.LENGTH_LONG).show();
                 if (orbBgDrawable != null) orbBgDrawable.setStroke(dp(3), COL_CYAN);
-                if (muteDotView != null) {
-                    muteDotView.setVisibility(View.VISIBLE);
-                }
             }
             lastIncomingTradeCount = incomingCount;
+            updateOrbAlertDot();
             if (tabShopBtn != null) {
                 tabShopBtn.setText(incomingCount > 0 ? ("🛒 Shop (" + incomingCount + ")") : "🛒 Shop");
             }
@@ -227,6 +225,7 @@ public final class FreedomFloatingMenu {
                 if (orbBgDrawable != null) orbBgDrawable.setStroke(dp(3), COL_GOLD);
             }
             lastIncomingTpaCount = incomingCount;
+            updateOrbAlertDot();
             if (tabPlayBtn != null) {
                 tabPlayBtn.setText(incomingCount > 0 ? ("🏠 Play (" + incomingCount + ")") : "🏠 Play");
             }
@@ -311,6 +310,7 @@ public final class FreedomFloatingMenu {
     private FrameLayout orbContainer;
     private ImageView orbIconView;
     private View muteDotView;
+    private View alertDotView;
     private GradientDrawable orbBgDrawable;
 
     // Expandable 4-Tab Panel sub-window (added only while open)
@@ -424,6 +424,8 @@ public final class FreedomFloatingMenu {
         if (!this.currentUsername.isEmpty()) {
             this.mapOverlay.setUsername(this.currentUsername);
         }
+        String initServerKey = resolveCurrentServerKey();
+        this.mapOverlay.setServerKey(initServerKey);
     }
 
     public static boolean isOrbEnabledPref(Context ctx) {
@@ -676,7 +678,7 @@ public final class FreedomFloatingMenu {
                             PixelFormat.TRANSLUCENT);
                     orbParams.gravity = Gravity.TOP | Gravity.START;
                     orbParams.x = Math.max(dp(8), dm.widthPixels - dp(58));
-                    orbParams.y = dp(52);
+                    orbParams.y = Math.max(dp(96), Math.min(dm.heightPixels - dp(120), dm.heightPixels / 3));
                 }
                 orbParams.token = token;
                 if (!orbAttached) {
@@ -824,6 +826,7 @@ public final class FreedomFloatingMenu {
             hardDetachPanelWindow();
             hardDetachOrbWindow();
         }
+        hideRestoreCornerPill();
         if (mapOverlay != null) mapOverlay.onPause();
     }
 
@@ -831,7 +834,9 @@ public final class FreedomFloatingMenu {
         paused = false;
         orbHiddenUntilResume = false;
         ensureAttached();
-        if (orbContainer != null && isOrbEnabledPref(activity)) {
+        if (masterHudHidden) {
+            showRestoreCornerPill();
+        } else if (orbContainer != null && isOrbEnabledPref(activity)) {
             wakeOrb();
         }
         if (voice != null && inMultiplayerSession && hasMicPermission()) {
@@ -907,6 +912,16 @@ public final class FreedomFloatingMenu {
         }
     }
 
+    private String resolveCurrentServerKey() {
+        try {
+            String addr = android.system.Os.getenv("FREEDOM_REMOTE_SERVER_ADDR");
+            if (addr != null && !addr.trim().isEmpty()) {
+                return FreedomWorldMapStore.sanitizeServerKey(addr);
+            }
+        } catch (Throwable ignored) {}
+        return "freedom_smp";
+    }
+
     public void onServerJoined(final String username) {
         inMultiplayerSession = true;
         voiceAuthReceivedThisSession = false;
@@ -915,7 +930,10 @@ public final class FreedomFloatingMenu {
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
-            if (mapOverlay != null) mapOverlay.setUsername(username);
+            if (mapOverlay != null) {
+                mapOverlay.setUsername(username);
+                mapOverlay.setServerKey(resolveCurrentServerKey());
+            }
         }
         // Automatically request microphone permission on server join if not yet granted
         if (!hasMicPermission() && !micPermRequested) {
@@ -991,7 +1009,10 @@ public final class FreedomFloatingMenu {
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
-            if (mapOverlay != null) mapOverlay.setUsername(username);
+            if (mapOverlay != null) {
+                mapOverlay.setUsername(username);
+                mapOverlay.setServerKey(resolveCurrentServerKey());
+            }
         }
         if (!hasMicPermission()) {
             micPermRequested = true;
@@ -1272,6 +1293,20 @@ public final class FreedomFloatingMenu {
         dotLp.rightMargin = dp(2);
         orbContainer.addView(muteDotView, dotLp);
 
+        // Cyan/Gold badge dot for incoming Trade / TPA requests (separate from mic mute)
+        alertDotView = new View(activity);
+        GradientDrawable alertBg = new GradientDrawable();
+        alertBg.setShape(GradientDrawable.OVAL);
+        alertBg.setColor(COL_CYAN);
+        alertBg.setStroke(dp(1), 0xFF070B14);
+        alertDotView.setBackground(alertBg);
+        alertDotView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams alertLp = new FrameLayout.LayoutParams(dp(10), dp(10));
+        alertLp.gravity = Gravity.BOTTOM | Gravity.START;
+        alertLp.bottomMargin = dp(2);
+        alertLp.leftMargin = dp(2);
+        orbContainer.addView(alertDotView, alertLp);
+
         orbContainer.setOnTouchListener(new View.OnTouchListener() {
             private float downRawX, downRawY;
             private int startX, startY;
@@ -1417,7 +1452,7 @@ public final class FreedomFloatingMenu {
         tabPlayBtn = makeTabButton("🏠 Play", 0);
         tabShopBtn = makeTabButton("🛒 Shop", 1);
         tabVoiceBtn = makeTabButton("🎙️ Voice", 2);
-        tabSkinsBtn = makeTabButton("🗺️ Skins", 3);
+        tabSkinsBtn = makeTabButton("✨ Skins", 3);
         tabGfxBtn = makeTabButton("⚡ Boost", 4);
         tabList.addView(tabPlayBtn, fullLp(3));
         tabList.addView(tabShopBtn, fullLp(3));
@@ -1499,7 +1534,9 @@ public final class FreedomFloatingMenu {
         footerStatusView = new TextView(activity);
         footerStatusView.setText("Freedom SMP  •  Ready");
         footerStatusView.setTextColor(COL_CYAN);
-        footerStatusView.setTextSize(11f);
+        footerStatusView.setTextSize(10.5f);
+        footerStatusView.setSingleLine(true);
+        footerStatusView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         footerStatusView.setTypeface(Typeface.MONOSPACE);
         headerStatusView = footerStatusView;
         bottomBar.addView(footerStatusView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1737,6 +1774,12 @@ public final class FreedomFloatingMenu {
             } catch (Throwable ignored) {}
         }
         panelAttached = false;
+    }
+
+    private void updateOrbAlertDot() {
+        if (alertDotView == null) return;
+        boolean hasAlert = lastIncomingTradeCount > 0 || lastIncomingTpaCount > 0;
+        alertDotView.setVisibility(hasAlert ? View.VISIBLE : View.GONE);
     }
 
     private void updateOrbStatus(NativeVoiceEngine.EngineState st) {
@@ -2033,6 +2076,7 @@ public final class FreedomFloatingMenu {
         modeBar.addView(makePillBtn("🌍 3D Prox", proxActive ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 micMuted = false;
+                prefs.setTeamMode(2);
                 if (!audioRunning && hasMicPermission()) startAudioLoops();
                 runVoiceTask(new Runnable() {
                     @Override public void run() {
@@ -2051,6 +2095,7 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 micMuted = false;
+                prefs.setTeamMode(1);
                 if (!audioRunning && hasMicPermission()) startAudioLoops();
                 runVoiceTask(new Runnable() {
                     @Override public void run() {

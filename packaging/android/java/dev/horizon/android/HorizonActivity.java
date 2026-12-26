@@ -52,6 +52,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native int nativeCopyMinimapSnapshot(int[] outArgb, short[] outHeight, long[] outMeta);
     private native void nativeSetVisualPolish(int flags);
     private native void nativeSetNameplateHud(boolean enabled);
+    private native boolean nativeReloadLocalAppearance(String gameHome);
+    private native boolean nativeRegisterRemoteSkin(String username, byte[] pngBytes, boolean slim);
     private native void nativeSendQuickCommand(String cmd);
     private static native boolean nativeReadMapSnapshot(long[] out);
     private native void nativeOnThermalStatus(int status);
@@ -268,6 +270,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             }
         } catch (Throwable ignored) {}
         configureFullscreenWindowBeforeCreate();
+        sActiveInstance = this;
         loadGame();
         super.onCreate(savedInstanceState);
         attachFullscreenInsetsListener();
@@ -540,6 +543,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        if (sActiveInstance == this) sActiveInstance = null;
         org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
         if (freedomMenu != null) freedomMenu.onDestroy();
         super.onDestroy();
@@ -1303,15 +1307,46 @@ public final class HorizonActivity extends android.app.NativeActivity {
         }
     }
 
+    private static volatile HorizonActivity sActiveInstance;
+
+    public static boolean reloadLocalAppearance(android.content.Context ctx) {
+        HorizonActivity inst = sActiveInstance;
+        if (inst == null || ctx == null) return false;
+        try {
+            return inst.nativeReloadLocalAppearance(ctx.getFilesDir().getAbsolutePath());
+        } catch (Throwable t) {
+            android.util.Log.w("HorizonActivity", "reloadLocalAppearance failed", t);
+            return false;
+        }
+    }
+
+    public static boolean registerRemoteSkin(String username, byte[] pngBytes, boolean slim) {
+        HorizonActivity inst = sActiveInstance;
+        if (inst == null || username == null || pngBytes == null || pngBytes.length == 0) return false;
+        try {
+            return inst.nativeRegisterRemoteSkin(username, pngBytes, slim);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static void installApk(android.content.Context context, String apkFilePath) {
         if (context == null || apkFilePath == null || apkFilePath.trim().isEmpty()) return;
         final java.io.File file = new java.io.File(apkFilePath);
         if (!file.exists() || !file.isFile() || file.length() <= 0L) return;
 
         final android.content.Context appCtx = context.getApplicationContext();
+        // Verify APK package name and signing cert match our official release signer
+        // before opening a PackageInstaller session.
+        if (!verifyApkMatchesReleaseSigner(appCtx, apkFilePath)) {
+            showInstallerToast(appCtx, "Update blocked: APK signature verification failed.");
+            try { file.delete(); } catch (Throwable ignored) {}
+            return;
+        }
         try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
                     && !appCtx.getPackageManager().canRequestPackageInstalls()) {
+                showInstallerToast(appCtx, "Allow 'Install unknown apps' to finish updating.");
                 android.content.Intent permIntent = new android.content.Intent(
                         android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         android.net.Uri.parse("package:" + appCtx.getPackageName()));
@@ -1362,6 +1397,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     session = null;
                 } catch (Throwable error) {
                     android.util.Log.e("HorizonActivity", "PackageInstaller session failed", error);
+                    showInstallerToast(appCtx, "Update install failed: " + error.getMessage());
                     if (session != null) {
                         try { session.abandon(); } catch (Throwable ignored) {}
                         try { session.close(); } catch (Throwable ignored) {}
@@ -1376,6 +1412,52 @@ public final class HorizonActivity extends android.app.NativeActivity {
             t.start();
         } else {
             commitTask.run();
+        }
+    }
+
+    private static void showInstallerToast(final android.content.Context ctx, final String msg) {
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                try {
+                    android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show();
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean verifyApkMatchesReleaseSigner(android.content.Context ctx, String apkPath) {
+        try {
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            int flags = android.os.Build.VERSION.SDK_INT >= 28
+                    ? android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+                    : android.content.pm.PackageManager.GET_SIGNATURES;
+            android.content.pm.PackageInfo info = pm.getPackageArchiveInfo(apkPath, flags);
+            if (info == null || !ctx.getPackageName().equals(info.packageName)) {
+                android.util.Log.e("HorizonActivity", "APK package mismatch or unreadable archive");
+                return false;
+            }
+            android.content.pm.Signature[] sigs = null;
+            if (android.os.Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
+                sigs = info.signingInfo.hasMultipleSigners()
+                        ? info.signingInfo.getApkContentsSigners()
+                        : info.signingInfo.getSigningCertificateHistory();
+            } else {
+                sigs = info.signatures;
+            }
+            if (sigs == null || sigs.length == 0) {
+                return false;
+            }
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(sigs[0].toByteArray());
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b & 0xff));
+            }
+            return RELEASE_SIGNER.equals(hex.toString());
+        } catch (Throwable t) {
+            android.util.Log.e("HorizonActivity", "APK signature check failed", t);
+            return false;
         }
     }
 }

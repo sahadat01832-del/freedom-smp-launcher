@@ -1612,9 +1612,9 @@ impl Launcher {
                 // Primary Play Split Button integrated inside the top-right of the Hero Banner Card
                 let is_launching = self.launching || self.session_worker.is_some();
                 let split_total_w = if compact {
-                    (content_w * 0.48).clamp(176.0, 240.0)
+                    (content_w * 0.54).clamp(214.0, 272.0)
                 } else {
-                    (content_w * 0.44).clamp(248.0, 316.0)
+                    (content_w * 0.48).clamp(278.0, 340.0)
                 };
                 let split_x = content_x + content_w - split_total_w - 16.0;
                 let split_y = card_y + 14.0;

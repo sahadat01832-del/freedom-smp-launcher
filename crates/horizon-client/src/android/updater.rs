@@ -9,12 +9,13 @@ use std::{
 };
 
 /// Fallback when the app version env var is not set (unit tests, desktop).
-pub const CURRENT_VERSION: &str = "1.5.0";
+pub const CURRENT_VERSION: &str = "1.8.0";
 pub const REPO: &str = "sahadat01832-del/freedom-smp-config";
+pub const DEFAULT_CONFIG_FEED_URL: &str =
+    "https://sahadat01832-del.github.io/freedom-smp-config/config.json";
 
 /// The installed app's version name, set from BuildConfig.VERSION_NAME by the
-/// Android activity. The hardcoded 1.1.6 here made every newer APK (1.2.1)
-/// compare against release v1.1.8 and show an update banner on every launch.
+/// Android activity.
 pub fn current_version() -> String {
     std::env::var("FREEDOM_APP_VERSION")
         .ok()
@@ -32,6 +33,7 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_name: String,
     pub size_bytes: u64,
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,15 +74,30 @@ pub fn dismiss() {
     set_status(UpdateStatus::Dismissed);
 }
 
-/// Parses version string into numeric tuple (major, minor, patch, prerelease).
-pub fn parse_version(raw: &str) -> (u32, u32, u32, u32) {
-    let clean = raw.trim().trim_start_matches('v').trim_start_matches('V');
-    let mut parts = clean.split(&['.', '-', '+'][..]);
+/// Parses version string into SemVer-ordered tuple `(major, minor, patch, is_release, pre_build)`.
+/// Full releases rank strictly above prereleases of the same `major.minor.patch` (`1.8.0 > 1.8.0-dev.1`).
+pub fn parse_version(raw: &str) -> (u32, u32, u32, u8, u32) {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let without_meta = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match without_meta.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_meta, None),
+    };
+    let mut parts = core.split('.');
     let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let build = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch, build)
+    match pre {
+        None => (major, minor, patch, 1, 0),
+        Some(p) => {
+            let num = p
+                .split('.')
+                .rev()
+                .find_map(|tok| tok.parse::<u32>().ok())
+                .unwrap_or(0);
+            (major, minor, patch, 0, num)
+        }
+    }
 }
 
 /// Returns true if `remote` is strictly higher than `current`.
@@ -88,16 +105,94 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
     parse_version(remote) > parse_version(current)
 }
 
-/// Fetches the latest release from the repository and parses release metadata.
+fn require_https(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") {
+        Ok(trimmed.to_owned())
+    } else {
+        Err("Refusing non-HTTPS update URL".to_owned())
+    }
+}
+
+fn normalize_sha256(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().to_ascii_lowercase();
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+fn parse_config_feed(val: &Value, current: &str) -> Option<ReleaseInfo> {
+    let version = val["latest_version_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    if version.is_empty() || !is_newer_version(&version, current) {
+        return None;
+    }
+    let url = val["direct_apk_url"]
+        .as_str()
+        .or_else(|| val["apk_download_url"].as_str())
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.to_ascii_lowercase().contains(".apk"))
+        .map(str::to_owned);
+    let sha256 = normalize_sha256(val["apk_sha256"].as_str());
+    let changelog = val["update_changelog"]
+        .as_str()
+        .unwrap_or("New Freedom SMP release with improvements and fixes.")
+        .trim()
+        .to_owned();
+    let tag_name = format!("v{version}");
+    let asset_name = url
+        .as_deref()
+        .and_then(|u| u.rsplit('/').next())
+        .filter(|n| n.ends_with(".apk"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("Freedom-SMP-Launcher-{tag_name}-arm64-v8a-release.apk"));
+    Some(ReleaseInfo {
+        version: version.clone(),
+        tag_name,
+        title: format!("Freedom SMP v{version}"),
+        changelog,
+        download_url: url,
+        asset_name,
+        size_bytes: val["apk_size_bytes"].as_u64().unwrap_or(0),
+        sha256,
+    })
+}
+
+/// Fetches the latest release preferring the static GitHub Pages `config.json`
+/// (zero API rate limits / HTTP 403), with GitHub Releases API as fallback.
 pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
-    let repo = std::env::var("FREEDOM_GITHUB_UPDATE_REPO").ok().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| REPO.to_string());
+    let current = current_version();
+    let config_url = std::env::var("FREEDOM_CONFIG_URL")
+        .ok()
+        .filter(|r| r.trim().starts_with("https://"))
+        .unwrap_or_else(|| DEFAULT_CONFIG_FEED_URL.to_string());
+
+    if let Ok(resp) = ureq::get(&config_url)
+        .set("User-Agent", &format!("FreedomSMP-Android/{current}"))
+        .set("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+    {
+        if let Ok(val) = resp.into_json::<Value>() {
+            if val.get("latest_version_name").and_then(Value::as_str).is_some() {
+                return Ok(parse_config_feed(&val, &current));
+            }
+        }
+    }
+
+    let repo = std::env::var("FREEDOM_GITHUB_UPDATE_REPO")
+        .ok()
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| REPO.to_string());
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let resp = ureq::get(&url)
-        .set("User-Agent", &format!("Freedom SMP-Android/{}", current_version()))
+        .set("User-Agent", &format!("FreedomSMP-Android/{current}"))
         .set("Accept", "application/vnd.github.v3+json")
         .timeout(std::time::Duration::from_secs(12))
         .call()
-        .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
+        .map_err(|e| format!("Could not reach update feed: {e}"))?;
 
     let val: Value = resp
         .into_json()
@@ -111,22 +206,29 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
         .trim()
         .to_owned();
 
-    let remote_ver = tag.trim_start_matches('v').trim_start_matches('V');
-    if !is_newer_version(remote_ver, &current_version()) {
+    let remote_ver = tag.trim_start_matches(['v', 'V']);
+    if !is_newer_version(remote_ver, &current) {
         return Ok(None);
     }
 
     let mut download_url = None;
     let mut asset_name = format!("freedom-smp-{tag}.apk");
     let mut size_bytes = 0u64;
+    let mut sha256 = None;
 
     if let Some(assets) = val["assets"].as_array() {
         for asset in assets {
             let a_name = asset["name"].as_str().unwrap_or("");
             if a_name.ends_with(".apk") {
                 asset_name = a_name.to_owned();
-                download_url = asset["browser_download_url"].as_str().map(str::to_owned);
+                download_url = asset["browser_download_url"]
+                    .as_str()
+                    .filter(|u| u.starts_with("https://"))
+                    .map(str::to_owned);
                 size_bytes = asset["size"].as_u64().unwrap_or(0);
+                if let Some(digest) = asset["digest"].as_str() {
+                    sha256 = normalize_sha256(digest.strip_prefix("sha256:").or(Some(digest)));
+                }
                 break;
             }
         }
@@ -140,6 +242,7 @@ pub fn check_for_update() -> Result<Option<ReleaseInfo>, String> {
         download_url,
         asset_name,
         size_bytes,
+        sha256,
     }))
 }
 
@@ -192,6 +295,7 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
         .name("UpdateDownloader".into())
         .spawn(move || {
             let res = (|| -> Result<PathBuf, String> {
+                let https_url = require_https(&url)?;
                 let updates_dir = home.join("updates");
                 std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
                 // Reject path traversal or absolute paths in release asset_name.
@@ -201,10 +305,12 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
                     .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('\\'))
                     .ok_or_else(|| "Invalid update asset filename".to_owned())?;
                 let apk_path = updates_dir.join(safe_name);
+                let part_path = updates_dir.join(format!("{safe_name}.part"));
+                let _ = std::fs::remove_file(&part_path);
 
-                let resp = ureq::get(&url)
-                    .set("User-Agent", &format!("Freedom SMP-Android/{}", current_version()))
-                    .timeout(std::time::Duration::from_secs(60))
+                let resp = ureq::get(&https_url)
+                    .set("User-Agent", &format!("FreedomSMP-Android/{}", current_version()))
+                    .timeout(std::time::Duration::from_secs(90))
                     .call()
                     .map_err(|e| format!("Failed to download update: {e}"))?;
 
@@ -214,21 +320,33 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
                     .unwrap_or(info.size_bytes);
 
                 let mut reader = resp.into_reader();
-                let mut file = std::fs::File::create(&apk_path).map_err(|e| e.to_string())?;
+                let mut file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
                 let mut buffer = [0u8; 65536];
                 let mut downloaded = 0u64;
+                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
 
                 loop {
+                    use sha2::Digest;
                     use std::io::{Read, Write};
                     let n = reader
                         .read(&mut buffer)
-                        .map_err(|e| format!("Download error: {e}"))?;
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(&part_path);
+                            format!("Download error: {e}")
+                        })?;
                     if n == 0 {
                         break;
                     }
-                    file.write_all(&buffer[..n])
-                        .map_err(|e| format!("Disk write error: {e}"))?;
                     downloaded += n as u64;
+                    if downloaded > 256 * 1024 * 1024 {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("Update APK exceeds 256 MiB safety cap".to_owned());
+                    }
+                    hasher.update(&buffer[..n]);
+                    file.write_all(&buffer[..n]).map_err(|e| {
+                        let _ = std::fs::remove_file(&part_path);
+                        format!("Disk write error: {e}")
+                    })?;
 
                     let progress = if total_len > 0 {
                         (downloaded as f32 / total_len as f32).clamp(0.0, 1.0)
@@ -242,6 +360,24 @@ pub fn download_and_install_in_background(info: ReleaseInfo, home: PathBuf) {
                     });
                 }
                 file.sync_all().map_err(|e| e.to_string())?;
+                drop(file);
+                if downloaded == 0 || (total_len > 0 && downloaded != total_len) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err("Incomplete APK download; please retry.".to_owned());
+                }
+                if let Some(expected) = info.sha256.as_deref() {
+                    use sha2::Digest;
+                    let digest = hasher.finalize();
+                    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("Update APK SHA-256 verification failed.".to_owned());
+                    }
+                }
+                std::fs::rename(&part_path, &apk_path).map_err(|e| {
+                    let _ = std::fs::remove_file(&part_path);
+                    format!("Failed to finalize update file: {e}")
+                })?;
                 Ok(apk_path)
             })();
 
@@ -296,14 +432,18 @@ mod tests {
 
     #[test]
     fn version_parsing_and_comparison() {
-        assert_eq!(parse_version("1.0.0"), (1, 0, 0, 0));
-        assert_eq!(parse_version("v1.0.1"), (1, 0, 1, 0));
-        assert_eq!(parse_version("1.2.3-dev.4"), (1, 2, 3, 4));
+        assert_eq!(parse_version("1.0.0"), (1, 0, 0, 1, 0));
+        assert_eq!(parse_version("v1.0.1"), (1, 0, 1, 1, 0));
+        assert_eq!(parse_version("1.2.3-dev.4"), (1, 2, 3, 0, 4));
 
         assert!(is_newer_version("1.0.1", "1.0.0"));
         assert!(is_newer_version("v1.1.0", "1.0.0"));
         assert!(is_newer_version("2.0.0", "1.9.9"));
+        assert!(is_newer_version("1.8.0", "1.8.0-dev.9"));
+        assert!(!is_newer_version("1.8.0-dev.1", "1.8.0"));
         assert!(!is_newer_version("1.0.0", "1.0.0"));
         assert!(!is_newer_version("0.9.9", "1.0.0"));
+        assert!(require_https("http://example.com/a.apk").is_err());
+        assert!(require_https("https://example.com/a.apk").is_ok());
     }
 }

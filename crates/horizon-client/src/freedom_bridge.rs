@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(27)
+        .unwrap_or(28)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -330,7 +330,7 @@ pub fn target_budget_v2() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_TARGET_BUDGET_V2", true))
 }
 
-/// `FREEDOM_FRAME_GOVERNOR` (default OFF in v1.7.0 — 100% manual graphics control).
+/// `FREEDOM_FRAME_GOVERNOR` (default OFF — 100% manual graphics control).
 pub fn frame_governor_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_FRAME_GOVERNOR", false))
@@ -388,6 +388,10 @@ pub fn note_ui_stall_ms(elapsed_ms: i64) {
 
 pub fn take_ui_stall_ms() -> i64 {
     UI_STALL_MS.swap(0, Ordering::AcqRel)
+}
+
+pub fn peek_ui_stall_ms() -> i64 {
+    UI_STALL_MS.load(Ordering::Relaxed)
 }
 
 pub fn low_ram_budget_active() -> bool {
@@ -1588,7 +1592,7 @@ mod tests {
         for key in ["UI=", "TGT=", "PKT=", "GRD=", "RTH=", "GOV=", "PIPE="] {
             assert!(summary.contains(key), "missing {key} in {summary}");
         }
-        assert!(summary.contains("GOV=0"), "frame governor must default OFF in v1.7.0: {summary}");
+        assert!(summary.contains("GOV=0"), "frame governor must default OFF: {summary}");
     }
 
     #[test]

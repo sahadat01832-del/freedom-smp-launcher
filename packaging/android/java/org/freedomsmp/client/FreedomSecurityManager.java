@@ -656,8 +656,8 @@ public final class FreedomSecurityManager {
             String path = qIdx >= 0 ? pathAndQuery.substring(0, qIdx) : pathAndQuery;
             String query = qIdx >= 0 ? pathAndQuery.substring(qIdx + 1) : "";
             FreedomSecurityUdpClient.ApiResponse res = FreedomSecurityUdpClient.apiProxy(
-                    udp.host, udp.port, "GET", path, query, "", DEFAULT_HANDSHAKE_SECRET);
-            if (res != null && res.status >= 200 && res.status < 300) {
+                    udp.host, udp.port, "GET", path, query, "", DEFAULT_HANDSHAKE_SECRET, timeoutMs);
+            if (res != null && res.status >= 200 && res.status < 500) {
                 return res.body;
             }
             return null;
@@ -668,8 +668,9 @@ public final class FreedomSecurityManager {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
-            if (conn.getResponseCode() >= 200 && conn.getResponseCode() < 300) {
-                return readHttpBounded(conn, false, 262_144);
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 500) {
+                return readHttpBounded(conn, code >= 400, 262_144);
             }
         } catch (Throwable ignored) {
         } finally {
@@ -690,7 +691,7 @@ public final class FreedomSecurityManager {
         FreedomSecurityUdpClient.UdpEndpoint udp = FreedomSecurityUdpClient.parseUdpUrl(base);
         if (udp != null) {
             FreedomSecurityUdpClient.ApiResponse res = FreedomSecurityUdpClient.apiProxy(
-                    udp.host, udp.port, "POST", path, "", bodyStr, DEFAULT_HANDSHAKE_SECRET);
+                    udp.host, udp.port, "POST", path, "", bodyStr, DEFAULT_HANDSHAKE_SECRET, timeoutMs);
             if (res != null && res.status >= 200 && res.status < 500) {
                 return res.body;
             }

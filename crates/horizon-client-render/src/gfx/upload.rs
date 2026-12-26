@@ -121,6 +121,10 @@ impl Uploads {
     pub fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
         self.belt.finish_and_recall_on_submit(encoder);
     }
+    /// Reclaim completed staging buffers immediately under memory pressure.
+    pub fn recall(&mut self) {
+        self.belt.recall();
+    }
 }
 
 #[cfg(test)]

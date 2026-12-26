@@ -1,7 +1,11 @@
-//! Frontend-independent appearance handoff, schema 1. Read each game launch.
+//! Frontend-independent appearance handoff, schema 1. Reloaded on launch and live via JNI.
 use std::{
+    collections::HashMap,
     path::Path,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 #[derive(Default)]
 pub struct Appearance {
@@ -9,14 +13,88 @@ pub struct Appearance {
     pub cape: Option<Vec<u8>>,
     pub hide_cape: bool,
 }
+#[derive(Clone)]
+pub struct RemoteSkin {
+    pub rgba: Vec<u8>,
+    pub slim: bool,
+    pub revision: u64,
+}
 static CURRENT: RwLock<Option<Arc<Appearance>>> = RwLock::new(None);
+static LOCAL_GEN: AtomicU64 = AtomicU64::new(0);
+static REMOTE_GEN: AtomicU64 = AtomicU64::new(0);
+static REMOTE_SKINS: RwLock<Option<HashMap<String, Arc<RemoteSkin>>>> = RwLock::new(None);
+const MAX_REMOTE_SKINS: usize = 64;
 pub fn current() -> Option<Arc<Appearance>> {
     CURRENT.read().ok()?.clone()
+}
+pub fn local_generation() -> u64 {
+    LOCAL_GEN.load(Ordering::Acquire)
+}
+pub fn remote_generation() -> u64 {
+    REMOTE_GEN.load(Ordering::Acquire)
+}
+pub fn remote_skin(username: &str) -> Option<Arc<RemoteSkin>> {
+    let key = username.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    REMOTE_SKINS
+        .read()
+        .ok()?
+        .as_ref()?
+        .get(&key)
+        .cloned()
+}
+pub fn set_remote_skin(username: &str, png_bytes: &[u8], slim: bool) -> Result<(), String> {
+    let key = username.trim().to_ascii_lowercase();
+    if key.is_empty() || key.len() > 32 {
+        return Err("Invalid username".into());
+    }
+    if png_bytes.is_empty() || png_bytes.len() > 64 * 1024 {
+        return Err("Remote skin exceeds 64 KiB".into());
+    }
+    let reader = png::Decoder::new(std::io::Cursor::new(png_bytes))
+        .read_info()
+        .map_err(|_| "Invalid remote skin PNG")?;
+    let (w, h) = (reader.info().width, reader.info().height);
+    if w != 64 || (h != 32 && h != 64) {
+        return Err("Remote skin must be 64x64 or 64x32".into());
+    }
+    let (dw, dh, rgba) = crate::hud::decode_bytes(png_bytes)
+        .map_err(|_| "Could not decode remote skin PNG")?;
+    let processed = super::process_legacy_skin(dw, dh, &rgba)
+        .ok_or_else(|| "Failed to process remote skin")?;
+    let mut guard = REMOTE_SKINS
+        .write()
+        .map_err(|_| "Remote skin state unavailable")?;
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_REMOTE_SKINS && !map.contains_key(&key) {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    let revision = REMOTE_GEN.fetch_add(1, Ordering::Release).wrapping_add(1);
+    map.insert(
+        key,
+        Arc::new(RemoteSkin {
+            rgba: processed,
+            slim,
+            revision,
+        }),
+    );
+    Ok(())
+}
+pub fn clear_remote_skins() {
+    if let Ok(mut guard) = REMOTE_SKINS.write() {
+        *guard = None;
+        REMOTE_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 pub fn configure(home: &Path) -> Result<(), String> {
     *CURRENT
         .write()
         .map_err(|_| "Appearance state unavailable")? = None;
+    LOCAL_GEN.fetch_add(1, Ordering::Release);
     use std::io::Read;
     let bytes = match std::fs::File::open(home.join("horizon-appearance.json")).and_then(|f| {
         let mut bytes = Vec::new();
@@ -52,6 +130,7 @@ pub fn configure(home: &Path) -> Result<(), String> {
                         cape: None,
                         hide_cape: false,
                     }));
+                    LOCAL_GEN.fetch_add(1, Ordering::Release);
                     return Ok(());
                 }
             }
@@ -110,6 +189,7 @@ pub fn configure(home: &Path) -> Result<(), String> {
         cape,
         hide_cape: value["hide_cape"].as_bool().unwrap_or(false),
     }));
+    LOCAL_GEN.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -160,5 +240,30 @@ mod tests {
         std::fs::write(&handoff, vec![b' '; 65537]).unwrap();
         assert!(configure(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_skins_validate_cache_and_bump_generation() {
+        clear_remote_skins();
+        let g0 = remote_generation();
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 64, 64);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![200; 64 * 64 * 4])
+                .unwrap();
+        }
+        assert!(set_remote_skin("Steve", &bytes, true).is_ok());
+        assert!(remote_generation() > g0);
+        let sk = remote_skin("steve").expect("case-insensitive lookup");
+        assert!(sk.slim);
+        assert_eq!(sk.rgba.len(), 64 * 64 * 4);
+        assert!(set_remote_skin("Alex", b"not-a-png", false).is_err());
+        clear_remote_skins();
+        assert!(remote_skin("steve").is_none());
     }
 }
