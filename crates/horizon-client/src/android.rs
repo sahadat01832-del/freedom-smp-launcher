@@ -478,6 +478,68 @@ pub extern "system" fn freedom_native_send_quick_command(
     }
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeUpdateTitleStatus")]
+pub extern "system" fn freedom_native_update_title_status(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    online: jni::sys::jboolean,
+    ping_ms: jni::sys::jint,
+    players_online: jni::sys::jint,
+    max_players: jni::sys::jint,
+    uptime_secs: jni::sys::jlong,
+    level: jni::sys::jint,
+    skin_name: jni::objects::JString<'_>,
+) {
+    let skin = env
+        .get_string(&skin_name)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    horizon_client::freedom_bridge::update_title_status(
+        horizon_client::freedom_bridge::TitleStatus {
+            online: online != 0,
+            ping_ms,
+            players_online: players_online.max(0),
+            max_players: max_players.max(1),
+            uptime_secs: uptime_secs.max(0) as u64,
+            level: level.max(1),
+            skin_name: skin,
+            has_live_data: true,
+        },
+    );
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeApplyControllerPreset")]
+pub extern "system" fn freedom_native_apply_controller_preset(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    preset_id: jni::sys::jint,
+) {
+    horizon_client::freedom_bridge::queue_controller_preset(preset_id);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeApplyControllerConfig")]
+pub extern "system" fn freedom_native_apply_controller_config(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    json: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&json) {
+        horizon_client::freedom_bridge::queue_controller_config(s.to_string_lossy().as_ref());
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetControllerLayoutJson")]
+pub extern "system" fn freedom_native_get_controller_layout_json<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_bridge::live_controller_layout_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeRequestVoiceCommand")]
 pub extern "system" fn freedom_native_request_voice_command(
     _env: jni::JNIEnv<'_>,
@@ -697,6 +759,29 @@ pub fn freedom_tick_callbacks() {
                 "(Ljava/lang/String;)V",
                 &[jni::objects::JValue::Object(&m)],
             )?;
+            Ok(())
+        });
+    }
+    if let Some(on_title) = horizon_client::freedom_bridge::take_title_screen_changed() {
+        let _ = crate::platform::with_context(|env, activity| {
+            env.call_method(
+                activity,
+                "onTitleScreenChanged",
+                "(Z)V",
+                &[jni::objects::JValue::Bool(u8::from(on_title))],
+            )?;
+            Ok(())
+        });
+    }
+    if horizon_client::freedom_bridge::take_open_controls_manager() {
+        let _ = crate::platform::with_context(|env, activity| {
+            env.call_method(activity, "onOpenControlsManager", "()V", &[])?;
+            Ok(())
+        });
+    }
+    if horizon_client::freedom_bridge::take_open_skin_wardrobe() {
+        let _ = crate::platform::with_context(|env, activity| {
+            env.call_method(activity, "onOpenSkinWardrobe", "()V", &[])?;
             Ok(())
         });
     }

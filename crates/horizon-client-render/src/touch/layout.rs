@@ -2121,6 +2121,297 @@ impl Settings {
         }
         p
     }
+
+    /// Applies one of the 10 Freedom Edition Bedrock+Java controller presets.
+    /// Preset 0 is the exact untouched Default (Original) layout.
+    pub fn apply_freedom_preset(&mut self, preset_id: i32) {
+        let prev_sens = self.sensitivity;
+        let prev_scale = self.button_scale;
+        let prev_vibrate = self.vibrate;
+        let prev_floating = self.floating_menu_pos;
+        let prev_vm = self.virtual_mouse_enabled;
+        let prev_vm_sens = self.virtual_mouse_sensitivity;
+        let prev_ptr_scale = self.virtual_mouse_pointer_scale;
+
+        *self = Self::default_mcpe();
+        self.sensitivity = prev_sens;
+        self.button_scale = prev_scale;
+        self.vibrate = prev_vibrate;
+        self.floating_menu_pos = prev_floating;
+        self.virtual_mouse_enabled = prev_vm;
+        self.virtual_mouse_sensitivity = prev_vm_sens;
+        self.virtual_mouse_pointer_scale = prev_ptr_scale;
+        self.control_style = ControlStyle::Mcpe;
+        self.custom_buttons.clear();
+
+        let mk_custom = |key: &str, label: &str, x: f32, y: f32, size: f32| {
+            let mut b = super::CustomButton::new(key.to_owned(), 0);
+            b.custom_label = label.to_owned();
+            b.always_visible = true;
+            for i in 0..3 {
+                let mut p = Placement::new(x, y, size);
+                p.opacity = 0.72;
+                p.visible_in_game = true;
+                p.visible_in_menu = false;
+                b.layouts[i] = p;
+            }
+            b
+        };
+
+        let set_all_modes = |s: &mut Self, c: Control, x: f32, y: f32, size: f32| {
+            for i in 0..3 {
+                s.layouts[i][c as usize].center = [x, y];
+                s.layouts[i][c as usize].size = size;
+            }
+        };
+
+        match preset_id {
+            0 => {
+                // 1. Default (Original) — keep untouched default layout.
+                self.preset_name = "Default (Original)".into();
+            }
+            1 => {
+                // 2. Full Bedrock (Joystick + Action)
+                self.mode = Mode::Tap;
+                self.split_controls = false;
+                self.sprint_with_joystick = true;
+                self.dynamic_joystick = true;
+                self.preset_name = "Full Bedrock".into();
+                self.button_visibility[Control::Attack as usize] = 1;
+                self.button_visibility[Control::Use as usize] = 1;
+                set_all_modes(self, Control::Jump, 0.90, 0.76, 0.14);
+                set_all_modes(self, Control::Sneak, 0.90, 0.58, 0.11);
+                set_all_modes(self, Control::Attack, 0.78, 0.70, 0.12);
+                set_all_modes(self, Control::Use, 0.78, 0.52, 0.12);
+            }
+            2 => {
+                // 3. Bedrock Classic (D-Pad + Tap)
+                self.mode = Mode::Dpad;
+                self.split_controls = false;
+                self.dynamic_joystick = false;
+                self.sprint_with_joystick = false;
+                self.preset_name = "Bedrock Classic".into();
+                set_all_modes(self, Control::Move, 0.14, 0.76, 0.36);
+                set_all_modes(self, Control::Jump, 0.90, 0.78, 0.14);
+                set_all_modes(self, Control::Sneak, 0.14, 0.76, 0.10);
+            }
+            3 => {
+                // 4. Bedrock + Java Hybrid (Joystick + Attack/Use/Offhand/Drop/Camera)
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.offhand_button = true;
+                self.sprint_with_joystick = true;
+                self.preset_name = "Bedrock + Java Hybrid".into();
+                set_all_modes(self, Control::Attack, 0.80, 0.64, 0.12);
+                set_all_modes(self, Control::Use, 0.91, 0.52, 0.12);
+                set_all_modes(self, Control::Jump, 0.90, 0.78, 0.13);
+                set_all_modes(self, Control::Sneak, 0.78, 0.82, 0.105);
+                set_all_modes(self, Control::Offhand, 0.70, 0.52, 0.095);
+                self.custom_buttons.push(mk_custom("action:key.drop", "Q", 0.62, 0.94, 0.08));
+                self.custom_buttons.push(mk_custom("action:key.togglePerspective", "F5", 0.66, 0.07, 0.08));
+            }
+            4 => {
+                // 5. PvP Sweat (4-5 Finger Claw)
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.sprint_button = true;
+                self.toggle_sprint = false;
+                self.shield_button = true;
+                self.offhand_button = true;
+                self.preset_name = "PvP Sweat (Claw)".into();
+                // Upper-left/right claw-reachable attack/use/sprint/crouch
+                set_all_modes(self, Control::Attack, 0.84, 0.28, 0.135);
+                set_all_modes(self, Control::Use, 0.93, 0.42, 0.12);
+                set_all_modes(self, Control::Sprint, 0.10, 0.30, 0.11);
+                set_all_modes(self, Control::Sneak, 0.10, 0.46, 0.11);
+                set_all_modes(self, Control::Jump, 0.90, 0.76, 0.135);
+                set_all_modes(self, Control::Offhand, 0.74, 0.28, 0.09);
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "1", 0.20, 0.26, 0.08));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "2", 0.27, 0.26, 0.08));
+            }
+            5 => {
+                // 6. Crystal & Anchor PvP
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.offhand_button = true;
+                self.preset_name = "Crystal & Anchor PvP".into();
+                set_all_modes(self, Control::Attack, 0.80, 0.56, 0.13);
+                set_all_modes(self, Control::Use, 0.91, 0.44, 0.13);
+                set_all_modes(self, Control::Offhand, 0.70, 0.44, 0.105);
+                set_all_modes(self, Control::Jump, 0.90, 0.78, 0.13);
+                set_all_modes(self, Control::Sneak, 0.78, 0.78, 0.105);
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "S1", 0.84, 0.26, 0.082));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "S2", 0.92, 0.26, 0.082));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.3", "S3", 0.76, 0.26, 0.082));
+            }
+            6 => {
+                // 7. Mace & Wind-Charge
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.offhand_button = true;
+                self.preset_name = "Mace & Wind-Charge".into();
+                // Paired ergonomic Wind Charge (Use) + Heavy Smash (Attack)
+                set_all_modes(self, Control::Use, 0.79, 0.58, 0.13);
+                set_all_modes(self, Control::Attack, 0.90, 0.48, 0.14);
+                set_all_modes(self, Control::Jump, 0.90, 0.76, 0.14);
+                set_all_modes(self, Control::Offhand, 0.70, 0.44, 0.10);
+                set_all_modes(self, Control::Sneak, 0.78, 0.80, 0.10);
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "MACE", 0.84, 0.28, 0.088));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "WIND", 0.73, 0.28, 0.088));
+            }
+            7 => {
+                // 8. Speed Builder / Bridger
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.preset_name = "Speed Builder".into();
+                set_all_modes(self, Control::Use, 0.84, 0.62, 0.145);
+                set_all_modes(self, Control::Attack, 0.92, 0.42, 0.11);
+                set_all_modes(self, Control::Jump, 0.91, 0.80, 0.125);
+                set_all_modes(self, Control::Sneak, 0.73, 0.76, 0.125);
+                for i in 0..3 {
+                    self.layouts[i][Control::Sneak as usize].toggleable = true;
+                }
+                self.custom_buttons.push(mk_custom("action:key.pickItem", "PICK", 0.73, 0.54, 0.092));
+            }
+            8 => {
+                // 9. Casual 2-Thumb (Survival)
+                self.mode = Mode::Tap;
+                self.split_controls = false;
+                self.auto_jump = true;
+                self.sprint_with_joystick = true;
+                self.dynamic_joystick = true;
+                self.sprint_button = false;
+                self.offhand_button = false;
+                self.shield_button = false;
+                self.preset_name = "Casual 2-Thumb".into();
+                set_all_modes(self, Control::Move, 0.15, 0.74, 0.36);
+                set_all_modes(self, Control::Jump, 0.90, 0.76, 0.14);
+                set_all_modes(self, Control::Sneak, 0.80, 0.84, 0.10);
+            }
+            9 => {
+                // 10. Elytra & Parkour / Explorer
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.sprint_with_joystick = true;
+                self.toggle_sprint = true;
+                self.preset_name = "Elytra & Explorer".into();
+                set_all_modes(self, Control::Jump, 0.90, 0.72, 0.145);
+                set_all_modes(self, Control::Use, 0.79, 0.56, 0.13);
+                set_all_modes(self, Control::Attack, 0.91, 0.44, 0.105);
+                set_all_modes(self, Control::Sprint, 0.11, 0.42, 0.105);
+                self.custom_buttons.push(mk_custom("action:key.togglePerspective", "F5", 0.66, 0.07, 0.08));
+            }
+            _ => {}
+        }
+        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 9));
+        self.sanitize();
+        let _ = self.save();
+    }
+
+    /// Applies live editor tweaks (size %, opacity %, sensitivity %, toggle sneak,
+    /// split-touch, and optional normalized [x, y] drag positions) from Java.
+    pub fn apply_freedom_config_json(&mut self, json: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        let m = self.mode.index();
+        if let Some(size_pct) = v.get("size_pct").and_then(|x| x.as_f64()) {
+            let scale = (size_pct as f32 / 100.0).clamp(0.5, 1.5);
+            self.button_scale = scale;
+        }
+        if let Some(opacity_pct) = v.get("opacity_pct").and_then(|x| x.as_f64()) {
+            let op = (opacity_pct as f32 / 100.0).clamp(0.2, 1.0);
+            for c in Control::ALL {
+                for row in &mut self.layouts {
+                    row[c as usize].opacity = op;
+                }
+            }
+            for cb in &mut self.custom_buttons {
+                for row in &mut cb.layouts {
+                    row.opacity = op;
+                }
+            }
+        }
+        if let Some(sens_pct) = v.get("sensitivity_pct").and_then(|x| x.as_f64()) {
+            self.sensitivity = (sens_pct as f32 / 100.0).clamp(0.25, 2.5);
+        }
+        if let Some(toggle_sneak) = v.get("toggle_sneak").and_then(|x| x.as_bool()) {
+            for row in &mut self.layouts {
+                row[Control::Sneak as usize].toggleable = toggle_sneak;
+            }
+        }
+        if let Some(split_touch) = v.get("split_touch").and_then(|x| x.as_bool()) {
+            self.split_controls = split_touch;
+            if split_touch && self.mode == Mode::Tap {
+                self.mode = Mode::Crosshair;
+            } else if !split_touch && self.mode == Mode::Crosshair {
+                self.mode = Mode::Tap;
+            }
+        }
+        if let Some(positions) = v.get("positions").and_then(|x| x.as_object()) {
+            for (k, coords) in positions {
+                if let Some(arr) = coords.as_array()
+                    && arr.len() == 2
+                    && let (Some(px), Some(py)) = (arr[0].as_f64(), arr[1].as_f64())
+                {
+                    let cx = (px as f32).clamp(0.04, 0.96);
+                    let cy = (py as f32).clamp(0.05, 0.95);
+                    if let Some(idx) = k.strip_prefix("c_").and_then(|s| s.parse::<usize>().ok()) {
+                        if idx < 14 {
+                            self.layouts[m][idx].center = [cx, cy];
+                        }
+                    } else if let Some(ci) = k.strip_prefix("x_").and_then(|s| s.parse::<usize>().ok()) {
+                        if let Some(cb) = self.custom_buttons.get_mut(ci) {
+                            cb.layouts[m].center = [cx, cy];
+                        }
+                    }
+                }
+            }
+        }
+        self.sanitize();
+        let _ = self.save();
+    }
+
+    /// Compact JSON snapshot of currently visible button centers for the live editor.
+    pub fn export_freedom_layout_json(&self) -> String {
+        let m = self.mode.index();
+        let mut items = Vec::new();
+        for c in Control::ALL {
+            if !self.visible(c) && c != Control::Move && c != Control::Jump && c != Control::Sneak {
+                continue;
+            }
+            let p = self.layouts[m][c as usize];
+            items.push(serde_json::json!({
+                "id": format!("c_{}", c as usize),
+                "label": c.name(),
+                "x": p.center[0],
+                "y": p.center[1],
+                "size": p.size,
+            }));
+        }
+        for (i, cb) in self.custom_buttons.iter().enumerate() {
+            let p = cb.layouts[m];
+            items.push(serde_json::json!({
+                "id": format!("x_{i}"),
+                "label": cb.label(),
+                "x": p.center[0],
+                "y": p.center[1],
+                "size": p.size,
+            }));
+        }
+        serde_json::json!({
+            "preset_id": self.preset_id,
+            "preset_name": self.preset_name,
+            "mode": self.mode.index(),
+            "split_touch": self.crosshair(),
+            "toggle_sneak": self.layouts[m][Control::Sneak as usize].toggleable,
+            "size_pct": (self.button_scale * 100.0).round() as i32,
+            "opacity_pct": (self.layouts[m][Control::Jump as usize].opacity * 100.0).round() as i32,
+            "sensitivity_pct": (self.sensitivity * 100.0).round() as i32,
+            "buttons": items,
+        })
+        .to_string()
+    }
 }
 pub fn contains([x, y, w, h]: [f32; 4], p: [f32; 2]) -> bool {
     (x..=x + w).contains(&p[0]) && (y..=y + h).contains(&p[1])

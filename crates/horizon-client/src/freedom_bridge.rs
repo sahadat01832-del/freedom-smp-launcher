@@ -559,7 +559,7 @@ pub fn queue_quick_command(cmd: &str) {
     let lower = clean.to_ascii_lowercase();
     let allowed = matches!(
         lower.as_str(),
-        "home" | "spawn" | "sethome" | "voice" | "hub" | "lobby"
+        "home" | "spawn" | "sethome" | "back" | "voice" | "hub" | "lobby"
     ) || is_safe_waypoint_tp(&lower);
     if allowed {
         if let Ok(mut g) = PENDING_QUICK_COMMAND.lock() {
@@ -1612,4 +1612,135 @@ mod tests {
         queue_quick_command("op Steve");
         assert!(take_quick_command().is_none());
     }
+}
+
+// =========================================================================
+// v2.1.0 Dual-Wing Title Live Status, Quick Triggers & 10-Preset Controller
+// =========================================================================
+
+#[derive(Clone, Debug)]
+pub struct TitleStatus {
+    pub online: bool,
+    pub ping_ms: i32,
+    pub players_online: i32,
+    pub max_players: i32,
+    pub uptime_secs: u64,
+    pub level: i32,
+    pub skin_name: String,
+    pub has_live_data: bool,
+}
+
+impl Default for TitleStatus {
+    fn default() -> Self {
+        Self {
+            online: false,
+            ping_ms: -1,
+            players_online: 0,
+            max_players: 50,
+            uptime_secs: 0,
+            level: 1,
+            skin_name: "Freedom".to_owned(),
+            has_live_data: false,
+        }
+    }
+}
+
+static TITLE_STATUS: Mutex<Option<TitleStatus>> = Mutex::new(None);
+static ON_TITLE_SCREEN: AtomicBool = AtomicBool::new(false);
+static LAST_TITLE_SCREEN_SENT: AtomicI32 = AtomicI32::new(-1);
+static PENDING_OPEN_CONTROLS: AtomicBool = AtomicBool::new(false);
+static PENDING_OPEN_SKINS: AtomicBool = AtomicBool::new(false);
+static PENDING_CTRL_PRESET: AtomicI32 = AtomicI32::new(-1);
+static PENDING_CTRL_CONFIG: Mutex<Option<String>> = Mutex::new(None);
+static LIVE_CTRL_LAYOUT_JSON: Mutex<String> = Mutex::new(String::new());
+
+pub fn update_title_status(status: TitleStatus) {
+    if let Ok(mut g) = TITLE_STATUS.lock() {
+        *g = Some(status);
+    }
+}
+
+pub fn title_status() -> TitleStatus {
+    TITLE_STATUS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let total_mins = secs / 60;
+    let days = total_mins / (60 * 24);
+    let hours = (total_mins / 60) % 24;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+pub fn set_on_title_screen(on_title: bool) {
+    ON_TITLE_SCREEN.store(on_title, Ordering::Relaxed);
+}
+
+pub fn take_title_screen_changed() -> Option<bool> {
+    let cur = i32::from(ON_TITLE_SCREEN.load(Ordering::Relaxed));
+    let prev = LAST_TITLE_SCREEN_SENT.swap(cur, Ordering::AcqRel);
+    (prev != cur).then_some(cur != 0)
+}
+
+pub fn queue_open_controls_manager() {
+    PENDING_OPEN_CONTROLS.store(true, Ordering::Release);
+}
+
+pub fn take_open_controls_manager() -> bool {
+    PENDING_OPEN_CONTROLS.swap(false, Ordering::AcqRel)
+}
+
+pub fn queue_open_skin_wardrobe() {
+    PENDING_OPEN_SKINS.store(true, Ordering::Release);
+}
+
+pub fn take_open_skin_wardrobe() -> bool {
+    PENDING_OPEN_SKINS.swap(false, Ordering::AcqRel)
+}
+
+pub fn queue_controller_preset(preset_id: i32) {
+    if (0..=9).contains(&preset_id) {
+        PENDING_CTRL_PRESET.store(preset_id, Ordering::Release);
+    }
+}
+
+pub fn take_controller_preset() -> Option<i32> {
+    let v = PENDING_CTRL_PRESET.swap(-1, Ordering::AcqRel);
+    (0..=9).contains(&v).then_some(v)
+}
+
+pub fn queue_controller_config(json: &str) {
+    if !json.is_empty() && json.len() <= 32_768 {
+        if let Ok(mut g) = PENDING_CTRL_CONFIG.lock() {
+            *g = Some(json.to_owned());
+        }
+    }
+}
+
+pub fn take_controller_config() -> Option<String> {
+    PENDING_CTRL_CONFIG.lock().ok().and_then(|mut g| g.take())
+}
+
+pub fn set_live_controller_layout_json(json: String) {
+    if let Ok(mut g) = LIVE_CTRL_LAYOUT_JSON.lock() {
+        *g = json;
+    }
+}
+
+pub fn live_controller_layout_json() -> String {
+    LIVE_CTRL_LAYOUT_JSON
+        .lock()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }

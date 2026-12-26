@@ -220,12 +220,12 @@ public final class FreedomSkinsTab {
                     LinearLayout card = new LinearLayout(activity);
                     card.setOrientation(LinearLayout.VERTICAL);
                     card.setGravity(Gravity.CENTER_HORIZONTAL);
-                    card.setPadding(dp(activity, 6), dp(activity, 6), dp(activity, 6), dp(activity, 6));
-                    GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(sel ? COL_CARD_SEL : COL_CARD);
-                    bg.setCornerRadius(dp(activity, 10));
-                    bg.setStroke(dp(activity, sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
-                    card.setBackground(bg);
+                    card.setPadding(dp(activity, 5), dp(activity, 5), dp(activity, 5), dp(activity, 5));
+                    card.setBackground(StarkHudKit.panelBg(
+                            activity,
+                            sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
+                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER,
+                            5f, sel));
 
                     ImageView face = new ImageView(activity);
                     final Context appCtx = activity.getApplicationContext();
@@ -260,7 +260,7 @@ public final class FreedomSkinsTab {
                     card.addView(face, new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
 
                     TextView nm = new TextView(activity);
-                    nm.setText((sel ? "✓ " : "") + label);
+                    nm.setText((sel ? "EQUIPPED • " : "") + label);
                     nm.setTextColor(sel ? COL_GOLD_BRIGHT : COL_TEXT);
                     nm.setTextSize(9.5f);
                     nm.setTypeface(Typeface.DEFAULT_BOLD);
@@ -830,30 +830,11 @@ public final class FreedomSkinsTab {
     }
 
     private static Button makePillBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
-        Button b = new Button(a);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setSingleLine(true);
-        b.setTextSize(10f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
-        b.setMinimumHeight(0);
-        b.setMinHeight(0);
-        b.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
-        bg.setCornerRadius(dp(a, 9));
-        if (bgColor == COL_CARD) bg.setStroke(dp(a, 1), COL_BORDER);
-        b.setBackground(bg);
-        if (click != null) b.setOnClickListener(click);
-        return b;
+        return StarkHudKit.makeArmorBtn(a, text, bgColor, click);
     }
 
     private static Button makeSmallBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
-        Button b = makePillBtn(a, text, bgColor, click);
-        b.setTextSize(9.5f);
-        b.setPadding(dp(a, 7), dp(a, 4), dp(a, 7), dp(a, 4));
+        Button b = StarkHudKit.makeArmorSmallBtn(a, text, bgColor, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(a, 4);

@@ -55,6 +55,36 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native boolean nativeReloadLocalAppearance(String gameHome);
     private native boolean nativeRegisterRemoteSkin(String username, byte[] pngBytes, boolean slim);
     private native void nativeSendQuickCommand(String cmd);
+    private native void nativeUpdateTitleStatus(
+            boolean online, int pingMs, int playersOnline, int maxPlayers,
+            long uptimeSecs, int level, String skinName);
+    private native void nativeApplyControllerPreset(int presetId);
+    private native void nativeApplyControllerConfig(String json);
+    private native String nativeGetControllerLayoutJson();
+    private volatile boolean onTitleScreen = false;
+    private volatile boolean activityPaused = false;
+    private final Runnable titlePollRunnable = new Runnable() {
+        @Override public void run() {
+            if (!onTitleScreen || activityPaused || isFinishing() || isDestroyed()) return;
+            pollTitleStatusAsync();
+            mainHandler.postDelayed(this, 15_000L);
+        }
+    };
+    private final org.freedomsmp.client.FreedomControlsManager.Callbacks controlsCallbacks =
+            new org.freedomsmp.client.FreedomControlsManager.Callbacks() {
+                @Override public void onApplyPreset(int presetId) {
+                    try { nativeApplyControllerPreset(presetId); } catch (Throwable ignored) {}
+                }
+                @Override public void onApplyConfigJson(String json) {
+                    try { nativeApplyControllerConfig(json != null ? json : "{}"); } catch (Throwable ignored) {}
+                }
+                @Override public String getLiveLayoutJson() {
+                    try {
+                        String j = nativeGetControllerLayoutJson();
+                        return j != null ? j : "";
+                    } catch (Throwable ignored) { return ""; }
+                }
+            };
     private static native boolean nativeReadMapSnapshot(long[] out);
     private static native int nativeMinimapRevision();
     private native void nativeOnThermalStatus(int status);
@@ -396,11 +426,15 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     @Override public void onSendQuickCommand(String cmd) {
                         try { nativeSendQuickCommand(cmd != null ? cmd : ""); } catch (Throwable ignored) {}
                     }
+                    @Override public org.freedomsmp.client.FreedomControlsManager.Callbacks getControlsCallbacks() {
+                        return controlsCallbacks;
+                    }
                 },
                 freedomTier,
                 freedomPreset,
                 freedomUsername);
         freedomMenu.attach();
+        org.freedomsmp.client.FreedomControlsManager.applySavedOnBoot(this, controlsCallbacks);
         // 30-second Crash-Safe Boot tracking
         org.freedomsmp.client.FreedomGraphicsProbe.markSessionStarted(this);
         if (org.freedomsmp.client.FreedomGraphicsProbe.consumeJustEnteredSafeMode(this)) {
@@ -552,6 +586,8 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     @Override protected void onPause() {
+        activityPaused = true;
+        mainHandler.removeCallbacks(titlePollRunnable);
         if (freedomMenu != null) freedomMenu.onPause();
         super.onPause();
     }
@@ -791,6 +827,70 @@ public final class HorizonActivity extends android.app.NativeActivity {
         });
     }
 
+    public void onTitleScreenChanged(final boolean onTitle) {
+        onTitleScreen = onTitle;
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                mainHandler.removeCallbacks(titlePollRunnable);
+                if (onTitle && !activityPaused && !isFinishing() && !isDestroyed()) {
+                    mainHandler.post(titlePollRunnable);
+                }
+            }
+        });
+    }
+
+    private void pollTitleStatusAsync() {
+        ACCOUNT_IO.execute(new Runnable() {
+            @Override public void run() {
+                if (!onTitleScreen || activityPaused || isFinishing() || isDestroyed()) return;
+                org.freedomsmp.client.FreedomEconomyClient.ServerLiveStatus st =
+                        org.freedomsmp.client.FreedomEconomyClient.fetchServerStatus(HorizonActivity.this);
+                int level = 1;
+                try {
+                    String rawName = freedomUsername != null && !freedomUsername.isEmpty()
+                            ? freedomUsername : resolveFreedomUsername(null);
+                    if (rawName != null && !rawName.isEmpty()) {
+                        String u = java.net.URLEncoder.encode(rawName, "UTF-8");
+                        String prof = org.freedomsmp.client.FreedomSecurityManager.apiGet(
+                                HorizonActivity.this, "/api/features/profile?username=" + u, 3500);
+                        if (prof != null && !prof.isEmpty()) {
+                            org.json.JSONObject po = new org.json.JSONObject(prof);
+                            level = Math.max(1, po.optInt("level", 1));
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                String skinId = org.freedomsmp.client.FreedomSkinsTab.getSelectedSkinId(HorizonActivity.this);
+                String skinName = skinId != null ? skinId.replace("custom:", "").replace(".png", "").replace("_", " ") : "Default";
+                try {
+                    nativeUpdateTitleStatus(
+                            st.online, st.pingMs, st.playersOnline, st.maxPlayers,
+                            st.uptimeSecs, level, skinName);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    public void onOpenControlsManager() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing() && !isDestroyed()) {
+                    org.freedomsmp.client.FreedomControlsManager.showManagerModal(
+                            HorizonActivity.this, controlsCallbacks);
+                }
+            }
+        });
+    }
+
+    public void onOpenSkinWardrobe() {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (!isFinishing() && !isDestroyed() && freedomMenu != null) {
+                    freedomMenu.openTabDirectly(3);
+                }
+            }
+        });
+    }
+
     public void setFloatingOrbEnabled(final boolean enabled) {
         org.freedomsmp.client.FreedomFloatingMenu.setOrbEnabledPref(this, enabled);
         runOnUiThread(new Runnable() {
@@ -943,6 +1043,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        activityPaused = false;
+        if (onTitleScreen) {
+            mainHandler.removeCallbacks(titlePollRunnable);
+            mainHandler.post(titlePollRunnable);
+        }
         if (freedomMenu != null) {
             freedomMenu.onResume();
         }

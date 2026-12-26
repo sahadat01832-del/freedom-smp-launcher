@@ -1553,19 +1553,24 @@ impl Title {
         }
         folder
     }
-    /// Marvel Stark / Avengers main menu geometry: the left navigation rail
-    /// `(x, y, width)` and the right hero stage's Freedom Command Card
-    /// `(x, y, width)`.
-    fn main_layout(w: f32, h: f32) -> (f32, f32, f32, f32, f32, f32) {
-        let rail_w = (w * 0.30).floor().clamp(110.0, 150.0);
+    /// Symmetrical Dual-Wing Stark HUD geometry for `Mode::Main`:
+    /// Left Wing rail `(rail_x, rail_y, rail_w)`, Right Wing cards
+    /// `(card_x, card_y, card_w)`, and bottom-center `PLAY FREEDOM SMP`
+    /// trigger `(play_x, play_y, play_w)`.
+    fn main_layout_wings(w: f32, h: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32, f32) {
+        let rail_w = (w * 0.25).floor().clamp(96.0, 128.0);
         let rail_x = 10.0;
-        let by = (h * 0.30).floor().clamp(28.0, (h - 152.0).max(28.0));
-        let card_w = (w * 0.30).floor().clamp(116.0, 172.0);
-        let card_x = (w - card_w - 12.0).max(rail_x + rail_w + 8.0);
-        let card_y = (h * 0.56)
-            .floor()
-            .clamp(by + 48.0, (h - 120.0).max(by + 48.0));
-        (rail_x, by, rail_w, card_x, card_y, card_w)
+        let rail_y = (h * 0.31).floor().clamp(68.0, (h - 150.0).max(68.0));
+
+        let card_w = (w * 0.29).floor().clamp(112.0, 148.0);
+        let card_x = (w - card_w - 10.0).max(rail_x + rail_w + 16.0);
+        // Leave clean top-right clearance for the Arc-Reactor Floating Orb.
+        let card_y = (h * 0.28).floor().clamp(52.0, (h - 146.0).max(52.0));
+
+        let play_w = (w * 0.40).floor().clamp(150.0, 210.0);
+        let play_x = ((w - play_w) / 2.0).floor();
+        let play_y = (h - 36.0).floor().max(rail_y + 106.0);
+        (rail_x, rail_y, rail_w, card_x, card_y, card_w, play_x, play_y, play_w)
     }
     fn buttons(&self, w: f32, h: f32) -> Vec<Button> {
         // The game rules draw and press their own.
@@ -1585,16 +1590,15 @@ impl Title {
         };
         match &self.mode {
             Mode::Main => {
-                // Marvel Stark / Avengers tactical HUD: a compact left
-                // navigation rail over the live 3D panorama and the Freedom
-                // Command Card on the right hero stage. Drawing and touch
-                // hitboxes both come from these rects.
-                let (rail_x, by, rail_w, card_x, card_y, card_w) = Self::main_layout(w, h);
+                // Symmetrical Dual-Wing Stark HUD over the live 3D panorama.
+                // Drawing and touch hitboxes both come from these exact rects.
+                let (rail_x, rail_y, rail_w, card_x, card_y, card_w, play_x, play_y, play_w) =
+                    Self::main_layout_wings(w, h);
                 let mut buttons = vec![
-                    b(rail_x, by, rail_w, "PLAY FREEDOM SMP", self.allows_multiplayer, 8),
+                    // Left Wing primary rail: Singleplayer, Multiplayer, Controls, Options
                     b(
                         rail_x,
-                        by + 24.0,
+                        rail_y,
                         rail_w,
                         &lang::get_or("menu.singleplayer", "Singleplayer"),
                         true,
@@ -1602,31 +1606,33 @@ impl Title {
                     ),
                     b(
                         rail_x,
-                        by + 48.0,
+                        rail_y + 23.0,
                         rail_w,
                         &lang::get_or("menu.multiplayer", "Multiplayer"),
                         self.allows_multiplayer,
                         4,
                     ),
+                    b(rail_x, rail_y + 46.0, rail_w, "Controls", true, 10),
                     b(
                         rail_x,
-                        by + 72.0,
+                        rail_y + 69.0,
                         rail_w,
                         &lang::get_or("menu.options", "Options..."),
                         true,
                         3,
                     ),
+                    // Bottom-Center 1-Click Launch Trigger
                     b(
-                        rail_x,
-                        by + 120.0,
-                        rail_w,
-                        &lang::get_or("menu.quit", "Quit"),
-                        true,
-                        2,
+                        play_x,
+                        play_y,
+                        play_w,
+                        "PLAY FREEDOM SMP",
+                        self.allows_multiplayer,
+                        8,
                     ),
                 ];
-                // Compact icon row: Language and Accessibility.
-                let icons_x = rail_x + (rail_w / 2.0).floor() - 23.0;
+                // Compact bottom utility row in Left Wing: Language, Accessibility, Quit
+                let quit_w = (rail_w - 48.0).max(40.0);
                 for (i, (key, plain, id, icon)) in [
                     ("options.language", "Language...", 6, "icon/language"),
                     (
@@ -1640,8 +1646,8 @@ impl Title {
                 .enumerate()
                 {
                     let mut button = b(
-                        icons_x + i as f32 * 26.0,
-                        by + 96.0,
+                        rail_x + i as f32 * 23.0,
+                        rail_y + 94.0,
                         20.0,
                         &lang::get_or(key, plain),
                         true,
@@ -1650,14 +1656,23 @@ impl Title {
                     button.icon = Some((icon, 15.0));
                     buttons.push(button);
                 }
-                // The Freedom Command Card's 1-tap JOIN SERVER call to action.
                 buttons.push(b(
-                    card_x + 8.0,
-                    card_y + 46.0,
-                    card_w - 16.0,
-                    "JOIN SERVER",
-                    self.allows_multiplayer,
-                    9,
+                    rail_x + 48.0,
+                    rail_y + 94.0,
+                    quit_w,
+                    &lang::get_or("menu.quit", "Quit"),
+                    true,
+                    2,
+                ));
+                // Right Wing Card 2 CTA: CHANGE SKIN (opens 30+ Skin Wardrobe)
+                let card2_y = card_y + 60.0;
+                buttons.push(b(
+                    card_x + 6.0,
+                    card2_y + 38.0,
+                    card_w - 12.0,
+                    "CHANGE SKIN",
+                    true,
+                    11,
                 ));
                 buttons
             }
@@ -2318,108 +2333,165 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
         }
         match &self.mode {
             Mode::Main => {
-                let (rail_x, by, rail_w, card_x, card_y, card_w) = Self::main_layout(w, h);
-                let hero_cx = ((rail_x + rail_w + w) / 2.0).floor();
-                // Marvel Stark / Avengers tactical HUD: obsidian rail panel and
-                // the right hero stage's Freedom Command Card (no blur).
-                batch.fill(
+                let (rail_x, rail_y, rail_w, card_x, card_y, card_w, _play_x, _play_y, _play_w) =
+                    Self::main_layout_wings(w, h);
+                let hero_cx = (w / 2.0).floor();
+                let draw_armor_panel =
+                    |atlas: &HudAtlas, batch: &mut HudBatch, px: f32, py: f32, pw: f32, ph: f32, accent: u32| {
+                        // Obsidian glass fill + metallic border + top dual gold/crimson rim + corner ticks.
+                        batch.fill(atlas, px, py, pw, ph, rgba(7, 9, 16, 200));
+                        let steel = rgba(35, 50, 77, 255);
+                        batch.fill(atlas, px, py, pw, 1.0, steel);
+                        batch.fill(atlas, px, py + ph - 1.0, pw, 1.0, steel);
+                        batch.fill(atlas, px, py, 1.0, ph, steel);
+                        batch.fill(atlas, px + pw - 1.0, py, 1.0, ph, steel);
+                        let split = (pw * 0.62).floor();
+                        batch.fill(atlas, px, py, split, 1.0, rgba(245, 158, 11, 255));
+                        batch.fill(atlas, px + split, py, pw - split, 1.0, rgba(220, 38, 38, 255));
+                        // Corner accent ticks
+                        batch.fill(atlas, px, py, 6.0, 2.0, accent);
+                        batch.fill(atlas, px, py, 2.0, 6.0, accent);
+                        batch.fill(atlas, px + pw - 6.0, py + ph - 2.0, 6.0, 2.0, accent);
+                        batch.fill(atlas, px + pw - 2.0, py + ph - 6.0, 2.0, 6.0, accent);
+                    };
+
+                // LEFT WING: Angled Obsidian Armor Rail
+                draw_armor_panel(
                     atlas,
-                    rail_x - 6.0,
-                    by - 28.0,
-                    rail_w + 12.0,
-                    160.0,
-                    rgba(7, 9, 16, 170),
-                );
-                batch.fill(
-                    atlas,
-                    rail_x - 6.0,
-                    by - 28.0,
-                    rail_w + 12.0,
-                    1.0,
-                    rgba(245, 158, 11, 255),
-                );
-                batch.fill(
-                    atlas,
-                    rail_x - 6.0,
-                    by - 27.0,
-                    rail_w + 12.0,
-                    1.0,
-                    rgba(220, 38, 38, 255),
+                    batch,
+                    rail_x - 4.0,
+                    rail_y - 16.0,
+                    rail_w + 8.0,
+                    136.0,
+                    rgba(56, 189, 248, 255),
                 );
                 batch.text(
                     atlas,
-                    "FREEDOM EDITION",
-                    rail_x,
-                    by - 23.0,
+                    "NAVIGATION",
+                    rail_x + 2.0,
+                    rail_y - 12.0,
                     rgba(245, 158, 11, 255),
                     true,
                 );
-                batch.fill(
+
+                // RIGHT WING CARD 1: Live Server Status & Uptime
+                let st = crate::freedom_bridge::title_status();
+                draw_armor_panel(
                     atlas,
+                    batch,
                     card_x,
                     card_y,
                     card_w,
-                    84.0,
-                    rgba(14, 20, 34, 215),
-                );
-                batch.fill(atlas, card_x, card_y, card_w, 1.0, rgba(245, 158, 11, 255));
-                batch.fill(
-                    atlas,
-                    card_x,
-                    card_y + 1.0,
-                    card_w,
-                    1.0,
-                    rgba(220, 38, 38, 255),
-                );
-                batch.fill(atlas, card_x, card_y, 1.0, 84.0, rgba(31, 45, 70, 255));
-                batch.fill(
-                    atlas,
-                    card_x + card_w - 1.0,
-                    card_y,
-                    1.0,
-                    84.0,
-                    rgba(31, 45, 70, 255),
-                );
-                batch.fill(
-                    atlas,
-                    card_x,
-                    card_y + 83.0,
-                    card_w,
-                    1.0,
-                    rgba(31, 45, 70, 255),
+                    54.0,
+                    if st.online {
+                        rgba(16, 185, 129, 255)
+                    } else {
+                        rgba(220, 38, 38, 255)
+                    },
                 );
                 batch.text(
                     atlas,
-                    "COMMAND CARD",
-                    card_x + 8.0,
-                    card_y + 7.0,
+                    "FREEDOM SMP",
+                    card_x + 7.0,
+                    card_y + 6.0,
+                    rgba(245, 158, 11, 255),
+                    true,
+                );
+                let (status_line, status_col) = if st.has_live_data {
+                    if st.online {
+                        let ping_txt = if st.ping_ms > 0 {
+                            format!("ONLINE - {}ms", st.ping_ms)
+                        } else {
+                            "ONLINE".to_owned()
+                        };
+                        (ping_txt, rgba(16, 185, 129, 255))
+                    } else {
+                        ("OFFLINE".to_owned(), rgba(244, 63, 94, 255))
+                    }
+                } else {
+                    ("CHECKING...".to_owned(), rgba(148, 163, 184, 255))
+                };
+                batch.text(atlas, &status_line, card_x + 7.0, card_y + 18.0, status_col, true);
+                let players_line = if st.has_live_data {
+                    format!("PLAYERS: {}/{}", st.players_online, st.max_players)
+                } else {
+                    "PLAYERS: --/--".to_owned()
+                };
+                batch.text(
+                    atlas,
+                    &players_line,
+                    card_x + 7.0,
+                    card_y + 30.0,
+                    rgba(248, 250, 252, 255),
+                    false,
+                );
+                let uptime_line = if st.has_live_data {
+                    format!("UPTIME: {}", crate::freedom_bridge::format_uptime(st.uptime_secs))
+                } else {
+                    "UPTIME: --".to_owned()
+                };
+                batch.text(
+                    atlas,
+                    &uptime_line,
+                    card_x + 7.0,
+                    card_y + 41.0,
+                    rgba(56, 189, 248, 255),
+                    true,
+                );
+
+                // RIGHT WING CARD 2: Real Player Profile & Skin Selector
+                let card2_y = card_y + 60.0;
+                draw_armor_panel(
+                    atlas,
+                    batch,
+                    card_x,
+                    card2_y,
+                    card_w,
+                    63.0,
+                    rgba(245, 158, 11, 255),
+                );
+                let real_user = crate::freedom_bridge::current_username();
+                let display_user = if real_user.is_empty() {
+                    "Sign In".to_owned()
+                } else if real_user.len() > 14 {
+                    format!("{}..", &real_user[..12])
+                } else {
+                    real_user
+                };
+                batch.text(
+                    atlas,
+                    &display_user,
+                    card_x + 7.0,
+                    card2_y + 6.0,
                     rgba(248, 250, 252, 255),
                     true,
                 );
+                let lv_text = format!("LV. {}", st.level.max(1));
                 batch.text(
                     atlas,
-                    "SERVER: FREEDOM SMP",
-                    card_x + 8.0,
-                    card_y + 20.0,
-                    rgba(148, 163, 184, 255),
-                    false,
-                );
-                batch.text(
-                    atlas,
-                    "STATUS: ONLINE",
-                    card_x + 8.0,
-                    card_y + 32.0,
-                    rgba(16, 185, 129, 255),
+                    &lv_text,
+                    card_x + 7.0,
+                    card2_y + 17.0,
+                    rgba(245, 158, 11, 255),
                     true,
                 );
+                let skin_label = if st.skin_name.trim().is_empty() {
+                    "SKIN: Default".to_owned()
+                } else {
+                    let s = st.skin_name.trim();
+                    let short = if s.len() > 13 { &s[..13] } else { s };
+                    format!("SKIN: {short}")
+                };
                 batch.text(
                     atlas,
-                    "Freedom SMP Launcher v2.0.0",
-                    card_x + 8.0,
-                    card_y + 72.0,
+                    &skin_label,
+                    card_x + 7.0,
+                    card2_y + 27.0,
                     rgba(148, 163, 184, 255),
                     false,
                 );
+
+                // TOP CENTER: Big MINECRAFT logo + gold-metallic FREEDOM EDITION banner
                 draw_logo(atlas, batch, hero_cx);
                 if !hide_splash && let Some(splash) = self.splash.as_deref() {
                     let tw = HudBatch::text_width(atlas, splash);
@@ -2453,7 +2525,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                     .ok()
                     .map(|v| v.trim().trim_start_matches(['v', 'V']).to_owned())
                     .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "2.0.0".to_owned());
+                    .unwrap_or_else(|| "2.1.0".to_owned());
                 #[cfg(target_os = "android")]
                 let version = format!(
                     "Freedom SMP {} · Android v{}",
@@ -3362,6 +3434,14 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                 } else {
                     Action::None
                 }
+            }
+            (Mode::Main, Some(10)) => {
+                crate::freedom_bridge::queue_open_controls_manager();
+                Action::None
+            }
+            (Mode::Main, Some(11)) => {
+                crate::freedom_bridge::queue_open_skin_wardrobe();
+                Action::None
             }
             (Mode::Main, Some(2)) => Action::Quit,
             (Mode::BanNotice(_), Some(id @ 120..=122)) => {

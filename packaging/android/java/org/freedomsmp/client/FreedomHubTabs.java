@@ -889,6 +889,12 @@ public final class FreedomHubTabs {
                 Toast.makeText(activity, "Saved /sethome!", Toast.LENGTH_SHORT).show();
             }
         }), weightLp(activity, 1f));
+        warps.addView(makePillBtn(activity, "Back", StarkHudKit.COL_PANEL_ALT, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (cmdSender != null) cmdSender.send("back");
+                Toast.makeText(activity, "Teleporting /back...", Toast.LENGTH_SHORT).show();
+            }
+        }), weightLp(activity, 0.85f));
         container.addView(warps);
 
         // Incoming TPA Requests (Zero-Typing Accept / Deny)
@@ -896,7 +902,7 @@ public final class FreedomHubTabs {
             container.addView(makeSection(activity, "INCOMING TPA (" + st.incomingTpa.size() + ")"));
             for (final FreedomEconomyClient.TpaRequest tr : st.incomingTpa) {
                 LinearLayout row = makeCardRow(activity, 3);
-                ((GradientDrawable) row.getBackground()).setStroke(dp(activity, 1), COL_CYAN);
+                row.setBackground(StarkHudKit.panelBg(activity, StarkHudKit.COL_PANEL_SEL, StarkHudKit.COL_CYAN, 5f, true));
                 LinearLayout info = new LinearLayout(activity);
                 info.setOrientation(LinearLayout.VERTICAL);
                 String kind = "tpahere".equalsIgnoreCase(tr.mode) ? "wants YOU to TP" : "wants to TP to YOU";
@@ -1022,24 +1028,14 @@ public final class FreedomHubTabs {
         LinearLayout r = new LinearLayout(a);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
-        r.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COL_CARD);
-        bg.setCornerRadius(dp(a, 10));
-        bg.setStroke(dp(a, 1), COL_BORDER);
-        r.setBackground(bg);
+        r.setPadding(dp(a, 7), dp(a, 5), dp(a, 7), dp(a, 5));
+        r.setBackground(StarkHudKit.panelBg(a, StarkHudKit.COL_PANEL, StarkHudKit.COL_BORDER, 5f, false));
         r.setLayoutParams(fullLp(a, topDp));
         return r;
     }
 
     private static TextView makeSection(Activity a, String text) {
-        TextView tv = new TextView(a);
-        tv.setText(text);
-        tv.setTextColor(COL_MUTED);
-        tv.setTextSize(9.5f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(a, 2), dp(a, 6), dp(a, 2), dp(a, 2));
-        return tv;
+        return StarkHudKit.makeSectionHeader(a, text, StarkHudKit.COL_GOLD_BRIGHT);
     }
 
     private static TextView makeInfo(Activity a, String text, int col) {
@@ -1051,30 +1047,11 @@ public final class FreedomHubTabs {
     }
 
     private static Button makePillBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
-        Button b = new Button(a);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setSingleLine(true);
-        b.setTextSize(10f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
-        b.setMinimumHeight(0);
-        b.setMinHeight(0);
-        b.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
-        bg.setCornerRadius(dp(a, 9));
-        if (bgColor == COL_CARD) bg.setStroke(dp(a, 1), COL_BORDER);
-        b.setBackground(bg);
-        if (click != null) b.setOnClickListener(click);
-        return b;
+        return StarkHudKit.makeArmorBtn(a, text, bgColor, click);
     }
 
     private static Button makeSmallBtn(Activity a, String text, int bgColor, View.OnClickListener click) {
-        Button b = makePillBtn(a, text, bgColor, click);
-        b.setTextSize(9.5f);
-        b.setPadding(dp(a, 7), dp(a, 4), dp(a, 7), dp(a, 4));
+        Button b = StarkHudKit.makeArmorSmallBtn(a, text, bgColor, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(a, 4);

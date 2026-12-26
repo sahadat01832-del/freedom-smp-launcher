@@ -22623,6 +22623,26 @@ impl Game<'_> {
                 );
             }
         }
+        let on_main_title = self
+            .title
+            .as_ref()
+            .is_some_and(|t| matches!(t.mode, horizon_client::title::Mode::Main));
+        horizon_client::freedom_bridge::set_on_title_screen(on_main_title);
+        if let Some(ctrl_preset) = horizon_client::freedom_bridge::take_controller_preset() {
+            self.pad.touch.settings.apply_freedom_preset(ctrl_preset);
+            self.settings.touch = self.pad.touch.settings.clone();
+            horizon_client::freedom_bridge::set_live_controller_layout_json(
+                self.pad.touch.settings.export_freedom_layout_json(),
+            );
+            log::info!("[FreedomControls] applied controller preset {ctrl_preset}");
+        }
+        if let Some(ctrl_json) = horizon_client::freedom_bridge::take_controller_config() {
+            self.pad.touch.settings.apply_freedom_config_json(&ctrl_json);
+            self.settings.touch = self.pad.touch.settings.clone();
+            horizon_client::freedom_bridge::set_live_controller_layout_json(
+                self.pad.touch.settings.export_freedom_layout_json(),
+            );
+        }
         if self.remote.as_ref().is_some_and(|r| r.joined) {
             if let Some(cmd) = horizon_client::freedom_bridge::take_pin_command() {
                 self.send_unattended_command(cmd.trim_start_matches('/'));

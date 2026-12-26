@@ -137,6 +137,44 @@ public final class FreedomEconomyClient {
         }
     }
 
+    public static final class ServerLiveStatus {
+        public final boolean online;
+        public final int pingMs;
+        public final int playersOnline;
+        public final int maxPlayers;
+        public final long uptimeSecs;
+        public final float tps;
+
+        public ServerLiveStatus(boolean online, int pingMs, int playersOnline, int maxPlayers, long uptimeSecs, float tps) {
+            this.online = online;
+            this.pingMs = pingMs;
+            this.playersOnline = playersOnline;
+            this.maxPlayers = maxPlayers;
+            this.uptimeSecs = uptimeSecs;
+            this.tps = tps;
+        }
+    }
+
+    /** Calls GET /api/features/status via the active UDP OP_API_PROXY or HTTP LAN transport. */
+    public static ServerLiveStatus fetchServerStatus(Context ctx) {
+        long t0 = android.os.SystemClock.elapsedRealtime();
+        try {
+            String raw = FreedomSecurityManager.apiGet(ctx, "/api/features/status", 4000);
+            int rtt = (int) Math.max(1L, android.os.SystemClock.elapsedRealtime() - t0);
+            if (raw == null || raw.isEmpty()) return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
+            JSONObject obj = new JSONObject(raw);
+            return new ServerLiveStatus(
+                    obj.optBoolean("online", false),
+                    rtt,
+                    Math.max(0, obj.optInt("players_online", 0)),
+                    Math.max(1, obj.optInt("max_players", 50)),
+                    Math.max(0L, obj.optLong("uptime_secs", 0L)),
+                    (float) obj.optDouble("tps", 20.0));
+        } catch (Throwable ignored) {
+            return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
+        }
+    }
+
     public static ApiResult sendTpa(Context ctx, String requester, String target, String mode) {
         try {
             JSONObject req = baseAuthPayload(ctx, requester);

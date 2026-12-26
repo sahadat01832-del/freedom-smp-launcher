@@ -87,6 +87,7 @@ public final class FreedomFloatingMenu {
         void onSetVisualPolish(int flags);
         void onSetNameplateHud(boolean enabled);
         void onSendQuickCommand(String cmd);
+        FreedomControlsManager.Callbacks getControlsCallbacks();
     }
 
     public static final int REQ_RECORD_AUDIO = 4401;
@@ -229,7 +230,7 @@ public final class FreedomFloatingMenu {
             lastIncomingTradeCount = incomingCount;
             updateOrbAlertDot();
             if (tabShopBtn != null) {
-                tabShopBtn.setText(incomingCount > 0 ? ("🛒 Shop (" + incomingCount + ")") : "🛒 Shop");
+                tabShopBtn.setText(incomingCount > 0 ? ("Shop (" + incomingCount + ")") : "Shop");
             }
         }
         @Override public void onTpaBadgeChanged(int incomingCount) {
@@ -242,7 +243,7 @@ public final class FreedomFloatingMenu {
             lastIncomingTpaCount = incomingCount;
             updateOrbAlertDot();
             if (tabPlayBtn != null) {
-                tabPlayBtn.setText(incomingCount > 0 ? ("🏠 Play (" + incomingCount + ")") : "🏠 Play");
+                tabPlayBtn.setText(incomingCount > 0 ? ("Play (" + incomingCount + ")") : "Play");
             }
         }
         @Override public String getInventoryJson() {
@@ -261,7 +262,19 @@ public final class FreedomFloatingMenu {
     private volatile String voiceDiagStatus = "Singleplayer";
     private volatile int micRmsPercent = 0;
     private View micMeterFill = null;
+    private StarkHudKit.SegmentedMeterView micSegmentedMeter = null;
     private TextView micMeterLabel = null;
+    private int noiseGatePct = 12;
+    private int micVolumePct = 100;
+    private TextView topCoinsView = null;
+    private TextView topPingView = null;
+    private TextView topFpsToggleBtn = null;
+    private TextView topHeadToggleBtn = null;
+    private LinearLayout miniDockView = null;
+    private WindowManager.LayoutParams miniDockParams = null;
+    private boolean miniDockOpen = false;
+    private boolean miniDockAttached = false;
+    private StarkHudKit.ArcReactorOrbDrawable arcOrbDrawable = null;
     private int lastMeterPct = -1;
     private boolean lastMeterSpeaking = false;
     private boolean lastMeterMuted = false;
@@ -693,7 +706,8 @@ public final class FreedomFloatingMenu {
                             PixelFormat.TRANSLUCENT);
                     orbParams.gravity = Gravity.TOP | Gravity.START;
                     orbParams.x = Math.max(dp(8), dm.widthPixels - dp(50));
-                    orbParams.y = Math.max(dp(96), Math.min(dm.heightPixels - dp(120), dm.heightPixels / 3));
+                    // Dock cleanly in top-right corner above the Right Wing cards.
+                    orbParams.y = dp(8);
                 }
                 orbParams.token = token;
                 if (!orbAttached) {
@@ -787,15 +801,13 @@ public final class FreedomFloatingMenu {
         if (destroyed || activity.isFinishing() || activity.isDestroyed() || wm == null) return;
         if (restoreCornerPill == null) {
             TextView tv = new TextView(activity);
-            tv.setText("👁");
-            tv.setTextSize(12f);
+            tv.setText("HUD");
+            tv.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
+            tv.setTextSize(8.5f);
+            tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setGravity(Gravity.CENTER);
-            tv.setAlpha(0.32f);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xCC070B14);
-            bg.setCornerRadius(dp(12));
-            bg.setStroke(dp(1), 0x66F59E0B);
-            tv.setBackground(bg);
+            tv.setAlpha(0.45f);
+            tv.setBackground(StarkHudKit.pillBg(activity, 0xCC070B14, StarkHudKit.COL_GOLD, 5f));
             tv.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { setMasterHudHidden(false); }
             });
@@ -835,6 +847,7 @@ public final class FreedomFloatingMenu {
     public void onPause() {
         paused = true;
         stopAudioLoops();
+        closeMiniDock();
         closePanelImmediate();
         detachOrbWindow();
         if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
@@ -1404,21 +1417,18 @@ public final class FreedomFloatingMenu {
         orbContainer.setClipToPadding(false);
 
         orbIconView = new ImageView(activity);
-        int orbRes = activity.getResources().getIdentifier("freedom_emblem", "drawable", activity.getPackageName());
-        if (orbRes == 0) orbRes = activity.getResources().getIdentifier("freedom_orb", "drawable", activity.getPackageName());
-        if (orbRes == 0) orbRes = activity.getResources().getIdentifier("launcher_icon", "drawable", activity.getPackageName());
-        if (orbRes != 0) orbIconView.setImageResource(orbRes);
+        arcOrbDrawable = new StarkHudKit.ArcReactorOrbDrawable();
+        arcOrbDrawable.setState(StarkHudKit.COL_CYAN, StarkHudKit.COL_GOLD, 0, false);
+        orbIconView.setImageDrawable(arcOrbDrawable);
         orbIconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        orbIconView.setPadding(dp(4), dp(4), dp(4), dp(4));
 
         orbBgDrawable = new GradientDrawable();
         orbBgDrawable.setShape(GradientDrawable.OVAL);
-        orbBgDrawable.setColor(0xE8070910);
-        orbBgDrawable.setStroke(dp(2), COL_GOLD);
-        orbIconView.setBackground(orbBgDrawable);
+        orbBgDrawable.setColor(0x00000000);
+        orbBgDrawable.setStroke(0, 0x00000000);
         orbIconView.setElevation(dp(8));
 
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(38), dp(38));
+        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(40), dp(40));
         iconLp.gravity = Gravity.CENTER;
         orbContainer.addView(orbIconView, iconLp);
 
@@ -1456,7 +1466,7 @@ public final class FreedomFloatingMenu {
             private boolean dragged;
             private long lastTapTime = 0;
             private final Runnable singleTapRunnable = new Runnable() {
-                @Override public void run() { togglePanel(); }
+                @Override public void run() { toggleMiniDock(); }
             };
 
             @Override
@@ -1546,59 +1556,152 @@ public final class FreedomFloatingMenu {
             @Override public void onClick(View v) { closePanelAnimated(); }
         });
 
-        // Wide Landscape 2-Column Frosted Glass Container (78% W x 82% H, capped max 580dp x 340dp)
+        // StarkHudKit 45-degree Chamfered Obsidian Command Hub (compact for 720p & 1080p)
         panelCard = new LinearLayout(activity);
         panelCard.setOrientation(LinearLayout.VERTICAL);
         panelCard.setClickable(true);
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xE60F172A);
-        cardBg.setCornerRadius(dp(16));
-        cardBg.setStroke(dp(1), 0x88F59E0B);
-        panelCard.setBackground(cardBg);
+        panelCard.setBackground(StarkHudKit.panelBg(activity, 0xEC070910, StarkHudKit.COL_GOLD, 10f, true));
         panelCard.setElevation(dp(14));
 
-        // Main Split Body: Left Sidebar (4 Tabs) + Right Scrollable Content Area
+        // Top Command Hub Bar: Arc-Reactor emblem, v2.1.0 title, Coins, Ping, FPS HUD, Head HUD, Hide HUD, Close
+        LinearLayout topBar = new LinearLayout(activity);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(10), dp(5), dp(8), dp(5));
+        topBar.setBackgroundColor(0xD80A0F1A);
+
+        ImageView topArc = new ImageView(activity);
+        StarkHudKit.ArcReactorOrbDrawable topOrb = new StarkHudKit.ArcReactorOrbDrawable();
+        topOrb.setState(StarkHudKit.COL_CYAN, StarkHudKit.COL_GOLD, 0, false);
+        topArc.setImageDrawable(topOrb);
+        LinearLayout.LayoutParams taLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        taLp.rightMargin = dp(6);
+        topBar.addView(topArc, taLp);
+
+        TextView topTitle = new TextView(activity);
+        topTitle.setText("FREEDOM SMP // v2.1.0 FREEDOM EDITION");
+        topTitle.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
+        topTitle.setTextSize(9.5f);
+        topTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        topTitle.setSingleLine(true);
+        topTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        topBar.addView(topTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        topCoinsView = new TextView(activity);
+        topCoinsView.setText("0c");
+        topCoinsView.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
+        topCoinsView.setTextSize(8.8f);
+        topCoinsView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        topCoinsView.setPadding(dp(6), dp(2), dp(6), dp(2));
+        topCoinsView.setBackground(StarkHudKit.pillBg(activity, 0xFF141D30, StarkHudKit.COL_GOLD, 4f));
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tcLp.rightMargin = dp(4);
+        topBar.addView(topCoinsView, tcLp);
+
+        topPingView = new TextView(activity);
+        topPingView.setText("--ms");
+        topPingView.setTextColor(StarkHudKit.COL_CYAN);
+        topPingView.setTextSize(8.5f);
+        topPingView.setTypeface(Typeface.MONOSPACE);
+        topPingView.setPadding(dp(5), dp(2), dp(5), dp(2));
+        topPingView.setBackground(StarkHudKit.pillBg(activity, 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+        LinearLayout.LayoutParams tpLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tpLp.rightMargin = dp(4);
+        topBar.addView(topPingView, tpLp);
+
+        topFpsToggleBtn = new TextView(activity);
+        topFpsToggleBtn.setText(fpsEnabled ? "FPS:ON" : "FPS");
+        topFpsToggleBtn.setTextColor(fpsEnabled ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
+        topFpsToggleBtn.setTextSize(8.2f);
+        topFpsToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        topFpsToggleBtn.setPadding(dp(5), dp(3), dp(5), dp(3));
+        topFpsToggleBtn.setBackground(StarkHudKit.pillBg(
+                activity, fpsEnabled ? StarkHudKit.COL_EMERALD : 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+        topFpsToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fpsEnabled = !fpsEnabled;
+                callbacks.onToggleFps(fpsEnabled);
+                topFpsToggleBtn.setText(fpsEnabled ? "FPS:ON" : "FPS");
+                topFpsToggleBtn.setTextColor(fpsEnabled ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
+                topFpsToggleBtn.setBackground(StarkHudKit.pillBg(
+                        activity, fpsEnabled ? StarkHudKit.COL_EMERALD : 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+            }
+        });
+        LinearLayout.LayoutParams tfLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tfLp.rightMargin = dp(4);
+        topBar.addView(topFpsToggleBtn, tfLp);
+
+        topHeadToggleBtn = new TextView(activity);
+        topHeadToggleBtn.setText(nameplateHudEnabled ? "HEAD:ON" : "HEAD");
+        topHeadToggleBtn.setTextColor(nameplateHudEnabled ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
+        topHeadToggleBtn.setTextSize(8.2f);
+        topHeadToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        topHeadToggleBtn.setPadding(dp(5), dp(3), dp(5), dp(3));
+        topHeadToggleBtn.setBackground(StarkHudKit.pillBg(
+                activity, nameplateHudEnabled ? StarkHudKit.COL_CYAN : 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+        topHeadToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                nameplateHudEnabled = !nameplateHudEnabled;
+                activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_NAMEPLATE_HUD, nameplateHudEnabled).apply();
+                try { callbacks.onSetNameplateHud(nameplateHudEnabled); } catch (Throwable ignored) {}
+                topHeadToggleBtn.setText(nameplateHudEnabled ? "HEAD:ON" : "HEAD");
+                topHeadToggleBtn.setTextColor(nameplateHudEnabled ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
+                topHeadToggleBtn.setBackground(StarkHudKit.pillBg(
+                        activity, nameplateHudEnabled ? StarkHudKit.COL_CYAN : 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+            }
+        });
+        LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        thLp.rightMargin = dp(4);
+        topBar.addView(topHeadToggleBtn, thLp);
+
+        TextView topCloseBtn = new TextView(activity);
+        topCloseBtn.setText("✕");
+        topCloseBtn.setTextColor(StarkHudKit.COL_TEXT);
+        topCloseBtn.setTextSize(10f);
+        topCloseBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        topCloseBtn.setPadding(dp(7), dp(2), dp(7), dp(2));
+        topCloseBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_CRIMSON, StarkHudKit.COL_GOLD, 4f));
+        topCloseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closePanelAnimated(); }
+        });
+        topBar.addView(topCloseBtn);
+        panelCard.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View topDiv = new View(activity);
+        topDiv.setBackgroundColor(StarkHudKit.COL_BORDER);
+        panelCard.addView(topDiv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        // Main Split Body: Left Sidebar (5 Tabs) + Right Scrollable Content Area
         LinearLayout bodyRow = new LinearLayout(activity);
         bodyRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        // Left Sidebar
+        // Left Sidebar (compact vector-icon rail)
         LinearLayout sidebar = new LinearLayout(activity);
         sidebar.setOrientation(LinearLayout.VERTICAL);
-        sidebar.setPadding(dp(8), dp(10), dp(8), dp(8));
-        GradientDrawable sideBg = new GradientDrawable();
-        sideBg.setColor(0xCC070B14);
-        sideBg.setCornerRadii(new float[]{dp(16), dp(16), 0, 0, 0, 0, dp(16), dp(16)});
-        sidebar.setBackground(sideBg);
-
-        LinearLayout brandRow = new LinearLayout(activity);
-        brandRow.setOrientation(LinearLayout.HORIZONTAL);
-        brandRow.setGravity(Gravity.CENTER_VERTICAL);
-        brandRow.setPadding(dp(4), 0, dp(4), dp(8));
-        ImageView miniLogo = new ImageView(activity);
-        int logoRes = activity.getResources().getIdentifier("freedom_emblem", "drawable", activity.getPackageName());
-        if (logoRes != 0) miniLogo.setImageResource(logoRes);
-        LinearLayout.LayoutParams mlLp = new LinearLayout.LayoutParams(dp(20), dp(20));
-        mlLp.rightMargin = dp(6);
-        brandRow.addView(miniLogo, mlLp);
-
-        TextView title = new TextView(activity);
-        title.setText("Freedom SMP");
-        title.setTextColor(COL_GOLD_BRIGHT);
-        title.setTextSize(12.5f);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        brandRow.addView(title);
-        sidebar.addView(brandRow);
+        sidebar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        sidebar.setBackgroundColor(0xD0060A12);
 
         ScrollView tabScroll = new ScrollView(activity);
         tabScroll.setVerticalScrollBarEnabled(false);
         LinearLayout tabList = new LinearLayout(activity);
         tabList.setOrientation(LinearLayout.VERTICAL);
 
-        tabPlayBtn = makeTabButton("🏠 Play", 0);
-        tabShopBtn = makeTabButton("🛒 Shop", 1);
-        tabVoiceBtn = makeTabButton("🎙️ Voice", 2);
-        tabSkinsBtn = makeTabButton("✨ Skins", 3);
-        tabGfxBtn = makeTabButton("⚡ Boost", 4);
+        tabPlayBtn = makeTabButton("Play & TPA", 0);
+        StarkHudKit.setIconLabel(tabPlayBtn, StarkHudKit.Icon.HOME, StarkHudKit.COL_GOLD, 13, 5);
+        tabShopBtn = makeTabButton("Shop", 1);
+        StarkHudKit.setIconLabel(tabShopBtn, StarkHudKit.Icon.SHOP, StarkHudKit.COL_CYAN, 13, 5);
+        tabVoiceBtn = makeTabButton("Voice", 2);
+        StarkHudKit.setIconLabel(tabVoiceBtn, StarkHudKit.Icon.MIC, StarkHudKit.COL_EMERALD, 13, 5);
+        tabSkinsBtn = makeTabButton("Map/Skins", 3);
+        StarkHudKit.setIconLabel(tabSkinsBtn, StarkHudKit.Icon.SKIN, StarkHudKit.COL_GOLD_BRIGHT, 13, 5);
+        tabGfxBtn = makeTabButton("Graphics", 4);
+        StarkHudKit.setIconLabel(tabGfxBtn, StarkHudKit.Icon.BOLT, StarkHudKit.COL_CYAN, 13, 5);
         tabList.addView(tabPlayBtn, fullLp(3));
         tabList.addView(tabShopBtn, fullLp(3));
         tabList.addView(tabVoiceBtn, fullLp(3));
@@ -1607,9 +1710,9 @@ public final class FreedomFloatingMenu {
 
         mapToggleBtn = new TextView(activity);
         mapToggleBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        mapToggleBtn.setTextSize(10.5f);
+        mapToggleBtn.setTextSize(9.5f);
         mapToggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        mapToggleBtn.setPadding(dp(10), dp(6), dp(8), dp(6));
+        mapToggleBtn.setPadding(dp(8), dp(6), dp(6), dp(6));
         mapToggleBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (mapOverlay != null) {
@@ -1618,21 +1721,18 @@ public final class FreedomFloatingMenu {
                 }
             }
         });
-        tabList.addView(mapToggleBtn, fullLp(8));
+        tabList.addView(mapToggleBtn, fullLp(7));
         updateMapToggleStyle();
 
         masterHudBtn = new TextView(activity);
-        masterHudBtn.setText("👁 Hide HUD");
+        masterHudBtn.setText("Hide HUD");
+        StarkHudKit.setIconLabel(masterHudBtn, StarkHudKit.Icon.EYE_OFF, StarkHudKit.COL_MUTED, 12, 5);
         masterHudBtn.setTextColor(COL_MUTED);
         masterHudBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        masterHudBtn.setTextSize(10f);
+        masterHudBtn.setTextSize(9.2f);
         masterHudBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        masterHudBtn.setPadding(dp(10), dp(6), dp(8), dp(6));
-        GradientDrawable mhBg = new GradientDrawable();
-        mhBg.setCornerRadius(dp(10));
-        mhBg.setColor(0xFF0E1422);
-        mhBg.setStroke(dp(1), COL_BORDER);
-        masterHudBtn.setBackground(mhBg);
+        masterHudBtn.setPadding(dp(8), dp(5), dp(6), dp(5));
+        masterHudBtn.setBackground(StarkHudKit.pillBg(activity, 0xFF0E1422, StarkHudKit.COL_BORDER, 5f));
         masterHudBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 setMasterHudHidden(true);
@@ -1644,7 +1744,7 @@ public final class FreedomFloatingMenu {
         sidebar.addView(tabScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        bodyRow.addView(sidebar, new LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.MATCH_PARENT));
+        bodyRow.addView(sidebar, new LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.MATCH_PARENT));
 
         View sideDivider = new View(activity);
         sideDivider.setBackgroundColor(COL_BORDER);
@@ -1670,11 +1770,8 @@ public final class FreedomFloatingMenu {
         LinearLayout bottomBar = new LinearLayout(activity);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER_VERTICAL);
-        bottomBar.setPadding(dp(12), dp(6), dp(10), dp(6));
-        GradientDrawable botBg = new GradientDrawable();
-        botBg.setColor(0xE6070B14);
-        botBg.setCornerRadii(new float[]{0, 0, 0, 0, dp(16), dp(16), dp(16), dp(16)});
-        bottomBar.setBackground(botBg);
+        bottomBar.setPadding(dp(10), dp(4), dp(8), dp(4));
+        bottomBar.setBackgroundColor(0xD8060A12);
 
         footerStatusView = new TextView(activity);
         footerStatusView.setText("Freedom SMP  •  Ready");
@@ -1719,10 +1816,7 @@ public final class FreedomFloatingMenu {
         closeBtn.setTextSize(11f);
         closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
         closeBtn.setPadding(dp(10), dp(4), dp(10), dp(4));
-        GradientDrawable closeBg = new GradientDrawable();
-        closeBg.setColor(COL_BORDER);
-        closeBg.setCornerRadius(dp(8));
-        closeBtn.setBackground(closeBg);
+        closeBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_CRIMSON, StarkHudKit.COL_GOLD, 4f));
         closeBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { closePanelAnimated(); }
         });
@@ -1733,8 +1827,8 @@ public final class FreedomFloatingMenu {
 
         int screenW = activity.getResources().getDisplayMetrics().widthPixels;
         int screenH = activity.getResources().getDisplayMetrics().heightPixels;
-        int cardW = Math.min(dp(580), Math.max(dp(340), (int) (screenW * 0.78f)));
-        int cardH = Math.min(dp(340), Math.max(dp(240), (int) (screenH * 0.82f)));
+        int cardW = Math.min(dp(640), Math.max(dp(340), (int) (screenW * 0.86f)));
+        int cardH = Math.min(dp(356), Math.max(dp(240), (int) (screenH * 0.86f)));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(cardW, cardH);
         cardLp.gravity = Gravity.CENTER;
         panelScrim.addView(panelCard, cardLp);
@@ -1752,16 +1846,16 @@ public final class FreedomFloatingMenu {
             footerMicBtn.setBackground(footerMicBg);
         }
         if (state == 0) {
-            footerMicBg.setColor(0xFFEA580C);
-            footerMicBtn.setText("🎙️ Allow Mic");
+            footerMicBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_ORANGE, StarkHudKit.COL_GOLD, 4f));
+            footerMicBtn.setText("Allow Mic");
             footerMicBtn.setTextColor(0xFFFFFFFF);
         } else if (state == 1) {
-            footerMicBg.setColor(COL_GOLD);
-            footerMicBtn.setText("🎙️ Mic: MUTED");
+            footerMicBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_GOLD, StarkHudKit.COL_GOLD_BRIGHT, 4f));
+            footerMicBtn.setText("Mic: MUTED");
             footerMicBtn.setTextColor(0xFF070910);
         } else {
-            footerMicBg.setColor(COL_EMERALD);
-            footerMicBtn.setText("🎙️ Mic: ON");
+            footerMicBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_EMERALD, StarkHudKit.COL_CYAN, 4f));
+            footerMicBtn.setText("Mic: LIVE");
             footerMicBtn.setTextColor(0xFF070910);
         }
     }
@@ -1795,28 +1889,162 @@ public final class FreedomFloatingMenu {
     private void updateMapToggleStyle() {
         if (mapToggleBtn == null) return;
         boolean on = mapOverlay != null && mapOverlay.isVisible();
-        mapToggleBtn.setText(on ? "🗺️ Map: ON" : "🗺️ Map");
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(10));
-        bg.setColor(on ? COL_CYAN : 0xFF0E1422);
-        if (!on) bg.setStroke(dp(1), COL_BORDER);
-        mapToggleBtn.setBackground(bg);
-        mapToggleBtn.setTextColor(on ? 0xFF070910 : COL_TEXT);
+        mapToggleBtn.setText(on ? "Map: ON" : "Map");
+        StarkHudKit.setIconLabel(mapToggleBtn, StarkHudKit.Icon.MAP,
+                on ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_CYAN, 12, 5);
+        mapToggleBtn.setBackground(StarkHudKit.pillBg(
+                activity, on ? StarkHudKit.COL_CYAN : 0xFF0E1422, on ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
+        mapToggleBtn.setTextColor(on ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
     }
 
     private void styleTabs() {
         TextView[] arr = {tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn};
+        StarkHudKit.Icon[] icons = {
+                StarkHudKit.Icon.HOME, StarkHudKit.Icon.SHOP, StarkHudKit.Icon.MIC,
+                StarkHudKit.Icon.SKIN, StarkHudKit.Icon.BOLT
+        };
+        int[] iconCols = {
+                StarkHudKit.COL_GOLD, StarkHudKit.COL_CYAN, StarkHudKit.COL_EMERALD,
+                StarkHudKit.COL_GOLD_BRIGHT, StarkHudKit.COL_CYAN
+        };
         for (int i = 0; i < arr.length; i++) {
             if (arr[i] == null) continue;
             boolean sel = (i == activeTab);
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(10));
-            bg.setColor(sel ? COL_GOLD : 0xFF0E1422);
-            if (!sel) bg.setStroke(dp(1), COL_BORDER);
+            StarkHudKit.ChamferDrawable bg = StarkHudKit.pillBg(
+                    activity, sel ? StarkHudKit.COL_GOLD : 0xFF0E1422,
+                    sel ? StarkHudKit.COL_GOLD_BRIGHT : StarkHudKit.COL_BORDER, 5f);
+            if (sel) bg.setLeftStrip(StarkHudKit.COL_CRIMSON, dp(3));
             arr[i].setBackground(bg);
-            arr[i].setTextColor(sel ? 0xFF070910 : COL_TEXT);
+            arr[i].setTextColor(sel ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
+            StarkHudKit.setIconLabel(arr[i], icons[i], sel ? StarkHudKit.COL_DARK_TEXT : iconCols[i], 13, 5);
         }
         updateMapToggleStyle();
+    }
+
+    public void openTabDirectly(int idx) {
+        closeMiniDock();
+        activeTab = Math.max(0, Math.min(4, idx));
+        lastTabRenderSig = "";
+        styleTabs();
+        if (!panelOpen) openPanelAnimated();
+        else refreshActiveTab(lastState);
+    }
+
+    private void toggleMiniDock() {
+        if (panelOpen) {
+            closePanelAnimated();
+            return;
+        }
+        if (miniDockOpen) {
+            closeMiniDock();
+        } else {
+            openMiniDock();
+        }
+    }
+
+    private void openMiniDock() {
+        if (destroyed || paused || wm == null || activity.isFinishing() || activity.isDestroyed()) return;
+        View decor = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+        IBinder token = decor != null ? decor.getWindowToken() : null;
+        if (token == null) return;
+        if (miniDockView == null) {
+            LinearLayout dock = new LinearLayout(activity);
+            dock.setOrientation(LinearLayout.VERTICAL);
+            dock.setPadding(dp(4), dp(5), dp(4), dp(5));
+            dock.setBackground(StarkHudKit.panelBg(activity, 0xEC070910, StarkHudKit.COL_CYAN, 7f, true));
+            dock.setElevation(dp(10));
+
+            // 1. Mic Live / Mute
+            dock.addView(makeDockIconBtn(
+                    micMuted ? StarkHudKit.Icon.MIC_OFF : StarkHudKit.Icon.MIC,
+                    micMuted ? StarkHudKit.COL_CRIMSON : StarkHudKit.COL_EMERALD,
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            if (!hasMicPermission()) {
+                                requestMicOrOpenSettings();
+                            } else {
+                                micMuted = !micMuted;
+                                userMutedThisSession = micMuted;
+                                if (!micMuted && !audioRunning) ensureVoiceAndStartAudio();
+                                updateOrbStatus(lastState);
+                                Toast.makeText(activity, micMuted ? "Mic Muted" : "Mic Live", Toast.LENGTH_SHORT).show();
+                            }
+                            closeMiniDock();
+                        }
+                    }), fullLp(1));
+            // 2. Corner Map Toggle
+            dock.addView(makeDockIconBtn(StarkHudKit.Icon.MAP, StarkHudKit.COL_CYAN, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (mapOverlay != null) mapOverlay.toggle();
+                    updateMapToggleStyle();
+                    closeMiniDock();
+                }
+            }), fullLp(3));
+            // 3. Quick TPA (Play & TPA tab)
+            dock.addView(makeDockIconBtn(StarkHudKit.Icon.TPA, StarkHudKit.COL_GOLD_BRIGHT, new View.OnClickListener() {
+                @Override public void onClick(View v) { openTabDirectly(0); }
+            }), fullLp(3));
+            // 4. Controller Preset Quick-Switch (10 presets)
+            dock.addView(makeDockIconBtn(StarkHudKit.Icon.CONTROLS, StarkHudKit.COL_GOLD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    closeMiniDock();
+                    FreedomControlsManager.showManagerModal(activity, callbacks.getControlsCallbacks());
+                }
+            }), fullLp(3));
+            // 5. Open Full 5-Tab Command Hub
+            dock.addView(makeDockIconBtn(StarkHudKit.Icon.MENU, StarkHudKit.COL_TEXT, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    closeMiniDock();
+                    openPanelAnimated();
+                }
+            }), fullLp(3));
+            miniDockView = dock;
+        }
+        if (miniDockParams == null) {
+            miniDockParams = new WindowManager.LayoutParams(
+                    dp(42),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+            miniDockParams.gravity = Gravity.TOP | Gravity.START;
+        }
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        int ox = orbParams != null ? orbParams.x : (dm.widthPixels - dp(50));
+        int oy = orbParams != null ? orbParams.y : dp(8);
+        miniDockParams.x = Math.max(dp(4), Math.min(dm.widthPixels - dp(46), ox));
+        miniDockParams.y = Math.max(dp(50), Math.min(dm.heightPixels - dp(210), oy + dp(46)));
+        miniDockParams.token = token;
+        if (!miniDockAttached) {
+            try {
+                wm.addView(miniDockView, miniDockParams);
+                miniDockAttached = true;
+                miniDockOpen = true;
+            } catch (Throwable ignored) {}
+        } else {
+            miniDockView.setVisibility(View.VISIBLE);
+            try { wm.updateViewLayout(miniDockView, miniDockParams); } catch (Throwable ignored) {}
+            miniDockOpen = true;
+        }
+    }
+
+    private void closeMiniDock() {
+        miniDockOpen = false;
+        if (miniDockView != null && miniDockAttached) {
+            miniDockView.setVisibility(View.GONE);
+        }
+    }
+
+    private ImageView makeDockIconBtn(StarkHudKit.Icon icon, int color, View.OnClickListener click) {
+        ImageView iv = new ImageView(activity);
+        StarkHudKit.StarkIconDrawable d = new StarkHudKit.StarkIconDrawable(icon, color);
+        iv.setImageDrawable(d);
+        iv.setPadding(dp(7), dp(7), dp(7), dp(7));
+        iv.setBackground(StarkHudKit.pillBg(activity, 0xFF0E1422, StarkHudKit.COL_BORDER, 4f));
+        iv.setMinimumHeight(dp(32));
+        iv.setOnClickListener(click);
+        return iv;
     }
 
     private void togglePanel() {
@@ -1943,7 +2171,21 @@ public final class FreedomFloatingMenu {
         } else if (inMultiplayerSession) {
             ringColor = COL_GOLD;
         }
-        orbBgDrawable.setStroke(dp(selfSpeaking || nearbySpeaking ? 3 : 2), ringColor);
+        if (arcOrbDrawable != null) {
+            int dot = micMuted ? StarkHudKit.COL_CRIMSON : (st.connected ? StarkHudKit.COL_EMERALD : 0);
+            boolean pulse = selfSpeaking || nearbySpeaking || lastIncomingTradeCount > 0 || lastIncomingTpaCount > 0;
+            arcOrbDrawable.setState(ringColor, StarkHudKit.COL_GOLD, dot, pulse);
+        }
+        if (topCoinsView != null) {
+            topCoinsView.setText(hubState.economyBalance + "c");
+        }
+        if (topPingView != null) {
+            topPingView.setText(st.connected ? (st.rttMs + "ms") : "--ms");
+            topPingView.setTextColor(st.connected ? StarkHudKit.COL_EMERALD : StarkHudKit.COL_MUTED);
+        }
+        if (orbBgDrawable != null) {
+            orbBgDrawable.setStroke(0, 0);
+        }
         if (muteDotView != null) {
             muteDotView.setVisibility(micMuted ? View.VISIBLE : View.GONE);
         }
@@ -2022,6 +2264,12 @@ public final class FreedomFloatingMenu {
                             try { callbacks.onSendQuickCommand(cmd); } catch (Throwable ignored) {}
                         }
                     }, status);
+            FreedomControlsManager.renderCompactCard(activity, contentContainer, callbacks.getControlsCallbacks(), new Runnable() {
+                @Override public void run() {
+                    lastTabRenderSig = "";
+                    refreshActiveTab(lastState);
+                }
+            });
         } else if (activeTab == 1) {
             renderShopAndTradeHub();
         } else if (activeTab == 2) {
@@ -2128,11 +2376,14 @@ public final class FreedomFloatingMenu {
 
     // ==================== TAB 1: VOICE (ULTRA-SIMPLE 1-TAP) ====================
     private void updateMicMeterUi(int pct) {
-        if (micMeterFill == null || micMeterLabel == null) return;
+        if (micMeterLabel == null) return;
         int clamped = Math.min(100, Math.max(0, pct));
-        // ScaleX avoids full requestLayout() passes during live gameplay.
-        micMeterFill.setPivotX(0f);
-        micMeterFill.setScaleX(Math.max(0.02f, clamped / 100.0f));
+        if (micSegmentedMeter != null) {
+            micSegmentedMeter.setLevel(micMuted ? 0 : clamped);
+        } else if (micMeterFill != null) {
+            micMeterFill.setPivotX(0f);
+            micMeterFill.setScaleX(Math.max(0.02f, clamped / 100.0f));
+        }
         if (hasMicPermission() && (clamped != lastMeterPct || selfSpeaking != lastMeterSpeaking || micMuted != lastMeterMuted)) {
             lastMeterPct = clamped;
             lastMeterSpeaking = selfSpeaking;
@@ -2195,23 +2446,13 @@ public final class FreedomFloatingMenu {
         mLbl.setTextSize(10.5f);
         micMeterLabel = mLbl;
         meterCard.addView(mLbl);
-        FrameLayout track = new FrameLayout(activity);
-        GradientDrawable trackBg = new GradientDrawable();
-        trackBg.setColor(0xFF070910);
-        trackBg.setCornerRadius(dp(5));
-        track.setBackground(trackBg);
+        StarkHudKit.SegmentedMeterView meter = new StarkHudKit.SegmentedMeterView(activity);
+        micSegmentedMeter = meter;
+        micMeterFill = null;
         LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
         trackLp.topMargin = dp(4);
-        View fill = new View(activity);
-        GradientDrawable fillBg = new GradientDrawable();
-        fillBg.setColor(selfSpeaking ? COL_EMERALD : COL_CYAN);
-        fillBg.setCornerRadius(dp(5));
-        fill.setBackground(fillBg);
-        micMeterFill = fill;
-        track.addView(fill, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        meterCard.addView(track, trackLp);
+        meterCard.addView(meter, trackLp);
         contentContainer.addView(meterCard);
         updateMicMeterUi(micRmsPercent);
 
@@ -2320,6 +2561,65 @@ public final class FreedomFloatingMenu {
         }
         contentContainer.addView(rangeRow);
 
+        // PTT Toggle + Noise Gate + Mic Volume sliders
+        LinearLayout pttAndSliders = makeCardRow();
+        pttAndSliders.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout pttTop = new LinearLayout(activity);
+        pttTop.setOrientation(LinearLayout.HORIZONTAL);
+        pttTop.setGravity(Gravity.CENTER_VERTICAL);
+        pttTop.addView(makePillBtn(pttMode ? "PTT: ON" : "PTT: OFF (Open Mic)",
+                pttMode ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        pttMode = !pttMode;
+                        Toast.makeText(activity, pttMode ? "Push-To-Talk ON" : "Open Mic ON", Toast.LENGTH_SHORT).show();
+                        refreshActiveTab(lastState);
+                    }
+                }), weightLp(1f));
+        pttAndSliders.addView(pttTop);
+
+        LinearLayout vSliders = makeRow();
+        LinearLayout ngBox = new LinearLayout(activity);
+        ngBox.setOrientation(LinearLayout.VERTICAL);
+        final TextView ngLbl = makeInfoText("Noise Gate: " + noiseGatePct + "%", COL_CYAN);
+        ngLbl.setTextSize(8.8f);
+        SeekBar ngBar = new SeekBar(activity);
+        ngBar.setMax(60);
+        ngBar.setProgress(noiseGatePct);
+        StarkHudKit.styleSeekBar(ngBar, StarkHudKit.COL_CYAN);
+        ngBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                noiseGatePct = p;
+                ngLbl.setText("Noise Gate: " + p + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        ngBox.addView(ngLbl);
+        ngBox.addView(ngBar);
+        vSliders.addView(ngBox, weightLp(1f));
+
+        LinearLayout mvBox = new LinearLayout(activity);
+        mvBox.setOrientation(LinearLayout.VERTICAL);
+        final TextView mvLbl = makeInfoText("Mic Vol: " + micVolumePct + "%", COL_GOLD_BRIGHT);
+        mvLbl.setTextSize(8.8f);
+        SeekBar mvBar = new SeekBar(activity);
+        mvBar.setMax(200);
+        mvBar.setProgress(micVolumePct);
+        StarkHudKit.styleSeekBar(mvBar, StarkHudKit.COL_GOLD);
+        mvBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                micVolumePct = p;
+                mvLbl.setText("Mic Vol: " + p + "%");
+            }
+            @Override public void onStartTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {}
+        });
+        mvBox.addView(mvLbl);
+        mvBox.addView(mvBar);
+        vSliders.addView(mvBox, weightLp(1f));
+        pttAndSliders.addView(vSliders);
+        contentContainer.addView(pttAndSliders);
+
         // If disconnected, show clean 1-box 4-digit /voice code connect row
         if (!st.connected) {
             contentContainer.addView(makeSectionLabel("CONNECT VOICE (RUN /voice IN-GAME)"));
@@ -2411,6 +2711,7 @@ public final class FreedomFloatingMenu {
                 pCard.addView(top);
 
                 SeekBar volBar = new SeekBar(activity);
+                StarkHudKit.styleSeekBar(volBar, StarkHudKit.COL_CYAN);
                 volBar.setMax(200);
                 volBar.setProgress(Math.max(0, Math.min(200, op.volumePct)));
                 volBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -2647,12 +2948,10 @@ public final class FreedomFloatingMenu {
 
                     LinearLayout tile = new LinearLayout(activity);
                     tile.setOrientation(LinearLayout.VERTICAL);
-                    tile.setPadding(dp(9), dp(7), dp(9), dp(7));
-                    GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(sel ? 0xFF182238 : COL_CARD);
-                    bg.setCornerRadius(dp(10));
-                    bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
-                    tile.setBackground(bg);
+                    tile.setPadding(dp(7), dp(5), dp(7), dp(5));
+                    tile.setBackground(StarkHudKit.pillBg(
+                            activity, sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
+                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
 
                     TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_GOLD_BRIGHT : COL_TEXT);
                     tTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2702,12 +3001,10 @@ public final class FreedomFloatingMenu {
 
                         LinearLayout tile = new LinearLayout(activity);
                         tile.setOrientation(LinearLayout.VERTICAL);
-                        tile.setPadding(dp(9), dp(7), dp(9), dp(7));
-                        GradientDrawable bg = new GradientDrawable();
-                        bg.setColor(sel ? 0xFF182238 : COL_CARD);
-                        bg.setCornerRadius(dp(10));
-                        bg.setStroke(dp(sel ? 2 : 1), sel ? COL_CYAN : COL_BORDER);
-                        tile.setBackground(bg);
+                        tile.setPadding(dp(7), dp(5), dp(7), dp(5));
+                        tile.setBackground(StarkHudKit.pillBg(
+                                activity, sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
+                                sel ? StarkHudKit.COL_CYAN : StarkHudKit.COL_BORDER, 5f));
 
                         TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_CYAN : COL_TEXT);
                         tTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2755,12 +3052,10 @@ public final class FreedomFloatingMenu {
 
                     LinearLayout tile = new LinearLayout(activity);
                     tile.setOrientation(LinearLayout.VERTICAL);
-                    tile.setPadding(dp(9), dp(7), dp(9), dp(7));
-                    GradientDrawable bg = new GradientDrawable();
-                    bg.setColor(sel ? 0xFF182238 : COL_CARD);
-                    bg.setCornerRadius(dp(10));
-                    bg.setStroke(dp(sel ? 2 : 1), sel ? COL_GOLD : COL_BORDER);
-                    tile.setBackground(bg);
+                    tile.setPadding(dp(7), dp(5), dp(7), dp(5));
+                    tile.setBackground(StarkHudKit.pillBg(
+                            activity, sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
+                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
 
                     TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_GOLD_BRIGHT : COL_TEXT);
                     tTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2904,6 +3199,7 @@ public final class FreedomFloatingMenu {
 
         final int[] lastSentScale = {curScale};
         SeekBar scaleBar = new SeekBar(activity);
+        StarkHudKit.styleSeekBar(scaleBar, StarkHudKit.COL_GOLD);
         scaleBar.setMax(10); // 50 + (0..10) * 5 = 50%..100%
         scaleBar.setProgress(Math.max(0, Math.min(10, (curScale - 50) / 5)));
         scaleBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -2941,6 +3237,7 @@ public final class FreedomFloatingMenu {
 
         final int[] lastSentRd = {curRd};
         SeekBar rdBar = new SeekBar(activity);
+        StarkHudKit.styleSeekBar(rdBar, StarkHudKit.COL_CYAN);
         rdBar.setMax(14); // 2 + (0..14) = 2..16 chunks
         rdBar.setProgress(Math.max(0, Math.min(14, curRd - 2)));
         rdBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -3070,60 +3367,32 @@ public final class FreedomFloatingMenu {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(8), dp(6), dp(8), dp(6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COL_CARD);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), COL_BORDER);
-        row.setBackground(bg);
+        row.setPadding(dp(7), dp(5), dp(7), dp(5));
+        row.setBackground(StarkHudKit.panelBg(activity, StarkHudKit.COL_PANEL, StarkHudKit.COL_BORDER, 5f, false));
         LinearLayout.LayoutParams lp = fullLp(4);
         row.setLayoutParams(lp);
         return row;
     }
 
     private TextView makeSectionLabel(String text) {
-        TextView tv = new TextView(activity);
-        tv.setText(text);
-        tv.setTextColor(COL_MUTED);
-        tv.setTextSize(9.5f);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(2), dp(6), dp(2), dp(2));
-        return tv;
+        return StarkHudKit.makeSectionHeader(activity, text, StarkHudKit.COL_GOLD_BRIGHT);
     }
 
     private TextView makeInfoText(String text, int color) {
         TextView tv = new TextView(activity);
         tv.setText(text);
         tv.setTextColor(color);
-        tv.setTextSize(11);
-        tv.setPadding(dp(2), dp(2), dp(2), dp(2));
+        tv.setTextSize(10f);
+        tv.setPadding(dp(2), dp(1), dp(2), dp(1));
         return tv;
     }
 
     private Button makePillBtn(String text, int bgColor, View.OnClickListener click) {
-        Button b = new Button(activity);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextSize(10.5f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        boolean darkText = (bgColor == COL_GOLD || bgColor == COL_GOLD_BRIGHT || bgColor == COL_CYAN || bgColor == COL_EMERALD);
-        b.setTextColor(darkText ? 0xFF070910 : COL_TEXT);
-        b.setMinimumHeight(0);
-        b.setMinHeight(0);
-        b.setPadding(dp(8), dp(6), dp(8), dp(6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
-        bg.setCornerRadius(dp(9));
-        if (bgColor == COL_CARD) bg.setStroke(dp(1), COL_BORDER);
-        b.setBackground(bg);
-        if (click != null) b.setOnClickListener(click);
-        return b;
+        return StarkHudKit.makeArmorBtn(activity, text, bgColor, click);
     }
 
     private Button makeSmallBtn(String text, int bgColor, View.OnClickListener click) {
-        Button b = makePillBtn(text, bgColor, click);
-        b.setTextSize(10f);
-        b.setPadding(dp(8), dp(4), dp(8), dp(4));
+        Button b = StarkHudKit.makeArmorSmallBtn(activity, text, bgColor, click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(4);
