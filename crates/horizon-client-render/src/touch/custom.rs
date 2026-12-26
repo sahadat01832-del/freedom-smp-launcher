@@ -621,15 +621,7 @@ impl TouchControls {
             if is_goy {
                 draw_goy_static_button(b, a, rect, &p, &button.label(), held, toggled, opacity);
             } else {
-                text_button(
-                    b,
-                    a,
-                    rect,
-                    &button.label(),
-                    pressed,
-                    rgba(255, 255, 255, (opacity * 255.0).round() as u8),
-                    true,
-                );
+                draw_modern_custom_pill(b, a, rect, &button.label(), pressed, opacity);
             }
         }
     }

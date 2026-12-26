@@ -869,7 +869,7 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     ) {
                         imported(
                             format!(
-                                "horizon-port-pack: Ported '{}' ({count} mods carried over from {} files)!",
+                                "Freedom Converter: Ported '{}' ({count} mods carried over from {} files)!",
                                 pack.name,
                                 rows.len()
                             ),
@@ -1068,7 +1068,7 @@ fn stage(request: Request, mut input: std::fs::File, name: String) -> Result<()>
                     )
                 {
                     transpiled_msg = Some(format!(
-                        "horizon-port-pack: Ported '{}' ({count} mods carried over from {} files) — ready in game!",
+                        "Freedom Converter: Ported '{}' ({count} mods carried over from {} files) — ready in game!",
                         pack.name,
                         rows.len()
                     ));

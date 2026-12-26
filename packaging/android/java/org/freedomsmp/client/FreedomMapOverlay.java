@@ -110,6 +110,7 @@ public final class FreedomMapOverlay {
 
     private boolean visible = false;
     private boolean masterHidden = false;
+    private volatile boolean inWorld = false;
     private boolean attached = false;
     private boolean compassAttached = false;
     private boolean fullscreen = false;
@@ -186,10 +187,13 @@ public final class FreedomMapOverlay {
     private final Runnable tickTask = new Runnable() {
         @Override public void run() {
             if (masterHidden) return;
-            boolean hasTarget = activeTargetWaypoint() != null;
+            readLocalPos();
+            boolean hasTarget = inWorld && activeTargetWaypoint() != null;
             if (visible && !attached) ensureAttached();
             if (hasTarget && !compassAttached && !fullscreen) ensureCompassAttached();
-            readLocalPos();
+            if (compassPill != null) {
+                compassPill.setVisibility((hasTarget && !fullscreen) ? View.VISIBLE : View.GONE);
+            }
             updateCompassPill();
             long now = System.currentTimeMillis();
             // Terrain refresh is event-driven: pull only when Rust recorded new
@@ -264,6 +268,8 @@ public final class FreedomMapOverlay {
     }
 
     public boolean isVisible() { return visible; }
+
+    public boolean isFullscreen() { return fullscreen; }
 
     public void openFullscreen() {
         if (!visible) show();
@@ -381,10 +387,14 @@ public final class FreedomMapOverlay {
                 selfYaw = ((int) (snapshotBuf[3] & 0xffffffffL)) / 10.0f;
                 selfDimCode = (int) (snapshotBuf[3] >> 32);
                 selfDim = selfDimCode == 1 ? "Nether" : (selfDimCode == 2 ? "End" : "Overworld");
+                inWorld = true;
                 return;
             }
             String raw = host.getPlayerPosJson();
-            if (raw == null || raw.length() < 5) return;
+            if (raw == null || raw.length() < 5) {
+                inWorld = false;
+                return;
+            }
             JSONObject o = new JSONObject(raw);
             if (o.has("x")) {
                 selfX = o.optDouble("x", selfX);
@@ -394,8 +404,13 @@ public final class FreedomMapOverlay {
                 selfDim = o.optString("dimension", selfDim);
                 String low = selfDim.toLowerCase(Locale.ROOT);
                 selfDimCode = low.contains("nether") ? 1 : (low.contains("end") ? 2 : 0);
+                inWorld = true;
+            } else {
+                inWorld = false;
             }
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+            inWorld = false;
+        }
     }
 
     private void pullRealTerrainAsync() {
@@ -780,6 +795,12 @@ public final class FreedomMapOverlay {
             params.height = ViewGroup.LayoutParams.MATCH_PARENT;
             params.x = 0;
             params.y = 0;
+            params.flags |= WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                params.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
             if (fsToolbar != null) fsToolbar.setVisibility(View.VISIBLE);
             if (fsControls != null) fsControls.setVisibility(View.VISIBLE);
             if (mmFooter != null) mmFooter.setVisibility(View.GONE);
@@ -789,8 +810,10 @@ public final class FreedomMapOverlay {
             params.gravity = Gravity.TOP | Gravity.END;
             params.width = sz;
             params.height = sz + dp(18);
-            if (cornerX < 0) cornerX = dp(10);
-            if (cornerY < 0) cornerY = dp(44);
+            params.flags &= ~(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+            if (cornerX < 0) cornerX = dp(52);
+            if (cornerY < 0) cornerY = dp(10);
             cornerX = Math.max(0, Math.min(dm.widthPixels - sz, cornerX));
             cornerY = Math.max(0, Math.min(dm.heightPixels - (sz + dp(18)), cornerY));
             params.x = cornerX;
@@ -824,19 +847,19 @@ public final class FreedomMapOverlay {
     }
 
     private void ensureCompassAttached() {
+        if (!inWorld) {
+            if (compassPill != null) compassPill.setVisibility(View.GONE);
+            return;
+        }
         IBinder token = activity.getWindow() != null ? activity.getWindow().getDecorView().getWindowToken() : null;
         if (token == null || wm == null) return;
         if (compassPill == null) {
             compassPill = new TextView(activity);
-            compassPill.setTextColor(0xFFFBBF24);
+            compassPill.setTextColor(FreedomGlassKit.GOLD_BRIGHT);
             compassPill.setTextSize(10f);
-            compassPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            compassPill.setPadding(dp(10), dp(4), dp(10), dp(4));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setColor(0xCC070B14);
-            bg.setCornerRadius(dp(12));
-            bg.setStroke(dp(1), COL_CYAN);
-            compassPill.setBackground(bg);
+            compassPill.setTypeface(Typeface.DEFAULT_BOLD);
+            compassPill.setPadding(dp(11), dp(4), dp(11), dp(4));
+            compassPill.setBackground(FreedomGlassKit.pillBg(activity, 0xD812161E, FreedomGlassKit.RIM_SHEET));
             compassPill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showWaypointsDialog(); }
             });
@@ -886,7 +909,7 @@ public final class FreedomMapOverlay {
         compassPill.setText(arrow + " " + wp.name + " • " + dist + "m");
     }
 
-    private void toggleFullscreen() {
+    public void toggleFullscreen() {
         fullscreen = !fullscreen;
         if (fullscreen) {
             camX = selfX;
@@ -1135,28 +1158,31 @@ public final class FreedomMapOverlay {
                 items[i] = p.name + "  (" + Math.round(p.x) + ", " + Math.round(p.y) + ", " + Math.round(p.z) + " • " + p.dim + ")";
             }
         }
-        new AlertDialog.Builder(activity)
-                .setTitle("Online Players (" + list.size() + ")")
-                .setItems(items, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int idx) {
+        FreedomGlassKit.showDarkItemsDialog(
+                activity,
+                "Online Players (" + list.size() + ")",
+                items,
+                new FreedomGlassKit.ItemClick() {
+                    @Override public void onPick(int idx) {
                         if (idx >= 0 && idx < list.size()) {
                             MapPlayer p = list.get(idx);
                             camX = p.x; camZ = p.z;
                             if (canvas != null) canvas.invalidate();
                         }
                     }
-                })
-                .setNegativeButton("Close", null)
-                .show();
+                });
     }
 
     private void showWaypointsDialog() {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(12), dp(8), dp(12), dp(4));
+        box.setPadding(dp(2), dp(2), dp(2), dp(2));
+        final android.app.Dialog[] ref = new android.app.Dialog[1];
         if (waypoints.isEmpty()) {
             TextView empty = new TextView(activity);
-            empty.setText("No waypoints yet. Long-press anywhere on the World Map or tap + Below.");
+            empty.setText("No waypoints yet. Long-press anywhere on the World Map or tap + At Player.");
+            empty.setTextColor(FreedomGlassKit.TEXT_SEC);
+            empty.setTextSize(11f);
             empty.setPadding(0, dp(8), 0, dp(8));
             box.addView(empty);
         } else {
@@ -1168,35 +1194,41 @@ public final class FreedomMapOverlay {
                 LinearLayout row = new LinearLayout(activity);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(6), dp(6), dp(6), dp(6));
+                row.setPadding(dp(10), dp(7), dp(8), dp(7));
+                row.setBackground(FreedomGlassKit.cardBg(activity, w.isTarget));
                 TextView info = new TextView(activity);
                 String dimTag = w.dimCode == 1 ? " [N]" : (w.dimCode == 2 ? " [E]" : "");
-                info.setText((w.isTarget ? "★ " : "● ") + w.name + dimTag + " (" + Math.round(w.x) + ", " + Math.round(w.y) + ", " + Math.round(w.z) + ") • " + dist + "m"
+                info.setText((w.isTarget ? "★ " : "● ") + w.name + dimTag + "\n" + Math.round(w.x) + ", " + Math.round(w.y) + ", " + Math.round(w.z) + " • " + dist + "m"
                         + (w.visible ? "" : " [hidden]"));
-                info.setTextColor(w.color);
-                info.setTextSize(12f);
+                info.setTextColor(FreedomGlassKit.TEXT);
+                info.setTextSize(10.8f);
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                Button btn = new Button(activity);
-                btn.setText("Manage");
-                btn.setOnClickListener(new View.OnClickListener() {
-                    @Override public void onClick(View v) { promptWaypointActions(w, true); }
+                Button btn = FreedomGlassKit.makeSmallButton(activity, "Manage", 0xFF232A38, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (ref[0] != null) ref[0].dismiss();
+                        promptWaypointActions(w, true);
+                    }
                 });
                 row.addView(btn);
-                list.addView(row);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.bottomMargin = dp(6);
+                list.addView(row, rlp);
             }
             sv.addView(list);
-            box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
+            box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)));
         }
-        new AlertDialog.Builder(activity)
-                .setTitle("Waypoints (" + waypoints.size() + ")")
-                .setView(box)
-                .setPositiveButton("+ At Player", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
+        ref[0] = FreedomGlassKit.showDarkDialog(
+                activity,
+                "Waypoints (" + waypoints.size() + ")",
+                box,
+                "+ At Player",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
                         promptWaypointEditor(null, Math.round(selfX), Math.round(selfY), Math.round(selfZ));
                     }
-                })
-                .setNegativeButton("Close", null)
-                .show();
+                },
+                "Close");
     }
 
     private void promptWaypointActions(final FreedomWorldMapStore.Waypoint w) {
@@ -1212,10 +1244,12 @@ public final class FreedomMapOverlay {
             "Teleport (/tp)",
             "Delete Waypoint"
         };
-        new AlertDialog.Builder(activity)
-                .setTitle(w.name + " (" + Math.round(w.x) + ", " + Math.round(w.y) + ", " + Math.round(w.z) + ")")
-                .setItems(actions, new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
+        FreedomGlassKit.showDarkItemsDialog(
+                activity,
+                w.name + " (" + Math.round(w.x) + ", " + Math.round(w.y) + ", " + Math.round(w.z) + ")",
+                actions,
+                new FreedomGlassKit.ItemClick() {
+                    @Override public void onPick(int which) {
                         if (which == 0) {
                             boolean next = !w.isTarget;
                             for (FreedomWorldMapStore.Waypoint o : waypoints) o.isTarget = false;
@@ -1240,15 +1274,17 @@ public final class FreedomMapOverlay {
                             final Runnable doTp = () -> {
                                 host.onSendQuickCommand(String.format(Locale.US, "tp @s %d %d %d",
                                         Math.round(w.x), Math.round(w.y), Math.round(w.z)));
-                                Toast.makeText(activity, "Sent /tp to " + w.name, Toast.LENGTH_SHORT).show();
+                                FreedomGlassKit.showToast(activity, "Sent /tp to " + w.name, FreedomGlassKit.EMERALD);
                             };
                             if (w.dimCode != selfDimCode) {
-                                new AlertDialog.Builder(activity)
-                                        .setTitle("Different Dimension")
-                                        .setMessage("Waypoint \"" + w.name + "\" was saved in another dimension. Teleport to its coordinates here anyway?")
-                                        .setPositiveButton("Teleport", (dd, ww) -> doTp.run())
-                                        .setNegativeButton("Cancel", null)
-                                        .show();
+                                TextView msg = new TextView(activity);
+                                msg.setText("Waypoint \"" + w.name + "\" was saved in another dimension. Teleport to its coordinates here anyway?");
+                                msg.setTextColor(FreedomGlassKit.TEXT_SEC);
+                                msg.setTextSize(11f);
+                                FreedomGlassKit.showDarkDialog(activity, "Different Dimension", msg, "Teleport",
+                                        new View.OnClickListener() {
+                                            @Override public void onClick(View v) { doTp.run(); }
+                                        }, "Cancel");
                             } else {
                                 doTp.run();
                             }
@@ -1258,38 +1294,58 @@ public final class FreedomMapOverlay {
                             if (reopenList) showWaypointsDialog();
                         }
                     }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+                });
     }
 
     private void promptWaypointEditor(final FreedomWorldMapStore.Waypoint existing, double defX, double defY, double defZ) {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(14), dp(8), dp(14), dp(4));
+        box.setPadding(dp(2), dp(2), dp(2), dp(2));
         final EditText nameIn = new EditText(activity);
         nameIn.setHint("Waypoint name (Home, Base, Farm...)");
         nameIn.setText(existing != null ? existing.name : "Base");
+        nameIn.setTextColor(FreedomGlassKit.TEXT);
+        nameIn.setHintTextColor(FreedomGlassKit.TEXT_SEC);
+        nameIn.setBackground(FreedomGlassKit.roundRect(activity, FreedomGlassKit.INPUT_BG, FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
+        nameIn.setPadding(dp(10), dp(7), dp(10), dp(7));
         box.addView(nameIn);
+        LinearLayout coordsRow = new LinearLayout(activity);
+        coordsRow.setOrientation(LinearLayout.HORIZONTAL);
+        coordsRow.setPadding(0, dp(8), 0, 0);
         final EditText xIn = new EditText(activity);
         xIn.setHint("X");
         xIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
         xIn.setText(String.valueOf(Math.round(defX)));
-        box.addView(xIn);
+        xIn.setTextColor(FreedomGlassKit.TEXT);
+        xIn.setHintTextColor(FreedomGlassKit.TEXT_SEC);
+        xIn.setBackground(FreedomGlassKit.roundRect(activity, FreedomGlassKit.INPUT_BG, FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
+        xIn.setPadding(dp(8), dp(6), dp(8), dp(6));
         final EditText yIn = new EditText(activity);
-        yIn.setHint("Y (elevation)");
+        yIn.setHint("Y");
         yIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
         yIn.setText(String.valueOf(Math.round(defY)));
-        box.addView(yIn);
+        yIn.setTextColor(FreedomGlassKit.TEXT);
+        yIn.setHintTextColor(FreedomGlassKit.TEXT_SEC);
+        yIn.setBackground(FreedomGlassKit.roundRect(activity, FreedomGlassKit.INPUT_BG, FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
+        yIn.setPadding(dp(8), dp(6), dp(8), dp(6));
         final EditText zIn = new EditText(activity);
         zIn.setHint("Z");
         zIn.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
         zIn.setText(String.valueOf(Math.round(defZ)));
-        box.addView(zIn);
+        zIn.setTextColor(FreedomGlassKit.TEXT);
+        zIn.setHintTextColor(FreedomGlassKit.TEXT_SEC);
+        zIn.setBackground(FreedomGlassKit.roundRect(activity, FreedomGlassKit.INPUT_BG, FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
+        zIn.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.rightMargin = dp(6);
+        coordsRow.addView(xIn, cLp);
+        coordsRow.addView(yIn, cLp);
+        coordsRow.addView(zIn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        box.addView(coordsRow);
         final int[] pickedColor = { existing != null ? existing.color : FreedomWorldMapStore.WP_COLORS[waypoints.size() % FreedomWorldMapStore.WP_COLORS.length] };
         LinearLayout swatches = new LinearLayout(activity);
         swatches.setOrientation(LinearLayout.HORIZONTAL);
-        swatches.setPadding(0, dp(6), 0, 0);
+        swatches.setPadding(0, dp(10), 0, 0);
         final List<View> swatchViews = new ArrayList<>();
         for (final int col : FreedomWorldMapStore.WP_COLORS) {
             final View sw = new View(activity);
@@ -1314,11 +1370,13 @@ public final class FreedomMapOverlay {
             swatches.addView(sw, slp);
         }
         box.addView(swatches);
-        new AlertDialog.Builder(activity)
-                .setTitle(existing != null ? "Edit Waypoint" : "New Waypoint")
-                .setView(box)
-                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int which) {
+        FreedomGlassKit.showDarkDialog(
+                activity,
+                existing != null ? "Edit Waypoint" : "New Waypoint",
+                box,
+                "Save",
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
                         String nm = nameIn.getText().toString().trim();
                         if (nm.isEmpty()) nm = "Pin";
                         double wx, wy, wz;
@@ -1327,7 +1385,7 @@ public final class FreedomMapOverlay {
                             wy = Double.parseDouble(yIn.getText().toString().trim());
                             wz = Double.parseDouble(zIn.getText().toString().trim());
                         } catch (NumberFormatException e) {
-                            Toast.makeText(activity, "Invalid X/Y/Z coordinate number.", Toast.LENGTH_SHORT).show();
+                            FreedomGlassKit.showToast(activity, "Invalid X/Y/Z number", FreedomGlassKit.CORAL);
                             return;
                         }
                         if (existing != null) {
@@ -1344,9 +1402,8 @@ public final class FreedomMapOverlay {
                         }
                         saveWaypoints();
                     }
-                })
-                .setNegativeButton("Cancel", null)
-                .show();
+                },
+                "Cancel");
     }
 
     private final class MapCanvasView extends View {

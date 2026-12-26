@@ -2235,14 +2235,14 @@ impl Settings {
                 self.split_controls = true;
                 self.offhand_button = true;
                 self.preset_name = "Crystal & Anchor PvP".into();
-                set_all_modes(self, Control::Attack, 0.80, 0.56, 0.13);
-                set_all_modes(self, Control::Use, 0.91, 0.44, 0.13);
-                set_all_modes(self, Control::Offhand, 0.70, 0.44, 0.105);
+                set_all_modes(self, Control::Attack, 0.80, 0.60, 0.13);
+                set_all_modes(self, Control::Use, 0.91, 0.49, 0.13);
+                set_all_modes(self, Control::Offhand, 0.70, 0.49, 0.105);
                 set_all_modes(self, Control::Jump, 0.90, 0.78, 0.13);
                 set_all_modes(self, Control::Sneak, 0.78, 0.78, 0.105);
-                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "S1", 0.84, 0.26, 0.082));
-                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "S2", 0.92, 0.26, 0.082));
-                self.custom_buttons.push(mk_custom("action:key.hotbar.3", "S3", 0.76, 0.26, 0.082));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "S1", 0.84, 0.36, 0.082));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "S2", 0.92, 0.36, 0.082));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.3", "S3", 0.76, 0.36, 0.082));
             }
             6 => {
                 // 7. Mace & Wind-Charge
@@ -2256,8 +2256,8 @@ impl Settings {
                 set_all_modes(self, Control::Jump, 0.90, 0.76, 0.14);
                 set_all_modes(self, Control::Offhand, 0.70, 0.44, 0.10);
                 set_all_modes(self, Control::Sneak, 0.78, 0.80, 0.10);
-                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "MACE", 0.84, 0.28, 0.088));
-                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "WIND", 0.73, 0.28, 0.088));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "MACE", 0.84, 0.36, 0.088));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "WIND", 0.73, 0.36, 0.088));
             }
             7 => {
                 // 8. Speed Builder / Bridger

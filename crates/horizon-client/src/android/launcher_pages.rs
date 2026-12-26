@@ -2789,7 +2789,7 @@ impl Launcher {
             if compact {
                 "Port Pack Compiler"
             } else {
-                "horizon-port-pack & Native Compiler"
+                "Freedom Mod Converter & Compiler"
             },
         );
 
@@ -2927,7 +2927,7 @@ impl Launcher {
                 content_x + 62.0,
                 diag_y + 10.0,
                 my3_text(),
-                "Native horizon-port-pack Pipeline (In-Process Android)",
+                "Native Freedom Converter Pipeline (In-Process Android)",
             );
             let sub = "Carries over 1.21+ blocks, items, fluids, 26.3 recipes, loot tables & worldgen + synthesizes Hook API 415.";
             let fit_sub = ui.fit_text(Face::Regular, 11.5, sub, content_w - 76.0);

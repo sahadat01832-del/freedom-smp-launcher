@@ -2671,7 +2671,7 @@ impl Catalog {
         let game = self.config.game_home(home);
         let mode = self.compiler_mode;
         self.downloading = Some((browser::SourceId::Modrinth, format!("compiler:{q}")));
-        self.downloading_title = format!("horizon-port-pack: {q}");
+        self.downloading_title = format!("Freedom Converter: {q}");
         self.downloading_size_mib = 4.2;
         self.transfer.reset();
         self.paused.store(false, Ordering::Relaxed);
@@ -2680,7 +2680,7 @@ impl Catalog {
         let progress = self.progress.clone();
         let progress_stage = self.progress_stage.clone();
 
-        self.job("Running native horizon-port-pack compiler...", move || {
+        self.job("Running native Freedom mod converter...", move || {
             let report = |stage: &str, p: f32| {
                 if !stage.is_empty() {
                     *progress_stage.lock().unwrap_or_else(|e| e.into_inner()) = stage.to_owned();
@@ -2742,7 +2742,7 @@ impl Catalog {
                     )?;
                     if let Some(ref pp) = info.port_pack {
                         logs.push(format!(
-                            "horizon-port-pack Verdict: {} — {}",
+                            "Freedom Converter Verdict: {} — {}",
                             pp.verdict.label(),
                             pp.summary
                         ));
@@ -2799,7 +2799,7 @@ impl Catalog {
             logs.extend(mod_logs);
             Ok(Reply::PortDone(
                 format!(
-                    "Modrinth auto-detected & ported '{}' via horizon-port-pack!",
+                    "Modrinth auto-detected & ported '{}' via Freedom Converter!",
                     project.title
                 ),
                 port_res,
@@ -2876,7 +2876,7 @@ impl Catalog {
                 },
             ];
             self.last_port_result = Some(res);
-            self.status = format!("Loaded horizon-port-pack report for '{}'.", item.title);
+            self.status = format!("Loaded converter report for '{}'.", item.title);
             return;
         }
 
@@ -3148,7 +3148,7 @@ pub fn install_modrinth_jar_with_port_pack(
     // Auto-detect Modrinth .mrpack modpack vs Java .jar mod!
     if lower_fname.ends_with(".mrpack") || project.kind == Kind::Modpack {
         progress(
-            &format!("horizon-port-pack: Porting Modrinth modpack {}...", project.title),
+            &format!("Freedom Converter: Porting modpack {}...", project.title),
             0.65,
         );
         let (pack, rows, count) =
@@ -3202,7 +3202,7 @@ pub fn install_modrinth_jar_with_port_pack(
 
     progress(
         &format!(
-            "horizon-port-pack: Porting {} (.jar -> .hmod + .hnmod)...",
+            "Freedom Converter: Porting {} (.jar -> .hmod + .hnmod)...",
             project.title
         ),
         0.72,
@@ -3210,7 +3210,7 @@ pub fn install_modrinth_jar_with_port_pack(
     let mut final_id = horizon_client::jar_transpiler::sanitize_mod_id(&slug);
     let mut relative_final = format!("horizon-native-mods/{final_id}.hnmod");
     let mut port_result: Option<horizon_port_pack::android_port::AndroidPortResult> = None;
-    let mut verdict_str = "Ported by horizon-port-pack (.hmod + .hnmod)".to_owned();
+    let mut verdict_str = "Ported by Freedom Converter (.hmod + .hnmod)".to_owned();
     let mut skipped_vec = Vec::new();
     let mut namespaces_vec = vec![final_id.clone()];
 
@@ -3224,7 +3224,7 @@ pub fn install_modrinth_jar_with_port_pack(
         final_id = transpiled.id.clone();
         relative_final = format!("horizon-native-mods/{final_id}.hnmod");
         if let Some(pp) = transpiled.port_pack {
-            verdict_str = format!("horizon-port-pack: {} ({})", pp.verdict.label(), pp.summary);
+            verdict_str = format!("Freedom Converter: {} ({})", pp.verdict.label(), pp.summary);
             skipped_vec = pp.skipped.clone();
             if !pp.namespaces.is_empty() {
                 namespaces_vec = pp.namespaces.clone();
@@ -3293,7 +3293,7 @@ pub fn install_modrinth_jar_with_port_pack(
     });
     installed.save(home)?;
     progress(
-        &format!("horizon-port-pack: Ported & enabled {}", project.title),
+        &format!("Freedom Converter: Ported & enabled {}", project.title),
         1.0,
     );
     Ok((1, port_result, logs))

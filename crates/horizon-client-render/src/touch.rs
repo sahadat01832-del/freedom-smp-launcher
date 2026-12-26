@@ -3150,3 +3150,85 @@ fn draw_modern_glass_control(
         Control::Move => {}
     }
 }
+
+/// Sleek modern translucent dark pill for custom touch buttons (replaces old gray square bevels).
+pub(super) fn draw_modern_custom_pill(
+    b: &mut HudBatch,
+    a: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    label: &str,
+    pressed: bool,
+    opacity: f32,
+) {
+    let fill = if pressed {
+        rgba(245, 166, 35, glass_alpha(215, opacity))
+    } else {
+        rgba(14, 18, 26, glass_alpha(150, opacity))
+    };
+    let rim = if pressed {
+        rgba(255, 224, 130, glass_alpha(245, opacity))
+    } else {
+        rgba(255, 255, 255, glass_alpha(105, opacity))
+    };
+    let tc = if pressed {
+        rgba(14, 18, 26, 255)
+    } else {
+        rgba(243, 244, 246, glass_alpha(240, opacity))
+    };
+    let r = (w.min(h) * 0.44).max(4.0);
+    // Smooth dark capsule: circular for square-ish buttons, crisp rounded pill for wide buttons.
+    if let Some(white) = a.sprites.get("horizon/white") {
+        let uv = [[(white.u0 + white.u1) / 2.0, (white.v0 + white.v1) / 2.0]; 4];
+        if w > h * 1.15 {
+            let cy = y + h * 0.5;
+            let rad = h * 0.5;
+            let left_cx = x + rad;
+            let right_cx = x + w - rad;
+            disc(b, a, [left_cx, cy], rad, fill);
+            disc(b, a, [right_cx, cy], rad, fill);
+            b.quad(
+                [[left_cx, y], [right_cx, y], [right_cx, y + h], [left_cx, y + h]],
+                uv,
+                fill,
+            );
+            let th = 1.2_f32;
+            draw_seg(b, a, [left_cx, y], [right_cx, y], th, rim);
+            draw_seg(b, a, [left_cx, y + h], [right_cx, y + h], th, rim);
+            // Outer semicircle strokes only (no inner crossing arcs inside the capsule).
+            let pts = circle_points();
+            for seg in pts.windows(2) {
+                let (p0, p1) = (seg[0], seg[1]);
+                if p0[0] <= 0.01 && p1[0] <= 0.01 {
+                    draw_seg(
+                        b,
+                        a,
+                        [left_cx + p0[0] * rad, cy + p0[1] * rad],
+                        [left_cx + p1[0] * rad, cy + p1[1] * rad],
+                        th,
+                        rim,
+                    );
+                }
+                if p0[0] >= -0.01 && p1[0] >= -0.01 {
+                    draw_seg(
+                        b,
+                        a,
+                        [right_cx + p0[0] * rad, cy + p0[1] * rad],
+                        [right_cx + p1[0] * rad, cy + p1[1] * rad],
+                        th,
+                        rim,
+                    );
+                }
+            }
+        } else {
+            let cx = x + w * 0.5;
+            let cy = y + h * 0.5;
+            disc(b, a, [cx, cy], r, fill);
+            ring(b, a, [cx, cy], r, rim);
+        }
+    }
+    let width = HudBatch::text_width(a, label);
+    let start = b.vertices.len();
+    b.text(a, label, x + (w - width) * 0.5, y + (h - 8.0) * 0.5, tc, false);
+    let scale = ((w - 8.0).max(1.0) / width.max(1.0)).min(((h - 8.0).max(1.0) / 8.0).min(1.05));
+    b.scale_since(start, x + w * 0.5, y + h * 0.5, scale, scale);
+}
