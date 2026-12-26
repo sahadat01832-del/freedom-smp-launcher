@@ -646,6 +646,7 @@ impl TouchControls {
                         || (bt == Button::LeftTrigger && state.triggers[0] > 0.0)
                         || (bt == Button::RightTrigger && state.triggers[1] > 0.0)
                 });
+            let classic_style = self.settings.preset_id == "freedom_preset_10";
             if control == Control::Move {
                 // When in analog/joystick mode, center the base at the active touch-origin anchor
                 // and return to p.center when released.
@@ -656,7 +657,9 @@ impl TouchControls {
                     }
                     _ => (p.center[0] * w - size / 2.0, p.center[1] * h - size / 2.0),
                 };
-                if self.settings.mode == Mode::Dpad {
+                if classic_style {
+                    draw_single_mcpe_control(self, b, a, control, [x, y, size, size], color, false);
+                } else if self.settings.mode == Mode::Dpad {
                     draw_modern_dpad(b, a, [x, y, size, size], state.left, opacity);
                 } else {
                     draw_modern_joystick(b, a, [x, y, size, size], state.left, opacity);
@@ -667,15 +670,19 @@ impl TouchControls {
                         .fingers
                         .values()
                         .any(|(_, point)| layout::contains(p.rect(self.aspect()), *point));
-                draw_modern_glass_control(
-                    b,
-                    a,
-                    control,
-                    [x, y, size, size],
-                    pressed,
-                    self.sneaking && control == Control::Sneak,
-                    opacity,
-                );
+                if classic_style {
+                    draw_single_mcpe_control(self, b, a, control, [x, y, size, size], color, pressed);
+                } else {
+                    draw_modern_glass_control(
+                        b,
+                        a,
+                        control,
+                        [x, y, size, size],
+                        pressed,
+                        self.sneaking && control == Control::Sneak,
+                        opacity,
+                    );
+                }
             }
             if let Some(e) = &self.editor
                 && e.selected == Some(control)

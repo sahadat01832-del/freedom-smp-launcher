@@ -59,6 +59,7 @@ public final class FreedomControlsManager {
         new PresetDef(7, "Builder", "Speed Builder / Bridger", "Fast Place + Toggle Safe-Crouch + Pick-Block + Jump", "BUILD"),
         new PresetDef(8, "2-Thumb", "Casual 2-Thumb", "Spacious 2-thumb joystick, Auto-Jump, clean HUD", "CHILL"),
         new PresetDef(9, "Elytra", "Elytra & Parkour", "Firework Boost (Use), free-look, snap Jump, sprint-lock", "TRAVEL"),
+        new PresetDef(10, "Old Default", "Old Default (Classic)", "Exact original classic MCPE look & D-Pad layout", "CLASSIC"),
     };
 
     public interface Callbacks {
@@ -93,7 +94,7 @@ public final class FreedomControlsManager {
             def.put("opacity_pct", 72);
             def.put("sensitivity_pct", 100);
             def.put("toggle_sneak", presetId == 7); // Safe-crouch default ON for Speed Builder
-            def.put("split_touch", presetId != 1 && presetId != 2 && presetId != 8);
+            def.put("split_touch", presetId != 1 && presetId != 2 && presetId != 8 && presetId != 10);
             def.put("positions", new JSONObject());
         } catch (Throwable ignored) {}
         return def;
@@ -233,7 +234,7 @@ public final class FreedomControlsManager {
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
-        title.setText("FREEDOM CONTROLS  //  10 BEDROCK + JAVA PRESETS");
+        title.setText("Controls  •  11 Presets");
         title.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         title.setTypeface(Typeface.DEFAULT_BOLD);

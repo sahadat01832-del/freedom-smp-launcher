@@ -2301,9 +2301,17 @@ impl Settings {
                 set_all_modes(self, Control::Sprint, 0.11, 0.42, 0.105);
                 self.custom_buttons.push(mk_custom("action:key.togglePerspective", "F5", 0.66, 0.07, 0.08));
             }
+            10 => {
+                // 11. Old Default (Classic MCPE) — exact original untouched layout & classic textures.
+                self.mode = Mode::Dpad;
+                self.split_controls = false;
+                self.dynamic_joystick = false;
+                self.sprint_with_joystick = false;
+                self.preset_name = "Old Default (Classic)".into();
+            }
             _ => {}
         }
-        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 9));
+        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 10));
         self.sanitize();
         let _ = self.save();
     }

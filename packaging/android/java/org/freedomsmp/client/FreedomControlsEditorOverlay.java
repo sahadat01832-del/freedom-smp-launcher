@@ -86,7 +86,7 @@ public final class FreedomControlsEditorOverlay {
         final int[] opacityPct = {Math.max(20, Math.min(100, cfg.optInt("opacity_pct", 72)))};
         final int[] sensPct = {Math.max(25, Math.min(250, cfg.optInt("sensitivity_pct", 100)))};
         final boolean[] toggleSneak = {cfg.optBoolean("toggle_sneak", presetId == 7)};
-        final boolean[] splitTouch = {cfg.optBoolean("split_touch", presetId != 1 && presetId != 2 && presetId != 8)};
+        final boolean[] splitTouch = {cfg.optBoolean("split_touch", presetId != 1 && presetId != 2 && presetId != 8 && presetId != 10)};
 
         final List<DraggableNode> nodes = loadInitialNodes(presetId, cb, cfg);
 
