@@ -240,8 +240,17 @@ pub fn install(home: &Path) {
             format!("{info}")
         };
         let bt = std::backtrace::Backtrace::force_capture();
+        // Graphics adapter, backend, render settings and resource packs, so the
+        // report names the exact GPU/backend/shader state that failed.
+        let mut details = String::new();
+        for (key, value) in crate::crash::system_details("client") {
+            let _ = std::fmt::Write::write_fmt(
+                &mut details,
+                format_args!("{key}: {value}\n"),
+            );
+        }
         let body = format!(
-            "=== FREEDOM SMP NATIVE RUST PANIC ===\n             timestamp_ms: {ts}\n             thread: {thread_name}\n             location: {location}\n             message: {payload}\n             --- Backtrace ---\n             {bt}\n"
+            "=== FREEDOM SMP NATIVE RUST PANIC ===\n             timestamp_ms: {ts}\n             thread: {thread_name}\n             location: {location}\n             message: {payload}\n             --- System Details ---\n{details}             --- Backtrace ---\n             {bt}\n"
         );
         if let Ok(mut file) = std::fs::File::create(dir.join("last-rust-panic.txt")) {
             let _ = file.write_all(body.as_bytes());

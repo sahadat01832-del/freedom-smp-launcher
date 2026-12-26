@@ -60,8 +60,10 @@ pub fn flags() -> &'static Phase4Flags {
         target_budget_v2: env_flag(FLAG_TARGET_BUDGET_V2, true),
         // Kept honestly OFF until packed vertex format and dedicated render
         // thread actually drive terrain meshing / ANativeWindow submission.
+        // Greedy meshing also defaults OFF so vanilla sprite clamping and
+        // per-face directional shading stay 100% artifact-free on all GPUs.
         packed_terrain: env_flag(FLAG_PACKED_TERRAIN, false),
-        greedy_mesh: env_flag(FLAG_GREEDY_MESH, true),
+        greedy_mesh: env_flag(FLAG_GREEDY_MESH, false),
         render_thread: env_flag(FLAG_RENDER_THREAD, false),
         frame_governor: env_flag(FLAG_FRAME_GOVERNOR, false),
         pipeline_cache: env_flag(FLAG_PIPELINE_CACHE, true),

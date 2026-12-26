@@ -5272,6 +5272,77 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     /// keeping the list's order (translucent sections go back to front).
     /// `indirect` holds the list's draws from `base`. Leaves the quad
     /// indices bound, as the draws after it expect.
+    /// Opaque terrain first without discard (mobile hidden-surface removal),
+    /// then alpha-cutout terrain with discard, then the rest of the range.
+    fn draw_split_terrain(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        use_vanilla: bool,
+        settled: bool,
+        static_cutout: bool,
+        opaque_draws: u32,
+        cutout_end: u32,
+        end: u32,
+    ) {
+        let base = if use_vanilla {
+            &self.solid_vanilla
+        } else {
+            &self.solid
+        };
+        let active_opaque = if use_vanilla {
+            self.opaque_terrain_vanilla.as_ref()
+        } else {
+            self.opaque_terrain.as_ref()
+        };
+        let active_settled = if use_vanilla {
+            self.settled_terrain_vanilla.as_ref()
+        } else {
+            self.settled_terrain.as_ref()
+        };
+        let active_static_cutout = if use_vanilla {
+            self.static_cutout_vanilla.as_ref()
+        } else {
+            self.static_cutout.as_ref()
+        };
+        let Some((opaque, cutout)) = active_opaque else {
+            pass.set_pipeline(base);
+            self.draw_sections(pass, &self.indirect, 0, 0, end);
+            return;
+        };
+        let (opaque, settled_cutout) = if settled {
+            active_settled
+                .map(|(a, b)| (a, Some(b)))
+                .unwrap_or((opaque, None))
+        } else {
+            (opaque, None)
+        };
+        pass.set_pipeline(opaque);
+        self.draw_sections(pass, &self.indirect, 0, 0, opaque_draws);
+        pass.set_pipeline(if let Some(cutout) = settled_cutout {
+            cutout
+        } else if static_cutout {
+            active_static_cutout.unwrap_or(cutout)
+        } else {
+            cutout
+        });
+        // All three material ranges share the complete
+        // indirect buffer; its draw zero stays draw zero.
+        self.draw_sections(
+            pass,
+            &self.indirect,
+            0,
+            opaque_draws,
+            cutout_end.saturating_sub(opaque_draws),
+        );
+        pass.set_pipeline(base);
+        self.draw_sections(
+            pass,
+            &self.indirect,
+            0,
+            cutout_end,
+            end.saturating_sub(cutout_end),
+        );
+    }
     fn draw_sections(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -7074,9 +7145,10 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         self.phase2_pages.clear();
         self.solid_runs.clear();
         self.phase2_runs.clear();
+        // Opaque-first ordering also runs under occlusion culling: phase 1 is
+        // partitioned by part, phase 2 keeps the single ordered list.
         let split_terrain = self.opaque_terrain.is_some()
             && self.opaque_terrain_on
-            && cull.is_none()
             && visible_lods.is_empty()
             && self.native.is_none()
             && self.pack_post.is_none();
@@ -7094,10 +7166,15 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         let mut cutout_end = 0u32;
         if split_terrain {
             use crate::mesher::Part;
+            // Phase 1 sections draw before the occlusion test; phase 2 after it.
+            let mut phase1_indices = vec![0u32; visible.len()];
             for part in [Part::Opaque, Part::Cutout, Part::All] {
                 let offset = self.draws.len();
                 self.solid_runs.clear();
                 for (i, v) in visible.iter().enumerate() {
+                    if cull.as_ref().is_some_and(|c| !c.first(v.slot)) {
+                        continue;
+                    }
                     let section = self.sections.get(v.slot);
                     let fading = section.fade(now, self.lod_retiring.contains(&v.key)) != 0;
                     let wanted = match (part, section.sides.can_partition(), fading) {
@@ -7108,7 +7185,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     };
                     let start = self.draws.len();
                     let local_eye = eye.map(|eye| eye - Vec3::from(v.origin));
+                    let mut indices = 0u32;
                     let mut draw = |first, quads| {
+                        indices += quads * 6;
                         self.draws.push([
                             quads * 6,
                             1,
@@ -7127,6 +7206,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                         ),
                         None => section.sides.every(wanted, &mut draw),
                     }
+                    phase1_indices[i] += indices;
                     self.solid_runs.push(
                         v.distance,
                         section.page,
@@ -7143,6 +7223,36 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 if part == Part::Cutout {
                     cutout_end = self.draws.len() as u32;
                 }
+            }
+            if let Some(c) = &mut cull {
+                for (i, v) in visible.iter().enumerate() {
+                    if c.first(v.slot) {
+                        c.drawn(i, v.slot, phase1_indices[i]);
+                    }
+                }
+            }
+            // Deferred sections: one ordered list, tested after phase 1.
+            for (i, v) in visible.iter().enumerate() {
+                if cull.as_ref().is_none_or(|c| c.first(v.slot)) {
+                    continue;
+                }
+                let s = self.sections.get(v.slot);
+                let start = self.phase2_draws.len();
+                let mut indices = 0;
+                let (draws, pages) = (&mut self.phase2_draws, &mut self.phase2_pages);
+                facing_runs_from(&s.sides, eye, mirror_low, v.origin, |first, quads| {
+                    indices += quads * 6;
+                    let base = s.start as u32 + first * 4;
+                    draws.push([quads * 6, 0, 0, base, i as u32]);
+                    pages.push((s.page, None));
+                });
+                self.phase2_runs.push(
+                    v.distance,
+                    s.page,
+                    start,
+                    self.phase2_draws.len() - start,
+                    [i as u32, v.slot, indices],
+                );
             }
         } else {
             for (i, v) in visible.iter().enumerate() {
@@ -8368,7 +8478,19 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                             // its pass, or one of their own on Metal), then
                             // what they found in sight, in a pass that loads
                             // both targets (it reads the test's results).
-                            self.draw_sections(&mut pass, &self.indirect, 0, 0, phase1_draws);
+                            if split_terrain && material.is_none() {
+                                self.draw_split_terrain(
+                                    &mut pass,
+                                    use_vanilla_terrain,
+                                    settled_terrain,
+                                    static_cutout,
+                                    opaque_draws,
+                                    cutout_end,
+                                    phase1_draws,
+                                );
+                            } else {
+                                self.draw_sections(&mut pass, &self.indirect, 0, 0, phase1_draws);
+                            }
                             cull.test(&mut pass);
                             drop(pass);
                             cull.test_pass(&mut encoder);
@@ -8395,57 +8517,15 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                             );
                         }
                         None => {
-                            let active_opaque = if use_vanilla_terrain {
-                                self.opaque_terrain_vanilla.as_ref()
-                            } else {
-                                self.opaque_terrain.as_ref()
-                            };
-                            let active_settled = if use_vanilla_terrain {
-                                self.settled_terrain_vanilla.as_ref()
-                            } else {
-                                self.settled_terrain.as_ref()
-                            };
-                            let active_static_cutout = if use_vanilla_terrain {
-                                self.static_cutout_vanilla.as_ref()
-                            } else {
-                                self.static_cutout.as_ref()
-                            };
-                            if split_terrain
-                                && material.is_none()
-                                && let Some((opaque, cutout)) = active_opaque
-                            {
-                                let (opaque, settled_cutout) = if settled_terrain {
-                                    active_settled
-                                        .map(|(a, b)| (a, Some(b)))
-                                        .unwrap_or((opaque, None))
-                                } else {
-                                    (opaque, None)
-                                };
-                                pass.set_pipeline(opaque);
-                                self.draw_sections(&mut pass, &self.indirect, 0, 0, opaque_draws);
-                                pass.set_pipeline(if let Some(cutout) = settled_cutout {
-                                    cutout
-                                } else if static_cutout {
-                                    active_static_cutout.unwrap_or(cutout)
-                                } else {
-                                    cutout
-                                });
-                                // All three material ranges share the complete
-                                // indirect buffer; its draw zero stays draw zero.
-                                self.draw_sections(
+                            if split_terrain && material.is_none() {
+                                self.draw_split_terrain(
                                     &mut pass,
-                                    &self.indirect,
-                                    0,
+                                    use_vanilla_terrain,
+                                    settled_terrain,
+                                    static_cutout,
                                     opaque_draws,
-                                    cutout_end - opaque_draws,
-                                );
-                                pass.set_pipeline(solid_pipeline);
-                                self.draw_sections(
-                                    &mut pass,
-                                    &self.indirect,
-                                    0,
                                     cutout_end,
-                                    solid_draws - cutout_end,
+                                    solid_draws,
                                 );
                             } else {
                                 self.draw_sections(&mut pass, &self.indirect, 0, 0, solid_draws);

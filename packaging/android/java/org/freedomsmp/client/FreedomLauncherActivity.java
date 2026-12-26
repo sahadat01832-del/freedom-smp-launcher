@@ -104,6 +104,7 @@ public final class FreedomLauncherActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         FreedomCrashReporter.install(this);
+        FreedomCrashReporter.syncPendingReportsAsync(this);
         if (FreedomCrashReporter.hasPendingCrashToShow(this)) {
             showLastCrashDialogUi(FreedomCrashReporter.readLastCrash(this));
             return;
@@ -241,6 +242,8 @@ public final class FreedomLauncherActivity extends Activity {
                 if (isFinishing() || isDestroyed()) return;
                 remoteConfig = config;
                 configLoaded = true;
+                // The security API URL is saved now: retry any queued crash reports.
+                FreedomCrashReporter.syncPendingReportsAsync(FreedomLauncherActivity.this);
                 if (splashAnimDone) {
                     handleRemoteConfigReady();
                 }

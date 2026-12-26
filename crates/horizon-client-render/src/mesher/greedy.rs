@@ -18,7 +18,6 @@ use std::collections::HashMap;
 
 /// High alpha nibble marking a section quad whose UVs are in blocks (`* 32`).
 pub const GREEDY_ALPHA_MARK: u32 = 0xE;
-const GREEDY_FLAG: u32 = GREEDY_ALPHA_MARK << 28;
 const GREEDY_MASK: u32 = 0xF000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,9 +30,13 @@ struct Key {
     layer: u16,
     color: u32,
     light: u16,
-    /// Corner offsets in the plane's two axes (0 or 1), in quad vertex order.
+    /// Corner offsets in the plane's U and V axes (0 or 1), in quad vertex order.
     rel_a: [u8; 4],
     rel_b: [u8; 4],
+    /// 1 when U runs along `plane_axes(axis).1` and V along `.0`.
+    /// X-facing faces (East/West) lay U along Z and V along Y, the opposite
+    /// order of the Y/Z-facing ones, so the two orders must not be mixed.
+    swap: u8,
     /// UV corner bits: bit 0 = u is 1, bit 1 = v is 1.
     uv_bits: [u8; 4],
 }
@@ -55,11 +58,20 @@ fn plane_axes(axis: usize) -> (usize, usize) {
     }
 }
 
+/// The plane axes in U, V order for a key.
+fn uv_axes(axis: usize, swap: u8) -> (usize, usize) {
+    let (a, b) = plane_axes(axis);
+    if swap != 0 { (b, a) } else { (a, b) }
+}
+
 fn decode_quad(quad: &[TerrainVertex]) -> Option<(Key, [i32; 2], u32, u32)> {
     let [v0, v1, v2, v3] = [quad[0], quad[1], quad[2], quad[3]];
     let verts = [v0, v1, v2, v3];
-    // A merged quad is already marked and does not merge again.
-    if (v0.color & GREEDY_MASK) == GREEDY_FLAG {
+    // A merged quad is already marked and does not merge again. Fluid quads
+    // carry face + fluid marker in the high alpha nibble (`FLUID_FACE_BITS`,
+    // 8..=13): never merge them, so that marker survives untouched.
+    let high = v0.color >> 28;
+    if (8..=14).contains(&high) {
         return None;
     }
     // Uniform colour, light and layer: keeps AO/light seams impossible.
@@ -110,32 +122,62 @@ fn decode_quad(quad: &[TerrainVertex]) -> Option<(Key, [i32; 2], u32, u32)> {
         }
     }
     let axis = axis?;
-    let (a, b) = plane_axes(axis);
-    let min_a = verts.iter().map(|v| v.pos[a]).fold(f32::INFINITY, f32::min);
-    let max_a = verts.iter().map(|v| v.pos[a]).fold(f32::NEG_INFINITY, f32::max);
-    let min_b = verts.iter().map(|v| v.pos[b]).fold(f32::INFINITY, f32::min);
-    let max_b = verts.iter().map(|v| v.pos[b]).fold(f32::NEG_INFINITY, f32::max);
+    let (a0, b0) = plane_axes(axis);
+    let min_a = verts.iter().map(|v| v.pos[a0]).fold(f32::INFINITY, f32::min);
+    let max_a = verts.iter().map(|v| v.pos[a0]).fold(f32::NEG_INFINITY, f32::max);
+    let min_b = verts.iter().map(|v| v.pos[b0]).fold(f32::INFINITY, f32::min);
+    let max_b = verts.iter().map(|v| v.pos[b0]).fold(f32::NEG_INFINITY, f32::max);
     if (max_a - min_a - 1.0).abs() > 1e-4 || (max_b - min_b - 1.0).abs() > 1e-4 {
         return None;
     }
     if !near_int(min_a) || !near_int(min_b) {
         return None;
     }
-    let ia = min_a.round() as i32;
-    let ib = min_b.round() as i32;
-    if !(0..16).contains(&ia) || !(0..16).contains(&ib) {
+    let ia0 = min_a.round() as i32;
+    let ib0 = min_b.round() as i32;
+    if !(0..16).contains(&ia0) || !(0..16).contains(&ib0) {
         return None;
     }
-    let mut rel_a = [0u8; 4];
-    let mut rel_b = [0u8; 4];
+    let mut rel_a0 = [0u8; 4];
+    let mut rel_b0 = [0u8; 4];
     for (i, v) in verts.iter().enumerate() {
-        let ra = (v.pos[a] - min_a).round();
-        let rb = (v.pos[b] - min_b).round();
+        let ra = (v.pos[a0] - min_a).round();
+        let rb = (v.pos[b0] - min_b).round();
         if !(0.0..=1.0).contains(&ra) || !(0.0..=1.0).contains(&rb) {
             return None;
         }
-        rel_a[i] = ra as u8;
-        rel_b[i] = rb as u8;
+        rel_a0[i] = ra as u8;
+        rel_b0[i] = rb as u8;
+    }
+    // Which plane axis carries U: `terrain_uv` samples U along the first axis
+    // and V along the second. X-facing faces have U along Z and V along Y, so
+    // keep the axes in U, V order or the merged sprite comes out stretched.
+    let (mut u_along_a, mut u_along_b) = (0i32, 0i32);
+    for i in 0..4 {
+        for j in 0..4 {
+            let da = i32::from(rel_a0[i]) - i32::from(rel_a0[j]);
+            let db = i32::from(rel_b0[i]) - i32::from(rel_b0[j]);
+            let du = i32::from(uv_bits[i] & 1) - i32::from(uv_bits[j] & 1);
+            if da.abs() == 1 && db == 0 {
+                u_along_a += du.abs();
+            }
+            if db.abs() == 1 && da == 0 {
+                u_along_b += du.abs();
+            }
+        }
+    }
+    let swap = u_along_b > u_along_a;
+    let (ia, ib) = if swap { (ib0, ia0) } else { (ia0, ib0) };
+    let (rel_a, rel_b) = if swap {
+        (rel_b0, rel_a0)
+    } else {
+        (rel_a0, rel_b0)
+    };
+    // Mirrored or rotated faces do not follow the plane axes: skip them.
+    for i in 0..4 {
+        if (uv_bits[i] & 1) != rel_a[i] || ((uv_bits[i] >> 1) & 1) != rel_b[i] {
+            return None;
+        }
     }
     // Face side from the quad winding: cross(v1-v0, v3-v0).
     let e1 = [
@@ -163,6 +205,7 @@ fn decode_quad(quad: &[TerrainVertex]) -> Option<(Key, [i32; 2], u32, u32)> {
         light: v0.light,
         rel_a,
         rel_b,
+        swap: u8::from(swap),
         uv_bits,
     };
     Some((key, [ia, ib], v0.color, v0.layer as u32))
@@ -218,13 +261,14 @@ pub fn merge_solid(solid: &mut Vec<TerrainVertex>) -> (usize, usize) {
             k.color,
             k.rel_a,
             k.rel_b,
+            k.swap,
             k.uv_bits,
         )
     });
     for key in keys {
         let grid = &groups[&key];
         let mut used = [[false; 16]; 16];
-        let (a, b) = plane_axes(key.axis as usize);
+        let (a, b) = uv_axes(key.axis as usize, key.swap);
         for j in 0..16 {
             for i in 0..16 {
                 if !grid.cells[j][i] || used[j][i] {
@@ -449,6 +493,73 @@ pub(crate) mod tests {
         assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &ao_quad)));
         assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &slab)));
         assert!(solid.chunks_exact(4).any(|q| quad_eq(q, &plant)));
+    }
+
+    /// A full-sprite face on the +X plane: U runs along Z and V along Y.
+    fn x_face(
+        origin: [f32; 3],
+        layer: u16,
+        color: u32,
+        light: u16,
+    ) -> [TerrainVertex; 4] {
+        let [x, y, z] = origin;
+        let pos = [
+            [x, y, z],
+            [x, y, z + 1.0],
+            [x, y + 1.0, z + 1.0],
+            [x, y + 1.0, z],
+        ];
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        std::array::from_fn(|i| TerrainVertex::new(pos[i], uv[i], layer, color, light))
+    }
+
+    #[test]
+    fn x_faces_merge_with_u_along_z_and_v_along_y() {
+        // Two touching East faces (face nibble 5) on the same plane.
+        let color = 0x5F80_C040;
+        let mut solid = Vec::new();
+        for z in 0..2 {
+            solid.extend_from_slice(&x_face([4.0, 0.0, z as f32], 7, color, 0xF000));
+        }
+        let (before, after) = merge_solid(&mut solid);
+        assert_eq!((before, after), (2, 1));
+        assert_eq!(solid.len(), 4);
+        // U spans the two blocks (2 * 32 tiled steps), V spans one block.
+        let us: Vec<u16> = solid.iter().map(|v| v.uv[0]).collect();
+        let vs: Vec<u16> = solid.iter().map(|v| v.uv[1]).collect();
+        assert_eq!(us.iter().copied().min(), Some(0));
+        assert_eq!(us.iter().copied().max(), Some(64));
+        assert_eq!(vs.iter().copied().min(), Some(0));
+        assert_eq!(vs.iter().copied().max(), Some(32));
+        // U follows Z, V follows Y; the normal axis stays at the plane.
+        for v in &solid {
+            assert_eq!(v.pos[0], 4.0);
+            assert_eq!(v.uv[0], (v.pos[2] * 32.0) as u16);
+            assert_eq!(v.uv[1], (v.pos[1] * 32.0) as u16);
+        }
+        let zs: Vec<f32> = solid.iter().map(|v| v.pos[2]).collect();
+        let ys: Vec<f32> = solid.iter().map(|v| v.pos[1]).collect();
+        assert_eq!(zs.iter().cloned().fold(f32::INFINITY, f32::min), 0.0);
+        assert_eq!(zs.iter().cloned().fold(f32::NEG_INFINITY, f32::max), 2.0);
+        assert_eq!(ys.iter().cloned().fold(f32::INFINITY, f32::min), 0.0);
+        assert_eq!(ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max), 1.0);
+    }
+
+    #[test]
+    fn fluid_face_bits_survive_untouched() {
+        // Water quads carry the fluid marker (high nibble 8..=13).
+        let fluid = (0x8u32 | 5) << 28 | 0x0F80_C040;
+        let mut solid = Vec::new();
+        for z in 0..2 {
+            solid.extend_from_slice(&x_face([4.0, 0.0, z as f32], 7, fluid, 0xF000));
+        }
+        let expected = solid.clone();
+        let (before, after) = merge_solid(&mut solid);
+        assert_eq!((before, after), (2, 2));
+        for (a, b) in solid.iter().zip(expected.iter()) {
+            assert_eq!(a.color, b.color, "fluid face bits must not be overwritten");
+            assert_eq!(a.color >> 28, 0xD);
+        }
     }
 
     #[test]

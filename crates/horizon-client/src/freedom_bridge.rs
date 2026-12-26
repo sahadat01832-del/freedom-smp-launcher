@@ -248,7 +248,7 @@ pub fn app_version_code() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(30)
+        .unwrap_or(31)
 }
 
 /// Saved shader choice exported by Java (`FREEDOM_ACTIVE_SHADER`) before
@@ -358,7 +358,7 @@ pub fn phase4_flags_summary() -> String {
         flag("FREEDOM_UI_ZERO_BLOCK", true),
         flag("FREEDOM_TARGET_BUDGET_V2", true),
         flag("FREEDOM_PACKED_TERRAIN", false),
-        flag("FREEDOM_GREEDY_MESH", true),
+        flag("FREEDOM_GREEDY_MESH", false),
         flag("FREEDOM_RENDER_THREAD", false),
         flag("FREEDOM_FRAME_GOVERNOR", false),
         flag("FREEDOM_PIPELINE_CACHE", true),

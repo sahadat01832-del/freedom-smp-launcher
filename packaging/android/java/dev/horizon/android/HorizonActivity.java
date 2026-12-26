@@ -855,6 +855,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
 
     public void firstFrame() {
         org.freedomsmp.client.FreedomCrashReporter.markFirstFrameReached(this);
+        // Upload pending crash reports now that the remote config (security API
+        // URL) is saved and the game thread is running.
+        org.freedomsmp.client.FreedomCrashReporter.syncPendingReportsAsync(this);
         NativeMods.started(this);
         askModPermissions();
         try {
