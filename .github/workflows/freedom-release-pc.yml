@@ -49,9 +49,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-pc-check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-pc-u22-check-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            cargo-pc-check-${{ runner.os }}-
+            cargo-pc-u22-check-${{ runner.os }}-
 
       - name: Set up Rust toolchain
         run: |
@@ -109,11 +109,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-pc-linux-u22-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: cargo-pc-u22-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            cargo-pc-linux-u22-
-            cargo-pc-linux-
-            cargo-pc-check-Linux-
+            cargo-pc-u22-linux-
+            cargo-pc-u22-check-Linux-
 
       - name: Set up Rust toolchain
         run: |
