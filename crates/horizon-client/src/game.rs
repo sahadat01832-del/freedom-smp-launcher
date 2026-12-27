@@ -8049,10 +8049,11 @@ impl Game<'_> {
             if self.screen == Screen::Playing
                 && !self.ui.hide_gui
                 && horizon_client::freedom_bridge::show_coordinates_enabled()
+                && let Some(player) = self.player.as_ref()
             {
-                let bx = self.position.x.floor() as i64;
-                let by = self.position.y.floor() as i64;
-                let bz = self.position.z.floor() as i64;
+                let bx = player.position.x.floor() as i64;
+                let by = player.position.y.floor() as i64;
+                let bz = player.position.z.floor() as i64;
                 let yaw_norm = self.yaw.rem_euclid(360.0);
                 let dir = if (45.0..135.0).contains(&yaw_norm) {
                     "W"
