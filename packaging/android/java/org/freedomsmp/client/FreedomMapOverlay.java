@@ -341,8 +341,9 @@ public final class FreedomMapOverlay {
 
     public void onPause() {
         store.flushDirtyAsync();
-        detachMap();
-        detachCompass();
+        // Hide instead of synchronous removeViewImmediate to avoid Android 11 bg ANR stalls.
+        if (root != null) root.setVisibility(View.GONE);
+        if (compassPill != null) compassPill.setVisibility(View.GONE);
         ui.removeCallbacks(tickTask);
     }
 
@@ -881,6 +882,8 @@ public final class FreedomMapOverlay {
                 wm.addView(compassPill, compassParams);
                 compassAttached = true;
             } catch (Throwable ignored) {}
+        } else {
+            compassPill.setVisibility(View.VISIBLE);
         }
     }
 

@@ -282,7 +282,7 @@ public final class FreedomCrashReporter {
                     if (!desc.isEmpty()) {
                         logSb.append("description: ").append(desc).append('\n');
                     }
-                    String trace = readTraceBounded(info, 8192);
+                    String trace = extractSmartAnrTrace(info, 10240);
                     if (!trace.isEmpty()) {
                         logSb.append("--- Native / ANR Trace ---\n").append(trace).append('\n');
                     }
@@ -321,22 +321,72 @@ public final class FreedomCrashReporter {
         }
     }
 
-    private static String readTraceBounded(ApplicationExitInfo info, int maxBytes) {
+    /**
+     * Reads ApplicationExitInfo trace stream (scanning up to 512 KB) and prioritizes
+     * the header, `"main" prio=...` thread stack, and blocked/waiting/native threads
+     * so ART GC histograms never truncate the real ANR stack trace.
+     */
+    private static String extractSmartAnrTrace(ApplicationExitInfo info, int maxBytes) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "";
         InputStream is = null;
         try {
             is = info.getTraceInputStream();
             if (is == null) return "";
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[1024];
+            byte[] buf = new byte[4096];
             int total = 0;
-            while (total < maxBytes) {
-                int n = is.read(buf, 0, Math.min(buf.length, maxBytes - total));
+            int maxScan = 512 * 1024;
+            while (total < maxScan) {
+                int n = is.read(buf, 0, Math.min(buf.length, maxScan - total));
                 if (n <= 0) break;
                 out.write(buf, 0, n);
                 total += n;
             }
-            return new String(out.toByteArray(), StandardCharsets.UTF_8).trim();
+            String raw = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            if (raw.length() <= maxBytes) return raw.trim();
+
+            StringBuilder header = new StringBuilder();
+            StringBuilder mainThread = new StringBuilder();
+            StringBuilder important = new StringBuilder();
+            String[] lines = raw.split("\n");
+            int section = 0; // 0=header, 1=main, 2=important, 3=other
+            int headerLines = 0;
+            for (String line : lines) {
+                String t = line.trim();
+                boolean isThreadStart = t.startsWith("\"") && (t.contains("prio=") || t.contains("tid="));
+                if (isThreadStart) {
+                    if (t.startsWith("\"main\"")) {
+                        section = 1;
+                    } else if (t.contains("Blocked") || t.contains("BLOCKED")
+                            || t.contains("freedom-") || t.contains("horizon")
+                            || t.contains("RenderThread") || t.contains("Vulkan")) {
+                        section = 2;
+                    } else {
+                        section = 3;
+                    }
+                } else if (section == 0 && (t.startsWith("Start dumping") || t.startsWith("Cumulative")
+                        || t.startsWith("Total ") || t.startsWith("Suspend"))) {
+                    section = 3;
+                }
+
+                if (section == 0 && headerLines < 20) {
+                    header.append(line).append('\n');
+                    headerLines++;
+                } else if (section == 1 && mainThread.length() < 6144) {
+                    mainThread.append(line).append('\n');
+                } else if (section == 2 && important.length() < 3584) {
+                    important.append(line).append('\n');
+                }
+            }
+            StringBuilder combined = new StringBuilder();
+            if (header.length() > 0) combined.append(header).append('\n');
+            if (mainThread.length() > 0) combined.append(mainThread).append('\n');
+            if (important.length() > 0) combined.append(important);
+            String res = combined.toString().trim();
+            if (res.isEmpty()) {
+                return raw.substring(0, Math.min(raw.length(), maxBytes)).trim();
+            }
+            return res.length() > maxBytes ? res.substring(0, maxBytes).trim() : res;
         } catch (Throwable ignored) {
             return "";
         } finally {

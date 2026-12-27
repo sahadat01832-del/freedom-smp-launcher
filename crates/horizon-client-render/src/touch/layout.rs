@@ -2309,9 +2309,75 @@ impl Settings {
                 self.sprint_with_joystick = false;
                 self.preset_name = "Old Default (Classic)".into();
             }
+            11 => {
+                // 12. Playz Anik PE — friend's authentic mobile PE Claw/PvP layout.
+                self.mode = Mode::Dpad;
+                self.split_controls = true;
+                self.dynamic_joystick = false;
+                self.sprint_with_joystick = false;
+                self.sprint_button = true;
+                self.toggle_sprint = true;
+                self.offhand_button = true;
+                self.shield_button = false;
+                self.button_visibility[Control::Attack as usize] = 1;
+                self.button_visibility[Control::Use as usize] = 1;
+                self.preset_name = "Playz Anik PE".into();
+
+                // Left swipeable D-Pad + Sneak (toggle) + Sprint (toggle) + Offhand + Inv
+                set_all_modes(self, Control::Move, 0.11, 0.56, 0.30);
+                set_all_modes(self, Control::Sneak, 0.12, 0.87, 0.095);
+                set_all_modes(self, Control::Sprint, 0.15, 0.34, 0.10);
+                set_all_modes(self, Control::Offhand, 0.05, 0.34, 0.095);
+                set_all_modes(self, Control::Inventory, 0.15, 0.17, 0.095);
+                for i in 0..3 {
+                    self.layouts[i][Control::Sneak as usize].toggleable = true;
+                    self.layouts[i][Control::Sprint as usize].toggleable = true;
+                }
+                // Large claw-reachable Attack (LMB), Use (RMB) & top-right Jump (Space)
+                set_all_modes(self, Control::Attack, 0.29, 0.09, 0.13);
+                set_all_modes(self, Control::Use, 0.28, 0.28, 0.13);
+                set_all_modes(self, Control::Jump, 0.81, 0.11, 0.15);
+                // Top utility controls
+                set_all_modes(self, Control::Pause, 0.04, 0.05, 0.075);
+                set_all_modes(self, Control::Chat, 0.11, 0.05, 0.075);
+                set_all_modes(self, Control::Perspective, 0.54, 0.05, 0.072);
+
+                // Custom utility & friend's quick PvP/survival buttons (all valid native tokens)
+                let mk_multi = |k1: &str, k2: &str, k3: &str, label: &str, x: f32, y: f32, size: f32| {
+                    let mut b = mk_custom(k1, label, x, y, size);
+                    b.second_key = k2.to_owned();
+                    b.third_key = k3.to_owned();
+                    b
+                };
+                self.custom_buttons.push(mk_custom("action:key.playerlist", "TAB", 0.36, 0.05, 0.075));
+                self.custom_buttons.push(mk_custom("key.keyboard.u", "FREE", 0.43, 0.05, 0.072));
+                self.custom_buttons.push(mk_custom("key.keyboard.c", "ZOOM", 0.49, 0.05, 0.072));
+                self.custom_buttons.push(mk_custom("action:key.drop", "Q", 0.62, 0.05, 0.075));
+                self.custom_buttons.push(mk_custom("action:key.pickItem", "PICK", 0.88, 0.05, 0.070));
+                self.custom_buttons.push(mk_custom("action:key.toggleGui", "HUD", 0.94, 0.05, 0.068));
+
+                // Quick PvP/Survival action buttons from friend's layout
+                self.custom_buttons.push(mk_multi("action:key.hotbar.7", "action:key.attack", "action:key.hotbar.6", "SPEAR", 0.35, 0.32, 0.080));
+                self.custom_buttons.push(mk_multi("action:key.hotbar.9", "action:key.use", "", "EAT", 0.49, 0.28, 0.080));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "ELY", 0.26, 0.49, 0.080));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.9", "RCKT", 0.06, 0.70, 0.088));
+                self.custom_buttons.push(mk_multi("action:key.hotbar.4", "action:key.jump", "action:key.use", "MACE", 0.80, 0.62, 0.115));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "S2", 0.64, 0.40, 0.078));
+
+                // Bottom direct Hotbar 1-9 strip
+                let hb_keys = [
+                    "action:key.hotbar.1", "action:key.hotbar.2", "action:key.hotbar.3",
+                    "action:key.hotbar.4", "action:key.hotbar.5", "action:key.hotbar.6",
+                    "action:key.hotbar.7", "action:key.hotbar.8", "action:key.hotbar.9",
+                ];
+                for (i, hk) in hb_keys.iter().enumerate() {
+                    let hx = 0.27 + (i as f32) * 0.078;
+                    self.custom_buttons.push(mk_custom(hk, &(i + 1).to_string(), hx, 0.81, 0.072));
+                }
+            }
             _ => {}
         }
-        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 10));
+        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 11));
         self.sanitize();
         let _ = self.save();
     }

@@ -1182,6 +1182,13 @@ public final class HorizonActivity extends android.app.NativeActivity {
             }
             return;
         }
+        if (request == org.freedomsmp.client.FreedomControlsManager.REQ_IMPORT_LAYOUT) {
+            if (result == -1 && data != null && data.getData() != null) {
+                org.freedomsmp.client.FreedomControlsManager.handleImportedLayoutUri(
+                        this, data.getData(), controlsCallbacks);
+            }
+            return;
+        }
         if (request != 4101 && request != 4102 && request != 4103) return;
         try {
             android.net.Uri uri = (data == null) ? null : data.getData();

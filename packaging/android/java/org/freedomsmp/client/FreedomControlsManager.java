@@ -60,7 +60,9 @@ public final class FreedomControlsManager {
         new PresetDef(8, "2-Thumb", "Casual 2-Thumb", "Spacious 2-thumb joystick, Auto-Jump, clean HUD", "CHILL"),
         new PresetDef(9, "Elytra", "Elytra & Parkour", "Firework Boost (Use), free-look, snap Jump, sprint-lock", "TRAVEL"),
         new PresetDef(10, "Old Default", "Old Default (Classic)", "Exact original classic MCPE look & D-Pad layout", "CLASSIC"),
+        new PresetDef(11, "Anik PE", "Playz Anik PE", "Friend's PE Claw/PvP: W/A/S/D, Hotbar 1-9, Eat/Ely/Rocket/Spear/Mace", "CUSTOM"),
     };
+    public static final int REQ_IMPORT_LAYOUT = 4402;
 
     public interface Callbacks {
         void onApplyPreset(int presetId);
@@ -168,6 +170,14 @@ public final class FreedomControlsManager {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         hdr.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        Button importSm = FreedomGlassKit.makeSmallButton(activity, "Import", 0, v -> {
+            launchLayoutImportPicker(activity);
+        });
+        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        impLp.rightMargin = FreedomGlassKit.dp(activity, 5);
+        hdr.addView(importSm, impLp);
+
         hdr.addView(FreedomGlassKit.makeSmallButton(activity, "Customize Layout", FreedomGlassKit.ICE, v -> {
             if (onBeforeOpenEditor != null) onBeforeOpenEditor.run();
             FreedomControlsEditorOverlay.show(activity, activeId, cb, onChanged);
@@ -234,7 +244,7 @@ public final class FreedomControlsManager {
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
-        title.setText("Controls  •  11 Presets");
+        title.setText("Controls  •  12 Presets");
         title.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -306,27 +316,33 @@ public final class FreedomControlsManager {
         };
         rebuild[0].run();
 
-        // Bottom actions bar: Edit Active | Reset Active
+        // Bottom actions bar: Edit Active | Import | Reset Active
         LinearLayout foot = new LinearLayout(activity);
         foot.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         flp.topMargin = StarkHudKit.dp(activity, 6);
-        Button editBtn = StarkHudKit.makeArmorBtn(activity, "Edit Active Layout", StarkHudKit.COL_CYAN, v -> {
+        Button editBtn = StarkHudKit.makeArmorBtn(activity, "Edit Active", StarkHudKit.COL_CYAN, v -> {
             int cur = getActivePresetId(activity);
             close.run();
             FreedomControlsEditorOverlay.show(activity, cur, cb, null);
         });
-        Button resetBtn = StarkHudKit.makeArmorBtn(activity, "Reset Preset", StarkHudKit.COL_ROSE, v -> {
+        Button importBtn = StarkHudKit.makeArmorBtn(activity, "Import JSON/ZIP", StarkHudKit.COL_GOLD, v -> {
+            launchLayoutImportPicker(activity);
+        });
+        Button resetBtn = StarkHudKit.makeArmorBtn(activity, "Reset", StarkHudKit.COL_ROSE, v -> {
             int cur = getActivePresetId(activity);
             resetPresetConfig(activity, cur, cb);
-            Toast.makeText(activity, "Reset: " + PRESETS[cur].name, Toast.LENGTH_SHORT).show();
+            FreedomGlassKit.showToast(activity, "Reset: " + PRESETS[cur].name, FreedomGlassKit.GOLD);
             rebuild[0].run();
         });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f);
-        lp1.rightMargin = StarkHudKit.dp(activity, 6);
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        lp1.rightMargin = StarkHudKit.dp(activity, 5);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+        lp2.rightMargin = StarkHudKit.dp(activity, 5);
         foot.addView(editBtn, lp1);
-        foot.addView(resetBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        foot.addView(importBtn, lp2);
+        foot.addView(resetBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
         panel.addView(foot, flp);
 
         int sw = activity.getResources().getDisplayMetrics().widthPixels;
@@ -345,5 +361,172 @@ public final class FreedomControlsManager {
                 PixelFormat.TRANSLUCENT);
         wp.token = token;
         try { wm.addView(scrim, wp); } catch (Throwable ignored) {}
+    }
+
+    /** Launches Android document picker to import a Pojav/Zalith control .json or .zip layout. */
+    public static void launchLayoutImportPicker(Activity activity) {
+        if (activity == null || activity.isFinishing()) return;
+        try {
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(android.content.Intent.EXTRA_MIME_TYPES,
+                    new String[]{"application/json", "application/zip", "text/plain", "application/octet-stream"});
+            activity.startActivityForResult(intent, REQ_IMPORT_LAYOUT);
+        } catch (Throwable err) {
+            FreedomGlassKit.showToast(activity, "File picker unavailable", FreedomGlassKit.CORAL);
+        }
+    }
+
+    /** Reads an imported Pojav/Zalith .json or .zip layout off the UI thread and applies it to Preset #12. */
+    public static void handleImportedLayoutUri(
+            final Activity activity, final android.net.Uri uri, final Callbacks cb) {
+        if (activity == null || uri == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                String jsonText = readLayoutJsonFromUri(activity, uri);
+                if (jsonText == null || jsonText.trim().isEmpty()) {
+                    activity.runOnUiThread(() ->
+                            FreedomGlassKit.showToast(activity, "No layout.json found in file", FreedomGlassKit.CORAL));
+                    return;
+                }
+                JSONObject root = new JSONObject(jsonText);
+                JSONObject cfg;
+                int importedCount = 0;
+                if (root.has("mControlDataList") || root.has("controlDataList")) {
+                    org.json.JSONArray list = root.optJSONArray("mControlDataList");
+                    if (list == null) list = root.optJSONArray("controlDataList");
+                    cfg = convertPojavLayoutToConfig(list);
+                    importedCount = list != null ? list.length() : 0;
+                } else {
+                    cfg = root;
+                    JSONObject pos = root.optJSONObject("positions");
+                    importedCount = pos != null ? pos.length() : 1;
+                }
+                final int targetPreset = 11; // Preset #12 (Playz Anik PE / Imported Custom)
+                savePresetConfig(activity, targetPreset, cfg);
+                prefs(activity).edit().putString("imported_layout_raw_json", jsonText).apply();
+                final int finalCount = importedCount;
+                activity.runOnUiThread(() -> {
+                    if (cb != null) {
+                        cb.onApplyPreset(targetPreset);
+                        cb.onApplyConfigJson(cfg.toString());
+                    }
+                    FreedomGlassKit.showToast(activity,
+                            "Imported layout (" + finalCount + " controls) into #12!",
+                            FreedomGlassKit.EMERALD);
+                });
+            } catch (Throwable err) {
+                activity.runOnUiThread(() ->
+                        FreedomGlassKit.showToast(activity, "Invalid layout file: " + err.getMessage(),
+                                FreedomGlassKit.CORAL));
+            }
+        }, "freedom-layout-import");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String readLayoutJsonFromUri(Context ctx, android.net.Uri uri) throws Exception {
+        byte[] data;
+        try (java.io.InputStream is = ctx.getContentResolver().openInputStream(uri)) {
+            if (is == null) return null;
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            int maxBytes = 2 * 1024 * 1024;
+            while ((n = is.read(buf)) > 0 && bos.size() < maxBytes) {
+                bos.write(buf, 0, n);
+            }
+            data = bos.toByteArray();
+        }
+        // Detect ZIP magic header (PK\x03\x04)
+        if (data.length >= 4 && data[0] == 0x50 && data[1] == 0x4B && data[2] == 0x03 && data[3] == 0x04) {
+            try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(data))) {
+                java.util.zip.ZipEntry entry;
+                String firstJson = null;
+                while ((entry = zis.getNextEntry()) != null) {
+                    if (entry.isDirectory()) continue;
+                    String nm = entry.getName().toLowerCase(java.util.Locale.ROOT);
+                    if (nm.endsWith(".json")) {
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = zis.read(buf)) > 0 && bos.size() < 2 * 1024 * 1024) {
+                            bos.write(buf, 0, n);
+                        }
+                        String content = bos.toString("UTF-8");
+                        if (nm.endsWith("layout.json")) return content;
+                        if (firstJson == null) firstJson = content;
+                    }
+                }
+                return firstJson;
+            }
+        }
+        return new String(data, "UTF-8");
+    }
+
+    private static double parsePojavCoord(JSONObject item, String key, String fallbackKey, double def) {
+        Object raw = item.has(key) ? item.opt(key) : item.opt(fallbackKey);
+        if (raw instanceof Number) return ((Number) raw).doubleValue();
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(-?\\d+(?:\\.\\d+)?)").matcher(s);
+            if (m.find()) {
+                try {
+                    double v = Double.parseDouble(m.group(1));
+                    // Handle percentages or 0..1 ratios cleanly
+                    if (v > 1.0 && v <= 100.0 && s.contains("%")) return v / 100.0;
+                    return v;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return def;
+    }
+
+    private static JSONObject convertPojavLayoutToConfig(org.json.JSONArray list) throws Exception {
+        JSONObject cfg = new JSONObject();
+        JSONObject positions = new JSONObject();
+        float opacitySum = 0f;
+        int opacityCount = 0;
+        boolean toggleSneak = false;
+        if (list != null) {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject item = list.optJSONObject(i);
+                if (item == null) continue;
+                double nx = parsePojavCoord(item, "dynamicX", "nx", 0.5);
+                double ny = parsePojavCoord(item, "dynamicY", "ny", 0.5);
+                nx = Math.max(0.04, Math.min(0.96, nx));
+                ny = Math.max(0.05, Math.min(0.95, ny));
+                float op = (float) item.optDouble("opacity", -1.0);
+                if (op >= 0.05f && op <= 1.0f) {
+                    opacitySum += op;
+                    opacityCount++;
+                }
+                org.json.JSONArray keys = item.optJSONArray("keycodes");
+                if (keys != null && keys.length() > 0) {
+                    int kc = keys.optInt(0, 0);
+                    org.json.JSONArray pos = new org.json.JSONArray().put(nx).put(ny);
+                    if (kc == 62) positions.put("c_1", pos);      // Space -> Jump
+                    else if (kc == 59) {                          // Shift -> Sneak
+                        positions.put("c_2", pos);
+                        if (item.optBoolean("isToggle", false)) toggleSneak = true;
+                    } else if (kc == 46) positions.put("c_3", pos); // R -> Sprint
+                    else if (kc == -3) positions.put("c_4", pos); // LMB -> Attack
+                    else if (kc == -4) positions.put("c_5", pos); // RMB -> Use
+                    else if (kc == 34) positions.put("c_10", pos);// F -> Offhand
+                    else if (kc == 33) positions.put("c_6", pos); // E -> Inventory
+                    else if (kc == 48) positions.put("c_7", pos); // T -> Chat
+                    else if (kc == 111) positions.put("c_8", pos);// Esc -> Pause
+                }
+            }
+        }
+        int avgOp = opacityCount > 0 ? Math.max(25, Math.min(100, Math.round((opacitySum / opacityCount) * 100f))) : 72;
+        cfg.put("size_pct", 100);
+        cfg.put("opacity_pct", avgOp);
+        cfg.put("sensitivity_pct", 100);
+        cfg.put("toggle_sneak", toggleSneak);
+        cfg.put("split_touch", true);
+        cfg.put("positions", positions);
+        return cfg;
     }
 }

@@ -128,7 +128,7 @@ public final class FreedomGraphicsProbe {
                         .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                         .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                         .putInt(KEY_LAST_SEEN_VERSION, (int) version)
-                        .commit();
+                        .apply();
             }
         } catch (Throwable ignored) {}
         int pending = sp.getInt(KEY_BOOT_PENDING, 0);
@@ -354,7 +354,7 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void markBootPending(Context ctx, int tier) {
-        prefs(ctx).edit().putInt(KEY_BOOT_PENDING, tier).commit();
+        prefs(ctx).edit().putInt(KEY_BOOT_PENDING, tier).apply();
     }
 
     public static void markBootSucceeded(Context ctx) {
@@ -615,7 +615,7 @@ public final class FreedomGraphicsProbe {
                 .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                 .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                 .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
-                .commit();
+                .apply();
     }
 
     public static String tierLabel(int tier) {
@@ -744,7 +744,7 @@ public final class FreedomGraphicsProbe {
                 .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                 .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                 .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
-                .commit();
+                .apply();
     }
 
     private static boolean isBudgetDeviceInternal(Context ctx, String renderer, String vendor, long ramMb) {
@@ -777,7 +777,7 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void markSessionStarted(Context ctx) {
-        prefs(ctx).edit().putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, false).commit();
+        prefs(ctx).edit().putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, false).apply();
     }
 
     public static void markSessionHealthy(Context ctx) {

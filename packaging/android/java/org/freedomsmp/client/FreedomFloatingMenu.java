@@ -91,8 +91,9 @@ public final class FreedomFloatingMenu {
     }
 
     public static final int REQ_RECORD_AUDIO = 4401;
-    private static final int SAMPLE_RATE = 48000;
-    private static final int FRAME_SAMPLES = 960; // 20ms @ 48kHz
+    // Must match libpumpkin_voice.so (IMA-ADPCM mono/stereo codec runs at 16 kHz / 20 ms = 320 samples).
+    private static final int SAMPLE_RATE = 16000;
+    private static final int FRAME_SAMPLES = 320; // 20ms @ 16kHz (mono 320 / stereo 640 shorts)
     private static final long POLL_OPEN_MS = 800L;
     private static final long POLL_CLOSED_MS = 3000L;
     private static final String DEFAULT_VOICE_HOST = "stalling-malaria.tun.ply.gg";
@@ -634,6 +635,12 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 if (st == null) return;
+                if (st.tokenHex != null && !st.tokenHex.isEmpty()) {
+                    String savedTok = prefs.getTokenHex();
+                    if (!st.tokenHex.equals(savedTok)) {
+                        prefs.setTokenHex(st.tokenHex);
+                    }
+                }
                 long nowMs = System.currentTimeMillis();
                 if (inMultiplayerSession && (nowMs - lastBadgeSyncMs) >= 15000L && mapOverlay != null) {
                     lastBadgeSyncMs = nowMs;
@@ -851,11 +858,8 @@ public final class FreedomFloatingMenu {
         stopAudioLoops();
         closeMiniDock();
         closePanelImmediate();
+        // Avoid synchronous removeViewImmediate binder stalls during rapid Android 11 bg transitions.
         detachOrbWindow();
-        if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)) {
-            hardDetachPanelWindow();
-            hardDetachOrbWindow();
-        }
         hideRestoreCornerPill();
         if (mapOverlay != null) mapOverlay.onPause();
     }
@@ -1080,8 +1084,8 @@ public final class FreedomFloatingMenu {
                 } catch (Throwable err) {
                     res = "ERR:" + err.getMessage();
                 }
-                if (res != null && res.startsWith("OK:")) {
-                    String tok = res.substring(3).trim();
+                if (res != null && ("OK".equals(res) || res.startsWith("OK:"))) {
+                    String tok = res.startsWith("OK:") ? res.substring(3).trim() : "";
                     if (!tok.isEmpty()) prefs.setTokenHex(tok);
                     voiceDiagStatus = "Connected";
                     try { eng.requestShopSync(); } catch (Throwable ignored) {}
@@ -1089,7 +1093,7 @@ public final class FreedomFloatingMenu {
                         @Override
                         public void run() {
                             if (destroyed || activity.isFinishing()) return;
-                            Toast.makeText(activity, "Freedom SMP Voice & Shop connected!", Toast.LENGTH_SHORT).show();
+                            FreedomGlassKit.showToast(activity, "3D Voice & Shop connected!", FreedomGlassKit.EMERALD);
                             if (hasMicPermission()) startAudioLoops();
                             pollVoiceAsync();
                             ui.removeCallbacks(pollScheduleTask);

@@ -356,9 +356,11 @@ impl TouchControls {
                     let size = (place.size * self.settings.button_scale)
                         .min(aspect)
                         .min(1.0);
+                    let lo_x = (size / aspect.max(0.01) / 2.0).min(0.5);
+                    let lo_y = (size / 2.0).min(0.5);
                     place.center = [
-                        center[0].clamp(size / aspect / 2.0, 1.0 - size / aspect / 2.0),
-                        center[1].clamp(size / 2.0, 1.0 - size / 2.0),
+                        center[0].clamp(lo_x, (1.0 - lo_x).max(lo_x)),
+                        center[1].clamp(lo_y, (1.0 - lo_y).max(lo_y)),
                     ];
                 }
                 Drag::Slider(index) => {
@@ -741,9 +743,11 @@ impl TouchControls {
                             center = center.map(|v| (v * 40.0).round() / 40.0);
                         }
                         let size = (place.size * scale).min(aspect).min(1.0);
+                        let lo_x = (size / aspect.max(0.01) / 2.0).min(0.5);
+                        let lo_y = (size / 2.0).min(0.5);
                         place.center = [
-                            center[0].clamp(size / aspect / 2.0, 1.0 - size / aspect / 2.0),
-                            center[1].clamp(size / 2.0, 1.0 - size / 2.0),
+                            center[0].clamp(lo_x, (1.0 - lo_x).max(lo_x)),
+                            center[1].clamp(lo_y, (1.0 - lo_y).max(lo_y)),
                         ];
                     }
                     Drag::Slider(option) => {
