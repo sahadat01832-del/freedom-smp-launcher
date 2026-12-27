@@ -31,6 +31,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeApplyGraphicsPreset(int presetId);
     private native void nativeApplyShader(String shaderFile);
     private native void nativeSetFpsOverlay(boolean enabled);
+    private native void nativeSetShowCoordinates(boolean enabled);
     private native void nativeOnLowMemory();
     private native void nativeTrimMemory(int level);
     private native void nativeSetTargetFps(int fps);
@@ -212,6 +213,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
     @Override protected void onCreate(android.os.Bundle savedInstanceState) {
         org.freedomsmp.client.FreedomCrashReporter.install(this);
         org.freedomsmp.client.FreedomCrashReporter.markLaunchStarted(this);
+        try {
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Throwable ignored) {}
         android.content.Intent it = getIntent();
         if (it != null) {
             freedomTier = it.getIntExtra("freedom_tier", 1);
@@ -261,8 +265,26 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_RENDER_DISTANCE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderDistancePref(this)), true);
             // Restore the saved built-in shader across relaunches ("" = OFF).
+            // Sync any quick-toggle made inside the pre-game Rust launcher.
             String savedShader = org.freedomsmp.client.FreedomGraphicsProbe.getActiveShader(this);
+            try {
+                java.io.File rustShaderFile = new java.io.File(getFilesDir(), "freedom_active_shader.txt");
+                if (rustShaderFile.isFile()) {
+                    String rustChoice = new String(
+                            java.nio.file.Files.readAllBytes(rustShaderFile.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8).trim();
+                    if (!rustChoice.equals(savedShader)) {
+                        savedShader = rustChoice;
+                        org.freedomsmp.client.FreedomGraphicsProbe.saveActiveShader(this, savedShader);
+                    }
+                }
+            } catch (Throwable ignored) {}
             android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", savedShader != null ? savedShader : "", true);
+            try {
+                boolean showCoords = getSharedPreferences("freedom_ui_prefs", MODE_PRIVATE)
+                        .getBoolean("show_coordinates_hud", true);
+                nativeSetShowCoordinates(showCoords);
+            } catch (Throwable ignored) {}
             android.system.Os.setenv("FREEDOM_APP_VERSION_CODE", String.valueOf(BuildConfig.VERSION_CODE), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
@@ -343,6 +365,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     }
                     @Override public void onToggleFps(boolean enabled) {
                         try { nativeSetFpsOverlay(enabled); } catch (Throwable ignored) {}
+                    }
+                    @Override public void onToggleShowCoordinates(boolean enabled) {
+                        try { nativeSetShowCoordinates(enabled); } catch (Throwable ignored) {}
                     }
                     @Override public void onResetAutoGraphics() {
                         resetAutoGraphics();
@@ -1045,6 +1070,21 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 });
     }
 
+    private boolean gameStateApplied = false;
+
+    /** Reports active gameplay to Android GameManager (API 31+) without per-frame IPC. */
+    private void reportGameStateIfNeeded() {
+        if (gameStateApplied || android.os.Build.VERSION.SDK_INT < 31) return;
+        gameStateApplied = true;
+        try {
+            android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+            if (gm != null && android.os.Build.VERSION.SDK_INT >= 33) {
+                gm.setGameState(new android.app.GameState(
+                        false, android.app.GameState.MODE_GAMEPLAY_INTERRUPTIBLE));
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override protected void onResume() {
         super.onResume();
         activityPaused = false;
@@ -1058,6 +1098,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         applyImmersiveFullscreen();
         applyHighRefreshRate(this,
                 org.freedomsmp.client.FreedomGraphicsProbe.getDisplayHzPref(this));
+        reportGameStateIfNeeded();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {

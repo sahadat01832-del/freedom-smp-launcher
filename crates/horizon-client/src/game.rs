@@ -8045,6 +8045,46 @@ impl Game<'_> {
             self.draw_debug_overlay(b, safe_size);
             self.frame_graph
                 .draw(self.settings.horizon.overlay, b, &self.gui.atlas);
+            // Live In-Game XYZ Coordinates Pill (ON by default, notch/cutout safe, zero GC/JNI).
+            if self.screen == Screen::Playing
+                && !self.ui.hide_gui
+                && horizon_client::freedom_bridge::show_coordinates_enabled()
+            {
+                let bx = self.position.x.floor() as i64;
+                let by = self.position.y.floor() as i64;
+                let bz = self.position.z.floor() as i64;
+                let yaw_norm = self.yaw.rem_euclid(360.0);
+                let dir = if (45.0..135.0).contains(&yaw_norm) {
+                    "W"
+                } else if (135.0..225.0).contains(&yaw_norm) {
+                    "N"
+                } else if (225.0..315.0).contains(&yaw_norm) {
+                    "E"
+                } else {
+                    "S"
+                };
+                let label = format!("XYZ: {bx}, {by}, {bz}  {dir}");
+                let tw = self.gui.atlas.font.width(&label);
+                let pill_w = tw + 12.0;
+                let pill_h = 13.0;
+                let px = 6.0;
+                let py = if self.settings.horizon.overlay != horizon_client::graphics::Overlay::Off {
+                    23.0
+                } else {
+                    6.0
+                };
+                b.fill(&self.gui.atlas, px, py, pill_w, pill_h, horizon_client::hud::rgba(11, 16, 27, 190));
+                b.fill(&self.gui.atlas, px, py, pill_w, 1.0, horizon_client::hud::rgba(255, 255, 255, 36));
+                b.fill(&self.gui.atlas, px, py + pill_h - 1.0, pill_w, 1.0, horizon_client::hud::rgba(255, 255, 255, 20));
+                b.text_styled(
+                    &self.gui.atlas,
+                    &horizon_client::text::Text::literal(label),
+                    px + 6.0,
+                    py + 2.5,
+                    horizon_client::hud::rgba(226, 232, 240, 255),
+                    false,
+                );
+            }
         });
         self.draw_pad_cursor(&mut batch);
         self.resolve_inline_profiles(&batch.inline_profiles);
@@ -10923,11 +10963,12 @@ impl Game<'_> {
         // Particles (ParticleEngine.extract): camera-facing quads.
         self.mark_stage(out.len(), "PARTICLES");
         let world = &self.world;
-        self.particles.render(
+        self.particles.render_culled(
             camera,
             self.yaw,
             self.pitch,
             alpha as f32,
+            self.view_frustum.as_ref(),
             &|b| world.light(b[0], b[1], b[2]),
             &mut out,
         );
@@ -16242,9 +16283,13 @@ impl Game<'_> {
                 let interactive = self.screen != Screen::Playing
                     || self.last_input.elapsed() < Duration::from_millis(120);
                 let effective_chunk_updates = if horizon_client::freedom_bridge::safe_mode_active() {
-                    2usize
+                    8usize
                 } else if horizon_client::freedom_bridge::low_ram_budget_active() {
-                    if g.chunk_updates == 0 { 4 } else { (g.chunk_updates as usize).min(4) }
+                    if g.chunk_updates == 0 {
+                        32
+                    } else {
+                        (g.chunk_updates as usize).clamp(16, 96)
+                    }
                 } else {
                     g.chunk_updates as usize
                 };
@@ -16932,14 +16977,9 @@ impl Game<'_> {
                             touch.location.y as f32 / size.height.max(1) as f32,
                         ])
                     {
+                        // Original bottom hotbar (and compact 7-9 strip): ONLY switch slot.
+                        // Never fire Attack/Use or leak pointer events to the world behind it.
                         self.selected = slot;
-                        // Respect 1-click Switch + Attack / Switch + Use on bottom compact slots too!
-                        let act = self.pad.touch.settings.hotbar_tap_actions[slot.min(8)];
-                        if act == 1 {
-                            self.android_custom_token_tap("action:key.attack");
-                        } else if act == 2 {
-                            self.android_custom_token_tap("action:key.use");
-                        }
                         self.pad.touch.ignore(touch.id);
                         return;
                     }

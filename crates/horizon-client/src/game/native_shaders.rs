@@ -75,7 +75,42 @@ impl Game<'_> {
                 .map_err(|p| p.iter().map(ToString::to_string).collect::<Vec<String>>())?;
             // The player's values (the pack's Shader Options page), else the defaults.
             let options = &pack.manifest.options;
-            let values = horizon_client::shader_pack_list::load_values(path, options);
+            let mut values = horizon_client::shader_pack_list::load_values(path, options);
+            // Freedom Native Shader: keep shadow & planar mirror options locked to `perf_tier`
+            // (0=Fast shadowless, 1=Balanced 512px/56m shadows, 2=Ultra 1024px/96m shadows + mirror).
+            if pack.manifest.id == "freedom_native" {
+                let tier = options
+                    .iter()
+                    .position(|o| o.id == "perf_tier")
+                    .and_then(|i| values.get(i).copied())
+                    .map(|v| v.round().clamp(0.0, 2.0) as u32)
+                    .unwrap_or(0);
+                let set_opt = |vals: &mut Vec<f64>, id: &str, v: f64| {
+                    if let Some(idx) = options.iter().position(|o| o.id == id)
+                        && let Some(slot) = vals.get_mut(idx)
+                    {
+                        *slot = v;
+                    }
+                };
+                match tier {
+                    0 => {
+                        set_opt(&mut values, "shadow_mode", 0.0);
+                        set_opt(&mut values, "water_mirror", 0.0);
+                    }
+                    1 => {
+                        set_opt(&mut values, "shadow_mode", 1.0);
+                        set_opt(&mut values, "shadow_res", 0.0); // "512"
+                        set_opt(&mut values, "shadow_dist", 0.0); // "56"
+                        set_opt(&mut values, "water_mirror", 0.0);
+                    }
+                    _ => {
+                        set_opt(&mut values, "shadow_mode", 1.0);
+                        set_opt(&mut values, "shadow_res", 1.0); // "1024"
+                        set_opt(&mut values, "shadow_dist", 1.0); // "96"
+                        set_opt(&mut values, "water_mirror", 1.0);
+                    }
+                }
+            }
             let constants = options.iter().map(|o| o.id.clone()).zip(values).collect();
             let sprites = || {
                 let layers = self.pack.render.sprite_layers.iter();

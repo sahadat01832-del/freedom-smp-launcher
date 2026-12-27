@@ -155,9 +155,8 @@ impl Launcher {
             log::warn!("Could not spawn startup self-heal thread: {err}");
         }
         let mut catalog = Catalog::new(&home);
-        if crate::diagnostics::previous_unclean(&home) {
-            catalog.status = crate::diagnostics::summary(&home);
-        }
+        // Keep home screen clean (no noisy unclean-exit warning banner);
+        // full Diagnostics & crash reports remain accessible under Settings → Diagnostics.
         let native_notice = home.join("native/notice");
         if let Ok(notice) = std::fs::read_to_string(&native_notice) {
             let _ = std::fs::remove_file(&native_notice);

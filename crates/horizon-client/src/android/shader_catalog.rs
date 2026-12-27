@@ -155,24 +155,24 @@ pub fn install(
 }
 
 
-/// Curated 14 pre-installed Freedom SMP shaders (bundled in APK assets/shaderpacks/)
-/// with clear tier badges (`OFF`, `LOW`, `MED`, `HIGH`, `ULTRA`).
-const PREINSTALLED_SHADERS: [(&str, &str, &str, &str, &str, u64); 15] = [
-    ("__off__", "OFF", "[OFF] Vanilla Standard (60+ FPS)", "Disable shaders for crisp vanilla visuals and maximum FPS.", "OFF", 250_000),
-    ("freedom_lite_vivid", "LOW", "[LITE] Freedom Lite Vivid (4GB Fast)", "Ultra-Lite • Crisp vivid colors, warm torches & blue sky (55-60+ FPS, no shadows).", "MIT", 245_000),
-    ("freedom_lite_warm", "LOW", "[LITE] Freedom Golden Lite (4GB Fast)", "Ultra-Lite • Warm sunrise/sunset tint & crisp water (55-60+ FPS, no shadows).", "MIT", 230_000),
-    ("freedom_lite_foliage", "LOW", "[LITE] Freedom Breeze Lite (4GB/6GB)", "Ultra-Lite • Gentle waving leaves & bright daylight (no shadows).", "MIT", 220_000),
-    ("crisp_contrast", "LOW", "[LOW] Crisp Contrast (Potato WGSL)", "Ultra-Low • Zero-overhead terrain contrast & lightmap.", "MIT", 190_000),
-    ("waving_foliage", "LOW", "[LOW] Waving Foliage (WGSL)", "Low • Lively wind animation & warm sunlight.", "MIT", 175_000),
-    ("golden_hour", "LOW", "[LOW] Golden Hour (WGSL)", "Low • Warm sunrise/sunset glow & gentle grade.", "MIT", 210_000),
-    ("crystal_water", "MED", "[MED] Crystal Water (WGSL)", "Balanced • Clear turquoise water & coastal sky.", "MIT", 185_000),
-    ("daybreak_medium", "MED", "[MED] Daybreak Balanced (WGSL)", "Balanced • Crisp directional lighting & waving leaves for Mali-G52.", "MIT", 240_000),
-    ("cave_ember", "MED", "[MED] Cave Ember Glow (WGSL)", "Balanced • Colored 3D torch, lava & soul-fire lighting.", "MIT", 160_000),
-    ("glow", "MED", "[MED] Softlight Glow (WGSL)", "Balanced • Soft luminance & enriched world saturation.", "MIT", 150_000),
-    ("freedom_reflections", "HIGH", "[HIGH] Freedom Water & Shadows", "High • Planar water reflections & 1024px real-time shadows.", "MIT", 180_000),
-    ("cinema_grade", "HIGH", "[HIGH] Cinema Grade & Bloom", "High • Two-stage bloom & filmic S-curve grading.", "MIT", 170_000),
-    ("daybreak_ultra", "ULTRA", "[ULTRA] Daybreak Ultra (WGSL)", "Ultra • Full bloom, rich daylight & reflections.", "MIT", 230_000),
-    ("vibrant_pbr", "ULTRA", "[ULTRA] Freedom Vibrant PBR", "Ultra • LabPBR surface contrast, ACES tonemap & sky.", "MIT", 195_000),
+/// Flagship Freedom Native Shader + OFF (Vanilla) — custom user `.hshader` imports remain supported.
+const PREINSTALLED_SHADERS: [(&str, &str, &str, &str, &str, u64); 2] = [
+    (
+        "__off__",
+        "OFF",
+        "OFF (Vanilla Standard)",
+        "Disable shaders for pure vanilla visuals and peak FPS on every phone.",
+        "OFF",
+        500_000,
+    ),
+    (
+        "freedom_native",
+        "PRO",
+        "Freedom Native Shader (WGSL)",
+        "Mobile TBDR-tuned shader: 3 Tiers (Fast / Balanced / Ultra) & 3 Styles (Reimagined / Unbound / Spooky). Waving world, refraction water, 3D colored lights, glowing ores, 0.25x bloom, procedural clouds & ACES.",
+        "MIT",
+        450_000,
+    ),
 ];
 
 /// Returns all curated pre-installed Freedom SMP shaders (with tier badges & OFF option)

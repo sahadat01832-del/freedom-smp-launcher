@@ -269,6 +269,9 @@ pub(super) enum Action {
     ToggleAutoJoinFreedom,
     ImportAssetsOffline,
     ResetAutoGraphics,
+    FreedomShaderOff,
+    FreedomShaderTier(u32),
+    FreedomShaderStyle(u32),
     PauseInstall,
     CancelInstall,
     PauseCatalogDownload,
@@ -848,6 +851,86 @@ fn icon_action_button(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn freedom_shader_state(game_home: &std::path::Path) -> (bool, u32, u32) {
+    let settings = horizon_client::settings::Settings::load(&game_home.join("options.txt"));
+    let active = settings.horizon.shader_pack == "freedom_native.hshader";
+    let txt_path = game_home.join("shaderpacks/freedom_native.hshader.txt");
+    let text = std::fs::read_to_string(&txt_path).unwrap_or_default();
+    let mut tier = 0u32;
+    let mut style = 0u32;
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "perf_tier" => {
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        tier = n.round().clamp(0.0, 2.0) as u32;
+                    }
+                }
+                "visual_style" => {
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        style = n.round().clamp(0.0, 2.0) as u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (active, tier, style)
+}
+
+fn apply_freedom_shader_preset(
+    home: &std::path::Path,
+    game_home: &std::path::Path,
+    active: Option<(u32, u32)>,
+) -> String {
+    let opts_path = game_home.join("options.txt");
+    let mut settings = horizon_client::settings::Settings::load(&opts_path);
+    match active {
+        None => {
+            settings.horizon.shader_pack.clear();
+            settings.save(&opts_path);
+            let _ = std::fs::write(home.join("freedom_active_shader.txt"), "");
+            "Shader: OFF (Vanilla Standard)".to_owned()
+        }
+        Some((tier, style)) => {
+            let t = tier.min(2);
+            let s = style.min(2);
+            let sp_dir = game_home.join("shaderpacks");
+            let _ = std::fs::create_dir_all(&sp_dir);
+            let dst = sp_dir.join("freedom_native.hshader");
+            if !dst.is_file()
+                && let Some(bytes) =
+                    horizon_shader_api::build_builtin_hshader_bytes("freedom_native")
+            {
+                let _ = std::fs::write(&dst, bytes);
+            }
+            let (sh_mode, sh_res, sh_dist, mirror) = match t {
+                0 => (0, 0, 0, 0),
+                1 => (1, 0, 0, 0),
+                _ => (1, 1, 1, 1),
+            };
+            let opts = format!(
+                "perf_tier={t}\nvisual_style={s}\nwaving_world=1\nbloom=1\nfog_density=1.0\nshadow_mode={sh_mode}\nshadow_res={sh_res}\nshadow_dist={sh_dist}\nwater_mirror={mirror}\n"
+            );
+            let _ = std::fs::write(sp_dir.join("freedom_native.hshader.txt"), &opts);
+            if home != game_home {
+                let hsp = home.join("shaderpacks");
+                let _ = std::fs::create_dir_all(&hsp);
+                let _ = std::fs::write(hsp.join("freedom_native.hshader.txt"), &opts);
+            }
+            settings.horizon.shader_pack = "freedom_native.hshader".into();
+            settings.save(&opts_path);
+            let _ = std::fs::write(
+                home.join("freedom_active_shader.txt"),
+                "freedom_native.hshader",
+            );
+            let tn = ["Fast", "Balanced", "Ultra"][t as usize];
+            let sn = ["Reimagined", "Unbound", "Spooky"][s as usize];
+            format!("Freedom Native Shader: {tn} • {sn}")
+        }
+    }
+}
+
 fn draw_my3_progress_view(
     ui: &mut Ui,
     targets: &mut Vec<([f32; 4], Action)>,
@@ -1280,104 +1363,122 @@ impl Launcher {
         let active_th = horizon_client::ui_theme::active_theme();
         ui.draw_theme_background(0.0, 0.0, w, h, &active_th);
 
-        // ---- Top Header Bar (brand lockup ... account pill) ----
-        ui.horizon_logo(18.0, 12.0, 28.0);
+        // ---- Obsidian Command Hub: Top Header Bar (y=0..42) ----
+        let emerald = color::hex(0x10B981, 255);
+        let emerald_soft = color::hex(0x10B981, 38);
+        let emerald_dark = color::hex(0x04261B, 255);
+        let obsidian_bar = color::hex(0x0B0F17, 240);
+        let obsidian_card = color::hex(0x111723, 245);
+        let obsidian_elev = color::hex(0x172030, 245);
+        let obsidian_border = color::hex(0x283548, 190);
+        let cyan = color::hex(0x38BDF8, 255);
+
+        ui.rounded(0.0, 0.0, w, 42.0, 0.0, obsidian_bar);
+        ui.rounded(0.0, 41.0, w, 1.0, 0.0, obsidian_border);
+
+        // Original geometric Freedom SMP emblem (diamond frame + inner core)
+        ui.rounded(14.0, 8.0, 26.0, 26.0, 7.0, emerald_soft);
+        ui.border(14.0, 8.0, 26.0, 26.0, 7.0, emerald);
+        ui.rounded(22.0, 16.0, 10.0, 10.0, 2.5, emerald);
+
+        ui.text(Face::SemiBold, 15.0, 47.0, 10.0, my3_text(), "FREEDOM SMP");
+        let ver_badge = format!("v{}", crate::updater::current_version());
+        let ver_x = 47.0 + ui.measure(Face::SemiBold, 15.0, "FREEDOM SMP") + 8.0;
+        let ver_w = (ui.measure(Face::SemiBold, 9.8, &ver_badge) + 12.0).max(40.0);
+        ui.rounded(ver_x, 12.0, ver_w, 18.0, 9.0, emerald_soft);
+        ui.border(ver_x, 12.0, ver_w, 18.0, 9.0, emerald);
+        ui.centered_fit(
+            Face::SemiBold,
+            9.8,
+            [ver_x, 12.0, ver_w, 18.0],
+            emerald,
+            &ver_badge,
+        );
+
         let account_name = self
             .login
             .profile
             .clone()
             .unwrap_or_else(|| self.catalog.config.name.clone());
-        let account_text_w = ui.measure(Face::Medium, 13.5, &account_name).min(136.0);
-        let pill_w = (account_text_w + 64.0).clamp(114.0, 204.0);
-        let pill_x = (w - 18.0 - pill_w).max(190.0);
-        let pill_y = 11.0;
-        let pill_h = 36.0;
+        let account_text_w = ui.measure(Face::Medium, 12.5, &account_name).min(126.0);
+        let pill_w = (account_text_w + 56.0).clamp(108.0, 190.0);
+        let pill_x = (w - 14.0 - pill_w).max(260.0);
+        let pill_y = 6.0;
+        let pill_h = 30.0;
 
-        let eq_btn_rect = [pill_x - 44.0, pill_y, 36.0, pill_h];
-        ui.rounded(
-            eq_btn_rect[0],
-            eq_btn_rect[1],
-            eq_btn_rect[2],
-            eq_btn_rect[3],
-            8.0,
-            my3_surface(),
-        );
-        ui.border(
-            eq_btn_rect[0],
-            eq_btn_rect[1],
-            eq_btn_rect[2],
-            eq_btn_rect[3],
-            8.0,
-            my3_border(),
-        );
-        ui.icon(
-            Icon::MenuEquals,
-            eq_btn_rect[0] + 9.0,
-            eq_btn_rect[1] + 9.0,
-            18.0,
-            my3_accent(),
-        );
+        let eq_btn_rect = [pill_x - 36.0, pill_y, 30.0, pill_h];
+        ui.rounded(eq_btn_rect[0], eq_btn_rect[1], eq_btn_rect[2], eq_btn_rect[3], 8.0, obsidian_elev);
+        ui.border(eq_btn_rect[0], eq_btn_rect[1], eq_btn_rect[2], eq_btn_rect[3], 8.0, obsidian_border);
+        ui.icon(Icon::MenuEquals, eq_btn_rect[0] + 7.0, eq_btn_rect[1] + 7.0, 16.0, emerald);
         self.targets.push((eq_btn_rect, Action::OpenControlEditor));
 
-        let brand_w = (eq_btn_rect[0] - 66.0).max(70.0);
-        ui.text(Face::SemiBold, 15.5, 54.0, 10.0, my3_text(), "Freedom SMP");
-        let version_line = format!("v{}", crate::updater::current_version());
-        let fitted_version = ui.fit_text(Face::Regular, 11.0, &version_line, brand_w);
-        ui.text(
-            Face::Regular,
-            11.0,
-            54.0,
-            30.0,
-            my3_muted(),
-            &fitted_version,
-        );
-
-        // Top-right Account Selector with avatar head, username, and chevron.
-        ui.rounded(pill_x, pill_y, pill_w, pill_h, 9.0, my3_surface());
-        ui.border(pill_x, pill_y, pill_w, pill_h, 9.0, my3_border());
-        ui.avatar_head_2d(pill_x + 6.0, pill_y + 4.0, 28.0, &account_name);
-        if self.login.signed_in {
-            ui.rounded(pill_x + 26.0, pill_y + 24.0, 9.0, 9.0, 4.5, my3_bg());
-            ui.rounded(
-                pill_x + 27.0,
-                pill_y + 25.0,
-                7.0,
-                7.0,
-                3.5,
-                color::hex(0x59D98E, 255),
+        let upd_has = self.catalog.update_info.is_some();
+        let upd_lbl = if upd_has { "Update Ready" } else { "Update" };
+        let upd_w = (ui.measure(Face::SemiBold, 10.5, upd_lbl) + 22.0).clamp(62.0, 108.0);
+        let upd_rect = [eq_btn_rect[0] - upd_w - 6.0, pill_y, upd_w, pill_h];
+        if upd_rect[0] > ver_x + ver_w + 8.0 {
+            ui.rounded(upd_rect[0], upd_rect[1], upd_rect[2], upd_rect[3], 8.0, if upd_has { emerald_soft } else { obsidian_elev });
+            ui.border(upd_rect[0], upd_rect[1], upd_rect[2], upd_rect[3], 8.0, if upd_has { emerald } else { obsidian_border });
+            ui.centered_fit(
+                Face::SemiBold,
+                10.5,
+                upd_rect,
+                if upd_has { emerald } else { my3_muted() },
+                upd_lbl,
             );
+            self.targets.push((
+                upd_rect,
+                if upd_has {
+                    Action::OpenUpdateScreen
+                } else {
+                    Action::CheckForUpdates
+                },
+            ));
         }
-        let fitted_acct = ui.fit_text(Face::Medium, 13.5, &account_name, pill_w - 62.0);
-        ui.text(
-            Face::Medium,
-            13.5,
-            pill_x + 37.0,
-            pill_y + 8.0,
-            my3_text(),
-            &fitted_acct,
-        );
-        ui.icon(
-            Icon::ChevronDown,
-            pill_x + pill_w - 22.0,
-            pill_y + 12.0,
-            12.0,
-            my3_muted(),
-        );
-        self.targets
-            .push(([pill_x, pill_y, pill_w, pill_h], Action::Account));
 
-        // ---- Left Jetpack Compose Material You NavigationRail + Stadium Active Indicator ----
-        let sidebar_w = if w < 560.0 { 136.0 } else { 184.0 };
-        let rail_h = (h - 64.0).max(40.0);
-        ui.m3_tonal_card(6.0, 54.0, sidebar_w - 8.0, rail_h, 18.0, false);
-        let nav_start_y = 60.0;
-        let nav_step = ((h - nav_start_y - 12.0) / Page::ALL.len() as f32).clamp(31.0, 43.0);
-        let nav_h = (nav_step - 4.0).clamp(27.0, 38.0);
-        let selected_idx = Page::ALL
-            .iter()
-            .position(|p| *p == self.catalog.page)
-            .unwrap_or(0);
-        let target_nav_y = nav_start_y + selected_idx as f32 * nav_step;
+        // Top-right Account Selector with real 2D face avatar + username
+        ui.rounded(pill_x, pill_y, pill_w, pill_h, 8.0, obsidian_elev);
+        ui.border(pill_x, pill_y, pill_w, pill_h, 8.0, obsidian_border);
+        ui.avatar_head_2d(pill_x + 5.0, pill_y + 3.0, 24.0, &account_name);
+        if self.login.signed_in {
+            ui.rounded(pill_x + 22.0, pill_y + 20.0, 8.0, 8.0, 4.0, obsidian_bar);
+            ui.rounded(pill_x + 23.0, pill_y + 21.0, 6.0, 6.0, 3.0, emerald);
+        }
+        let fitted_acct = ui.fit_text(Face::Medium, 12.2, &account_name, pill_w - 52.0);
+        ui.text(Face::Medium, 12.2, pill_x + 33.0, pill_y + 6.0, my3_text(), &fitted_acct);
+        ui.icon(Icon::ChevronDown, pill_x + pill_w - 18.0, pill_y + 9.0, 11.0, my3_muted());
+        self.targets.push(([pill_x, pill_y, pill_w, pill_h], Action::Account));
+
+        // ---- Full-Width Horizontal Navigation Pill Ribbon (y=44..76, zero left sidebar!) ----
+        let rib_y = 44.0;
+        let rib_h = 32.0;
+        let nav_pad = 12.0;
+        let nav_gap = 5.0;
+        let nav_entries: [(&str, Icon, bool, Action); 8] = [
+            ("Play", Icon::Play, self.catalog.page == Page::Play, Action::Page(Page::Play)),
+            (
+                "Controls",
+                Icon::Gamepad,
+                self.catalog.page == Page::Settings
+                    && self.catalog.settings_category == SettingsCategory::Controls,
+                Action::SettingsCat(SettingsCategory::Controls),
+            ),
+            ("Shaders", Icon::Shaders, self.catalog.page == Page::Shaders, Action::Page(Page::Shaders)),
+            ("Mods", Icon::Mods, self.catalog.page == Page::Mods, Action::Page(Page::Mods)),
+            ("Packs", Icon::Packs, self.catalog.page == Page::Packs, Action::Page(Page::Packs)),
+            ("Skins", Icon::Skins, self.catalog.page == Page::Skins, Action::Page(Page::Skins)),
+            ("Files", Icon::Installed, self.catalog.page == Page::Installed, Action::Page(Page::Installed)),
+            (
+                "Settings",
+                Icon::Gear,
+                self.catalog.page == Page::Settings
+                    && self.catalog.settings_category != SettingsCategory::Controls,
+                Action::Page(Page::Settings),
+            ),
+        ];
+        let pill_slot_w = ((w - nav_pad * 2.0 - nav_gap * (nav_entries.len() as f32 - 1.0))
+            / nav_entries.len() as f32)
+            .max(54.0);
         let has_any_modal = self.catalog.project_modal.is_some()
             || self.catalog.fm_modal.is_some()
             || self.chooser.is_some()
@@ -1386,66 +1487,44 @@ impl Launcher {
         self.anim.step(
             self.catalog.page,
             self.catalog.settings_category,
-            target_nav_y,
+            rib_y,
             has_any_modal,
             self.catalog.sections,
         );
-
-        // Jetpack Compose NavigationRailItem stadium active indicator (secondaryContainer fill, no harsh wireframe border)
-        let vel_stretch = (self.anim.nav_pill_vel.abs() * 0.012).clamp(0.0, 4.5);
-        let pill_draw_y = self.anim.nav_pill_y - vel_stretch * 0.5;
-        let pill_draw_h = nav_h + vel_stretch;
-        let pill_rad = horizon_client::ui_theme::motion::morph_radius(
-            pill_draw_h * 0.5,
-            pill_draw_h * 0.42,
-            pill_draw_h * 0.36,
-            (vel_stretch / 4.5).clamp(0.0, 1.0),
-            0.0,
-        );
-        ui.rounded(
-            12.0,
-            pill_draw_y,
-            sidebar_w - 24.0,
-            pill_draw_h,
-            pill_rad,
-            my3_nav_active(),
-        );
-
-        for (i, page) in Page::ALL.iter().enumerate() {
-            let nx = 10.0;
-            let ny = nav_start_y + i as f32 * nav_step;
-            let nw = sidebar_w - 20.0;
-            let selected = *page == self.catalog.page;
-            let ic_col = if selected { my3_accent() } else { my3_muted() };
+        ui.rounded(nav_pad - 3.0, rib_y, w - (nav_pad - 3.0) * 2.0, rib_h, 11.0, obsidian_bar);
+        ui.border(nav_pad - 3.0, rib_y, w - (nav_pad - 3.0) * 2.0, rib_h, 11.0, color::with_alpha(obsidian_border, 0.7));
+        for (i, (lbl, ic, selected, act)) in nav_entries.into_iter().enumerate() {
+            let nx = nav_pad + i as f32 * (pill_slot_w + nav_gap);
+            let nr = [nx, rib_y + 3.0, pill_slot_w, rib_h - 6.0];
+            if selected {
+                ui.rounded(nr[0], nr[1], nr[2], nr[3], 8.0, emerald_soft);
+                ui.border(nr[0], nr[1], nr[2], nr[3], 8.0, emerald);
+            }
+            let ic_col = if selected { emerald } else { my3_muted() };
             let fg = if selected { my3_text() } else { my3_muted() };
-            ui.icon(
-                page_icon(*page),
-                nx + 16.0,
-                ny + (nav_h - 17.0) * 0.5,
-                17.0,
-                ic_col,
-            );
             let face = if selected { Face::SemiBold } else { Face::Medium };
-            let label = ui.fit_text(face, 13.5, page.name(), nw - 44.0);
-            ui.text(
-                face,
-                13.5,
-                nx + 41.0,
-                ny + (nav_h - 19.0) * 0.5,
-                fg,
-                &label,
-            );
-            self.targets
-                .push(([nx, ny, nw, nav_h], Action::Page(*page)));
+            let show_icon = pill_slot_w >= 72.0;
+            if show_icon {
+                let tw = ui.measure(face, 11.2, lbl).min(nr[2] - 28.0);
+                let total = 13.0 + 4.0 + tw;
+                let sx = nr[0] + (nr[2] - total) * 0.5;
+                ui.icon(ic, sx, nr[1] + (nr[3] - 13.0) * 0.5, 13.0, ic_col);
+                let fitted = ui.fit_text(face, 11.2, lbl, (nr[2] - 24.0).max(24.0));
+                ui.text(face, 11.2, sx + 17.0, nr[1] + (nr[3] - 16.0) * 0.5, fg, &fitted);
+            } else {
+                ui.centered_fit(face, 10.6, nr, fg, lbl);
+            }
+            self.targets.push(([nx, rib_y - 2.0, pill_slot_w, rib_h + 4.0], act));
         }
 
-        // ---- Main Content Area (with spatial staggered entrance & glassmorphism) ----
-        let content_x = sidebar_w + 24.0;
-        let content_w = (w - content_x - 24.0).max(160.0);
-        let compact = content_w < 430.0;
+        // ---- Full-Width Main Content Area (zero left sidebar offset!) ----
+        let _sidebar_w = 0.0_f32;
+        let content_x = 14.0;
+        let content_w = (w - 28.0).max(220.0);
+        let compact = content_w < 500.0;
         let page = self.catalog.page;
         let slide_y = self.anim.page_slide * 0.35;
-        ui.set_stagger_transition(self.anim.page_fade, content_x, 52.0);
+        ui.set_stagger_transition(self.anim.page_fade, content_x, 82.0);
 
         // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
         // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
@@ -1582,385 +1661,214 @@ impl Launcher {
                 let touch_cfg = horizon_client::touch::Settings::load_from(
                     &game_home.join("horizon-touch.json"),
                 );
-                let card_y = 58.0 + slide_y;
-                let bottom_reserve = if self.error.is_some() || !self.catalog.status.is_empty() {
-                    46.0
-                } else {
-                    16.0
-                };
-                let total_avail_h = (h - card_y - bottom_reserve).clamp(210.0, 360.0);
-                let hero_h = (total_avail_h * 0.44).clamp(96.0, 126.0);
-                let bento_y = card_y + hero_h + 10.0;
-                let bento_h = (total_avail_h - hero_h - 10.0).max(108.0);
-
-                // 1. Jetpack Compose Material You Hero Banner Card (`ElevatedCard`) with integrated Split Button CTA
-                ui.m3_tonal_card(content_x, card_y, content_w, hero_h, 18.0, true);
-                ui.rounded(
-                    content_x + 16.0,
-                    card_y + 14.0,
-                    46.0,
-                    46.0,
-                    14.0,
-                    my3_accent_soft(),
-                );
-                ui.icon(
-                    Icon::HorizonLogo,
-                    content_x + 28.0,
-                    card_y + 26.0,
-                    22.0,
-                    my3_accent(),
-                );
-
-                // Primary Play Split Button integrated inside the top-right of the Hero Banner Card
-                let is_launching = self.launching || self.session_worker.is_some();
-                let split_total_w = if compact {
-                    (content_w * 0.54).clamp(214.0, 272.0)
-                } else {
-                    (content_w * 0.48).clamp(278.0, 340.0)
-                };
-                let split_x = content_x + content_w - split_total_w - 16.0;
-                let split_y = card_y + 14.0;
-                let split_h = 44.0;
-
-                if is_launching && installed {
-                    ui.rounded(split_x, split_y, split_total_w, split_h, 12.0, my3_accent_soft());
-                    ui.stroke_rounded(split_x, split_y, split_total_w, split_h, 12.0, 1.5, my3_accent());
-                    ui.m3_wavy_circular_spinner(
-                        split_x + 22.0,
-                        split_y + 16.0,
-                        7.0,
-                        self.anim.shimmer_phase,
-                    );
-                    ui.m3_wavy_progress(
-                        split_x + 12.0,
-                        split_y + 32.0,
-                        (split_total_w - 24.0).max(40.0),
-                        5.5,
-                        0.68,
-                        self.anim.shimmer_phase,
-                        false,
-                    );
-                    ui.centered_fit(
-                        Face::SemiBold,
-                        14.0,
-                        [split_x + 34.0, split_y + 3.0, split_total_w - 44.0, 24.0],
-                        my3_text(),
-                        "Launching...",
-                    );
-                } else {
-                    let play_label = if installed {
-                        "Play Minecraft 26.3"
-                    } else if self.error.is_some() {
-                        "Retry installation"
-                    } else {
-                        "Download Minecraft 26.3"
-                    };
-                    let prof_label = format!("Profile {} v", self.catalog.config.profile + 1);
-                    let (lead_r, trail_r) = ui.m3_split_button(
-                        split_x,
-                        split_y,
-                        split_total_w,
-                        split_h,
-                        Some(Icon::Play),
-                        play_label,
-                        &prof_label,
-                        true,
-                    );
-                    self.targets.push((lead_r, Action::Play));
-                    self.targets.push((trail_r, Action::Profile));
-                }
-
-                let hero_text_max = (split_x - (content_x + 74.0) - 12.0).max(110.0);
-                let hero_title = ui.fit_text(
-                    Face::SemiBold,
-                    20.5,
-                    if installed {
-                        "Ready to play"
-                    } else if compact {
-                        "Your Java worlds"
-                    } else {
-                        "Your Java worlds, on Android"
-                    },
-                    hero_text_max,
-                );
-                ui.text(
-                    Face::SemiBold,
-                    20.5,
-                    content_x + 74.0,
-                    card_y + 12.0,
-                    my3_text(),
-                    &hero_title,
-                );
-                let hero_sub = ui.fit_text(
-                    Face::Regular,
-                    12.5,
-                    &format!(
-                        "Minecraft 26.3 • Profile {} • {}",
-                        self.catalog.config.profile + 1,
-                        self.catalog.config.renderer.label()
-                    ),
-                    hero_text_max,
-                );
-                ui.text(
-                    Face::Regular,
-                    12.5,
-                    content_x + 74.0,
-                    card_y + 38.0,
-                    my3_muted(),
-                    &hero_sub,
-                );
-
-                // Interactive Active Configuration Chips (Renderer Mode, FPS Mode, Control System)
-                let chip_y = card_y + hero_h - 32.0;
-                let renderer_tag = format!("Renderer: {}", self.catalog.config.renderer.label());
-                let fps_tag = if self.catalog.config.battery_perf_mode {
-                    "FPS: 60 Hz Battery".to_owned()
-                } else if self.catalog.config.max_fps_mode {
-                    "FPS: Max Uncapped (260)".to_owned()
-                } else {
-                    "FPS: 120 Hz Balanced".to_owned()
-                };
-                let ctrl_tag = if touch_cfg
-                    .preset_name
-                    .to_ascii_lowercase()
-                    .contains("default")
-                {
-                    format!("Controls: {}", touch_cfg.control_style.label())
-                } else {
-                    format!(
-                        "Controls: {} ({})",
-                        touch_cfg.control_style.label(),
-                        touch_cfg.preset_name
-                    )
-                };
-                let mut chip_x = content_x + 16.0;
-                let auto_join_tag = if self.catalog.config.auto_join_freedom {
-                    "Auto-Join Freedom SMP: ON"
-                } else {
-                    "Auto-Join Freedom SMP: OFF"
-                };
-                let _ = (&renderer_tag, &fps_tag);
-                for (lbl, act, hi, ic) in [
-                    (
-                        auto_join_tag,
-                        Action::ToggleAutoJoinFreedom,
-                        self.catalog.config.auto_join_freedom,
-                        Icon::Play,
-                    ),
-                    (
-                        "Import Assets (ZIP/Folder)",
-                        Action::ImportAssetsOffline,
-                        false,
-                        Icon::Installed,
-                    ),
-                    (
-                        ctrl_tag.as_str(),
-                        Action::SettingsCat(SettingsCategory::Controls),
-                        false,
-                        Icon::Gamepad,
-                    ),
-                ] {
-                    let chip_max = ((content_w - 32.0) * 0.46).max(0.0);
-                    if chip_max < 24.0 {
-                        break;
-                    }
-                    let chip_min = 92.0_f32.min(chip_max);
-                    let cw_chip = (ui.measure(Face::SemiBold, 10.5, lbl) + 34.0)
-                        .clamp(chip_min, chip_max);
-                    if chip_x + cw_chip > content_x + content_w - 12.0 {
-                        break;
-                    }
-                    let cr = [chip_x, chip_y, cw_chip, 24.0];
-                    self.targets.push((cr, act));
-                    ui.m3_filter_chip(cr, lbl, hi, Some(ic));
-                    chip_x += cw_chip + 8.0;
-                }
-
-                // 2. Jetpack Compose Material You 2-Column Bento Grid:
-                //    Left Bento Card: What's New in 26.3 + integrated Discord & GitHub tonal pills
-                //    Right Bento Card: Mod Loader & Compiler Engine live status + quick actions
-                let bento_gap = 10.0;
-                let has_two_cols = content_w >= 460.0;
-                let left_w = if has_two_cols {
-                    ((content_w - bento_gap) * 0.58).floor()
+                let (sh_active, sh_tier, sh_style) = freedom_shader_state(&game_home);
+                let hub_y = 84.0 + slide_y;
+                let bottom_pad = if self.error.is_some() { 38.0 } else { 12.0 };
+                let avail_h = (h - hub_y - bottom_pad).clamp(196.0, 340.0);
+                let col_gap = 12.0;
+                let two_col = content_w >= 500.0;
+                let hero_w = if two_col {
+                    ((content_w - col_gap) * 0.56).floor()
                 } else {
                     content_w
                 };
-                let right_w = if has_two_cols {
-                    content_w - left_w - bento_gap
+                let deck_x = content_x + hero_w + col_gap;
+                let deck_w = if two_col {
+                    content_w - hero_w - col_gap
                 } else {
                     0.0
                 };
 
-                ui.m3_tonal_card(content_x, bento_y, left_w, bento_h, 16.0, false);
-                let ver_header = if let Some(ref info) = self.catalog.update_info {
-                    format!(
-                        "CHANGELOG — MINECRAFT 26.3 • FREEDOM SMP v{} (DOWNLOADED)",
-                        info.version
-                    )
-                } else if installed {
-                    format!(
-                        "CHANGELOG — MINECRAFT 26.3 • FREEDOM SMP v{} (DOWNLOADED)",
-                        crate::updater::current_version()
-                    )
-                } else {
-                    "RELEASE HIGHLIGHTS — MINECRAFT 26.3 • FREEDOM SMP".to_owned()
-                };
-                let fit_vh = ui.fit_text(Face::SemiBold, 10.8, &ver_header, left_w - 28.0);
-                ui.text(
-                    Face::SemiBold,
-                    10.8,
-                    content_x + 14.0,
-                    bento_y + 10.0,
-                    my3_accent(),
-                    &fit_vh,
-                );
+                // ======== LEFT HERO: ORIGINAL FREEDOM SMP COMMAND PANEL ========
+                ui.rounded(content_x, hub_y, hero_w, avail_h, 16.0, obsidian_card);
+                ui.border(content_x, hub_y, hero_w, avail_h, 16.0, obsidian_border);
+                // Top emerald accent bar
+                ui.rounded(content_x + 18.0, hub_y, (hero_w - 36.0).max(60.0), 3.0, 1.5, emerald);
 
-                let changelog_lines: Vec<String> = if let Some(ref info) = self.catalog.update_info
-                    && !info.changelog.trim().is_empty()
-                {
-                    info.changelog
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .take(3)
-                        .map(|l| {
-                            if l.starts_with('•') || l.starts_with('-') || l.starts_with('*') {
-                                format!("• {}", l.trim_start_matches(['•', '-', '*', ' ']))
-                            } else {
-                                format!("• {l}")
-                            }
-                        })
-                        .collect()
-                } else if installed {
-                    vec![
-                        "• Freedom Edition — Ultra-smooth 60-120 FPS Vulkan engine & 120Hz+ display".into(),
-                        "• 10 Bedrock + Java Controller Presets with live Drag-and-Drop layout studio".into(),
-                        "• 3D Proximity Voice, 22 Native Shaders, 112-Item Shop & 30+ Skin Wardrobe".into(),
-                    ]
+                // Live edition badge + Profile selector pill
+                let badge_txt = if installed { "JAVA 26.3 • READY" } else { "JAVA 26.3 • SETUP" };
+                let badge_w = (ui.measure(Face::SemiBold, 9.8, badge_txt) + 16.0).max(100.0);
+                ui.rounded(content_x + 18.0, hub_y + 16.0, badge_w, 22.0, 11.0, emerald_soft);
+                ui.border(content_x + 18.0, hub_y + 16.0, badge_w, 22.0, 11.0, emerald);
+                ui.centered_fit(Face::SemiBold, 9.8, [content_x + 18.0, hub_y + 16.0, badge_w, 22.0], emerald, badge_txt);
+
+                let prof_lbl = format!("Profile {} ▾", self.catalog.config.profile + 1);
+                let prof_w = (ui.measure(Face::SemiBold, 11.0, &prof_lbl) + 22.0).max(88.0);
+                let prof_r = [content_x + hero_w - prof_w - 18.0, hub_y + 14.0, prof_w, 26.0];
+                ui.rounded(prof_r[0], prof_r[1], prof_r[2], prof_r[3], 9.0, obsidian_elev);
+                ui.border(prof_r[0], prof_r[1], prof_r[2], prof_r[3], 9.0, obsidian_border);
+                ui.centered_fit(Face::SemiBold, 11.0, prof_r, my3_text(), &prof_lbl);
+                self.targets.push((prof_r, Action::Profile));
+
+                // Bold headline + concise subtitle (zero "Ready to play"!)
+                let headline = if installed {
+                    "FREEDOM SMP"
+                } else if self.error.is_some() {
+                    "SETUP NEEDED"
                 } else {
-                    vec![
-                        "• Downloads official Minecraft 26.3 assets directly from Mojang with 6-step verification".into(),
-                        "• Hardware Vulkan GPU batching, Vulkan compatibility & experimental OpenGL ES rendering".into(),
-                        "• Full MCPE & GoyControl touch studio with file manager import/export & Microsoft sign-in".into(),
-                    ]
+                    "INSTALL 26.3"
                 };
-                let max_lines = ((bento_h - 64.0) / 18.0).floor().clamp(1.0, 3.0) as usize;
-                for (index, line) in changelog_lines.iter().take(max_lines).enumerate() {
-                    let fitted =
-                        ui.fit_text(Face::Regular, 11.8, line, (left_w - 28.0).max(80.0));
-                    ui.text(
-                        Face::Regular,
-                        11.8,
-                        content_x + 14.0,
-                        bento_y + 29.0 + index as f32 * 18.0,
-                        my3_text(),
-                        &fitted,
-                    );
+                ui.text(Face::SemiBold, 25.0, content_x + 18.0, hub_y + 48.0, my3_text(), headline);
+                let clean_ctrl = {
+                    let pn = touch_cfg.preset_name.trim();
+                    if pn.is_empty() || pn.to_ascii_lowercase().contains("default") {
+                        touch_cfg.control_style.label().to_owned()
+                    } else {
+                        pn.to_owned()
+                    }
+                };
+                let sub_line = ui.fit_text(
+                    Face::Regular,
+                    11.8,
+                    &format!(
+                        "Playing as {}  •  {}",
+                        account_name,
+                        self.catalog.config.renderer.label()
+                    ),
+                    hero_w - 36.0,
+                );
+                ui.text(Face::Regular, 11.8, content_x + 18.0, hub_y + 80.0, my3_muted(), &sub_line);
+
+                // Auto-Join SMP switch row right above the giant Emerald CTA
+                let aj_y = hub_y + avail_h - 118.0;
+                let aj_on = self.catalog.config.auto_join_freedom;
+                let aj_r = [content_x + 18.0, aj_y, (hero_w - 36.0).max(160.0), 30.0];
+                ui.rounded(aj_r[0], aj_r[1], aj_r[2], aj_r[3], 9.0, obsidian_elev);
+                ui.border(aj_r[0], aj_r[1], aj_r[2], aj_r[3], 9.0, if aj_on { emerald } else { obsidian_border });
+                let aj_lbl = ui.fit_text(
+                    Face::SemiBold,
+                    11.5,
+                    if aj_on { "Auto-Join SMP: ON" } else { "Auto-Join SMP: OFF" },
+                    aj_r[2] - 58.0,
+                );
+                ui.text(Face::SemiBold, 11.5, aj_r[0] + 12.0, aj_r[1] + 7.0, if aj_on { emerald } else { my3_text() }, &aj_lbl);
+                // Switch pill indicator
+                let sw_x = aj_r[0] + aj_r[2] - 42.0;
+                let sw_y = aj_r[1] + 7.0;
+                ui.rounded(sw_x, sw_y, 32.0, 16.0, 8.0, if aj_on { emerald } else { color::hex(0x334155, 255) });
+                ui.rounded(if aj_on { sw_x + 18.0 } else { sw_x + 2.0 }, sw_y + 2.0, 12.0, 12.0, 6.0, color::hex(0xFFFFFF, 255));
+                self.targets.push((aj_r, Action::ToggleAutoJoinFreedom));
+
+                // Giant Emerald Primary CTA (`PLAY FREEDOM SMP` — unmistakably original!)
+                let is_launching = self.launching || self.session_worker.is_some();
+                let cta_r = [content_x + 18.0, aj_y + 38.0, (hero_w - 36.0).max(160.0), 42.0];
+                if is_launching && installed {
+                    ui.rounded(cta_r[0], cta_r[1], cta_r[2], cta_r[3], 12.0, emerald_soft);
+                    ui.border(cta_r[0], cta_r[1], cta_r[2], cta_r[3], 12.0, emerald);
+                    ui.m3_wavy_circular_spinner(cta_r[0] + 24.0, cta_r[1] + 21.0, 7.0, self.anim.shimmer_phase);
+                    ui.centered_fit(Face::SemiBold, 14.0, cta_r, emerald, "LAUNCHING...");
+                } else {
+                    let cta_label = if installed {
+                        "PLAY FREEDOM SMP"
+                    } else if self.error.is_some() {
+                        "RETRY INSTALLATION"
+                    } else {
+                        "DOWNLOAD MINECRAFT 26.3"
+                    };
+                    ui.rounded(cta_r[0], cta_r[1], cta_r[2], cta_r[3], 12.0, emerald);
+                    ui.centered_fit(Face::SemiBold, 14.5, cta_r, emerald_dark, cta_label);
+                    self.targets.push((cta_r, Action::Play));
                 }
 
-                // Single integrated Community Tonal Pill Row inside Left Bento Card (no duplicate Discord!)
-                let comm_y = bento_y + bento_h - 36.0;
-                button(
-                    &mut ui,
-                    &mut self.targets,
-                    [content_x + 14.0, comm_y, 92.0, 26.0],
-                    "Discord",
-                    Action::Discord,
-                    false,
-                );
-                button(
-                    &mut ui,
-                    &mut self.targets,
-                    [content_x + 112.0, comm_y, 92.0, 26.0],
-                    "GitHub",
-                    Action::Repository,
-                    false,
-                );
+                // Bottom quick status chips inside hero card (zero duplicate brackets!)
+                let qchip_y = hub_y + avail_h - 30.0;
+                let qgap = 6.0;
+                let qw = ((hero_w - 36.0 - qgap * 2.0) / 3.0).max(60.0);
+                for (qi, (qlbl, qact)) in [
+                    (format!("API: {}", self.catalog.config.renderer.label()), Action::Renderer),
+                    (format!("Pad: {clean_ctrl}"), Action::SettingsCat(SettingsCategory::Controls)),
+                    ("Import Assets".to_owned(), Action::ImportAssetsOffline),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let qr = [content_x + 18.0 + qi as f32 * (qw + qgap), qchip_y, qw, 22.0];
+                    ui.rounded(qr[0], qr[1], qr[2], qr[3], 7.0, obsidian_elev);
+                    ui.border(qr[0], qr[1], qr[2], qr[3], 7.0, obsidian_border);
+                    ui.centered_fit(Face::Medium, 9.8, qr, my3_muted(), &qlbl);
+                    self.targets.push((qr, qact));
+                }
 
-                // Right Bento Card: Mod Loader & Native Compiler Telemetry
-                if has_two_cols && right_w > 140.0 {
-                    let rx = content_x + left_w + bento_gap;
-                    ui.m3_tonal_card(rx, bento_y, right_w, bento_h, 16.0, false);
-                    ui.rounded(rx + 14.0, bento_y + 10.0, 28.0, 28.0, 8.0, my3_accent_soft());
-                    ui.icon(Icon::Terminal, rx + 20.0, bento_y + 16.0, 16.0, my3_accent());
-                    let rt_hdr = ui.fit_text(
-                        Face::SemiBold,
-                        12.5,
-                        "Freedom SMP Mod Engine",
-                        right_w - 54.0,
-                    );
-                    ui.text(Face::SemiBold, 12.5, rx + 48.0, bento_y + 10.0, my3_text(), &rt_hdr);
-                    let rt_sub = ui.fit_text(
-                        Face::Regular,
-                        10.5,
-                        "Official Freedom SMP Mods • In-Process Engine",
-                        right_w - 54.0,
-                    );
-                    ui.text(Face::Regular, 10.5, rx + 48.0, bento_y + 25.0, my3_accent(), &rt_sub);
+                // ======== RIGHT FEATURE DECK (Shader Quick-Switch + Accurate Changelog + Links) ========
+                if two_col && deck_w >= 180.0 {
+                    // Card 1: Featured Freedom Native Shader quick-switch deck
+                    let sh_h = (avail_h * 0.48).clamp(108.0, 148.0);
+                    ui.rounded(deck_x, hub_y, deck_w, sh_h, 14.0, obsidian_card);
+                    ui.border(deck_x, hub_y, deck_w, sh_h, 14.0, obsidian_border);
+                    ui.text(Face::SemiBold, 11.2, deck_x + 14.0, hub_y + 10.0, cyan, "FREEDOM NATIVE SHADER");
+                    let off_r = [deck_x + deck_w - 58.0, hub_y + 8.0, 46.0, 20.0];
+                    ui.rounded(off_r[0], off_r[1], off_r[2], off_r[3], 6.0, if !sh_active { emerald_soft } else { obsidian_elev });
+                    ui.border(off_r[0], off_r[1], off_r[2], off_r[3], 6.0, if !sh_active { emerald } else { obsidian_border });
+                    ui.centered_fit(Face::SemiBold, 9.5, off_r, if !sh_active { emerald } else { my3_muted() }, "OFF");
+                    self.targets.push((off_r, Action::FreedomShaderOff));
 
-                    let active_mods = self
-                        .catalog
-                        .local
-                        .iter()
-                        .filter(|i| {
-                            i.kind == horizon_client::content_files::Kind::Mods && i.enabled
-                        })
-                        .count()
-                        + self.catalog.bundled_enabled.len();
-                    let active_shaders = self
-                        .catalog
-                        .local
-                        .iter()
-                        .filter(|i| {
-                            i.kind == horizon_client::content_files::Kind::Shaders && i.enabled
-                        })
-                        .count();
-                    let stat1 = ui.fit_text(
-                        Face::Medium,
-                        11.2,
-                        &format!("• Active Profile Mods: {active_mods} enabled (.hnmod / .hmod)"),
-                        right_w - 28.0,
-                    );
-                    let stat2 = ui.fit_text(
-                        Face::Medium,
-                        11.2,
-                        &format!(
-                            "• Shaders: {} active • 60 Built-in Mods Ready",
-                            active_shaders
-                        ),
-                        right_w - 28.0,
-                    );
-                    ui.text(Face::Medium, 11.2, rx + 14.0, bento_y + 45.0, my3_text(), &stat1);
-                    if bento_h >= 118.0 {
-                        ui.text(
-                            Face::Medium,
-                            11.2,
-                            rx + 14.0,
-                            bento_y + 63.0,
-                            my3_muted(),
-                            &stat2,
-                        );
+                    let tier_names = ["Fast", "Balanced", "Ultra"];
+                    let style_names = ["Reimagined", "Unbound", "Spooky"];
+                    let st_line = if sh_active {
+                        format!("Active: {} • {} (WGSL TBDR)", tier_names[sh_tier.min(2) as usize], style_names[sh_style.min(2) as usize])
+                    } else {
+                        "Vanilla Standard (tap a tier below to enable)".to_owned()
+                    };
+                    let st_fit = ui.fit_text(Face::Regular, 10.2, &st_line, deck_w - 28.0);
+                    ui.text(Face::Regular, 10.2, deck_x + 14.0, hub_y + 29.0, my3_muted(), &st_fit);
+
+                    let pill_g = 5.0;
+                    let pw = ((deck_w - 28.0 - pill_g * 2.0) / 3.0).max(50.0);
+                    let ty = hub_y + 50.0;
+                    for (ti, tname) in tier_names.into_iter().enumerate() {
+                        let sel = sh_active && sh_tier == ti as u32;
+                        let tr = [deck_x + 14.0 + ti as f32 * (pw + pill_g), ty, pw, 25.0];
+                        ui.rounded(tr[0], tr[1], tr[2], tr[3], 7.0, if sel { emerald_soft } else { obsidian_elev });
+                        ui.border(tr[0], tr[1], tr[2], tr[3], 7.0, if sel { emerald } else { obsidian_border });
+                        ui.centered_fit(Face::SemiBold, 10.2, tr, if sel { emerald } else { my3_text() }, tname);
+                        self.targets.push((tr, Action::FreedomShaderTier(ti as u32)));
+                    }
+                    let sy = ty + 31.0;
+                    for (si, sname) in style_names.into_iter().enumerate() {
+                        let sel = sh_active && sh_style == si as u32;
+                        let sr = [deck_x + 14.0 + si as f32 * (pw + pill_g), sy, pw, 25.0];
+                        ui.rounded(sr[0], sr[1], sr[2], sr[3], 7.0, if sel { color::hex(0x38BDF8, 40) } else { obsidian_elev });
+                        ui.border(sr[0], sr[1], sr[2], sr[3], 7.0, if sel { cyan } else { obsidian_border });
+                        ui.centered_fit(Face::SemiBold, 10.0, sr, if sel { cyan } else { my3_text() }, sname);
+                        self.targets.push((sr, Action::FreedomShaderStyle(si as u32)));
                     }
 
-                    let act_y = bento_y + bento_h - 36.0;
-                    let act_w = ((right_w - 34.0) * 0.5).max(58.0);
-                    button(
-                        &mut ui,
-                        &mut self.targets,
-                        [rx + 14.0, act_y, act_w, 26.0],
-                        "Installed Mods",
-                        Action::Page(Page::Installed),
-                        true,
-                    );
-                    button(
-                        &mut ui,
-                        &mut self.targets,
-                        [rx + 20.0 + act_w, act_y, act_w, 26.0],
-                        "Browse Mods",
-                        Action::Page(Page::Mods),
-                        false,
-                    );
+                    // Card 2: Accurate v2.4.0 Release Notes (zero stale strings, zero truncation!)
+                    let nl_y = hub_y + sh_h + 10.0;
+                    let util_h = 34.0;
+                    let nl_h = (avail_h - sh_h - 10.0 - util_h - 8.0).max(76.0);
+                    ui.rounded(deck_x, nl_y, deck_w, nl_h, 14.0, obsidian_card);
+                    ui.border(deck_x, nl_y, deck_w, nl_h, 14.0, obsidian_border);
+                    let hdr_txt = format!("WHAT'S NEW IN v{}", crate::updater::current_version());
+                    ui.text(Face::SemiBold, 10.8, deck_x + 14.0, nl_y + 10.0, emerald, &hdr_txt);
+                    let notes = [
+                        "• Dual Vulkan + GLES 3.0 Engine & JNI Pacing",
+                        "• Freedom Native Shader (3 Tiers • 3 Styles)",
+                        "• 13 Presets, 60 FPS 2D/3D Map & XYZ HUD",
+                    ];
+                    let max_n = ((nl_h - 32.0) / 17.0).floor().clamp(1.0, 3.0) as usize;
+                    for (ni, note) in notes.iter().take(max_n).enumerate() {
+                        let fitted = ui.fit_text(Face::Regular, 10.6, note, deck_w - 28.0);
+                        ui.text(Face::Regular, 10.6, deck_x + 14.0, nl_y + 28.0 + ni as f32 * 17.0, my3_text(), &fitted);
+                    }
+
+                    // Row 3: Clean Utility Strip (Discord | Update | Skins/Files)
+                    let uy = nl_y + nl_h + 8.0;
+                    let uw = ((deck_w - 12.0) / 3.0).max(52.0);
+                    for (ui_idx, (ulbl, uact)) in [
+                        ("Discord", Action::Discord),
+                        ("Check Update", if upd_has { Action::OpenUpdateScreen } else { Action::CheckForUpdates }),
+                        ("Skins", Action::Page(Page::Skins)),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let ur = [deck_x + ui_idx as f32 * (uw + 6.0), uy, uw, util_h];
+                        ui.rounded(ur[0], ur[1], ur[2], ur[3], 9.0, obsidian_elev);
+                        ui.border(ur[0], ur[1], ur[2], ur[3], 9.0, obsidian_border);
+                        ui.centered_fit(Face::SemiBold, 10.2, ur, my3_text(), ulbl);
+                        self.targets.push((ur, uact));
+                    }
                 }
             }
         } else if page == Page::Skins {
@@ -1970,12 +1878,12 @@ impl Launcher {
                 self.catalog.scroll,
                 content_x,
                 content_w,
-                62.0 + slide_y,
+                62.0 + slide_y + 24.0,
             );
             self.list_view = Some(self.wardrobe.view);
             self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
         } else if page.is_catalog() {
-            let header_y = 62.0 + slide_y;
+            let header_y = 84.0 + slide_y;
             ui.text(
                 Face::SemiBold,
                 19.0,
@@ -2011,7 +1919,7 @@ impl Launcher {
             }
 
             // Search bar + Search button + Open folder / Import file pills
-            let search_y = 98.0 + slide_y;
+            let search_y = 120.0 + slide_y;
             let search_btn_w = 98.0;
             let field_w = (content_w - search_btn_w - 8.0).max(120.0);
             let search_hint = if page == Page::Mods {
@@ -2049,7 +1957,7 @@ impl Launcher {
                 Page::Shaders => horizon_client::content_files::Kind::Shaders,
                 _ => horizon_client::content_files::Kind::Packs,
             };
-            let sub_y = 140.0 + slide_y;
+            let sub_y = 160.0 + slide_y;
             button(
                 &mut ui,
                 &mut self.targets,
@@ -2146,7 +2054,7 @@ impl Launcher {
 
             let row_h = 72.0;
             let row_count = page_bundled.len() + page_catalog_rows.len();
-            let top = 176.0 + slide_y;
+            let top = 196.0 + slide_y;
             let bottom = h - 46.0;
             self.catalog.scroll = self
                 .catalog
@@ -2779,7 +2687,7 @@ impl Launcher {
         use crate::catalog::CompilerMode;
         use horizon_client::content_files::Kind;
 
-        let header_y = 60.0 + slide_y;
+        let header_y = 84.0 + slide_y;
         ui.text(
             Face::SemiBold,
             18.5,
@@ -2813,7 +2721,7 @@ impl Launcher {
         }
 
         // Row 1: Modrinth Slug / URL / File Path Input + "Port & Compile" / "Build Native .so" CTA + "+ Pick .jar"
-        let row1_y = 96.0 + slide_y;
+        let row1_y = 120.0 + slide_y;
         let pick_w = if compact { 88.0 } else { 108.0 };
         let run_w = if compact { 98.0 } else { 122.0 };
         let field_w = (content_w - pick_w - run_w - 14.0).max(100.0);
@@ -3014,7 +2922,7 @@ impl Launcher {
         use crate::catalog::{InstalledFilter, InstalledSubTab};
         use horizon_client::content_files::Kind;
 
-        let header_y = 60.0 + slide_y;
+        let header_y = 84.0 + slide_y;
         ui.text(
             Face::SemiBold,
             19.0,
@@ -3060,7 +2968,7 @@ impl Launcher {
 
         if self.catalog.installed_sub_tab == InstalledSubTab::Library {
             // Row 1: Search filter input + Sort selector + Quick Import CTA
-            let row1_y = 96.0 + slide_y;
+            let row1_y = 120.0 + slide_y;
             let sort_w = if compact { 96.0 } else { 114.0 };
             let imp_w = if compact { 78.0 } else { 94.0 };
             let search_w = (content_w - sort_w - imp_w - 14.0).max(100.0);
@@ -3414,7 +3322,7 @@ impl Launcher {
 
         // ---- Sub-View 2: Integrated Mini File Manager (`InstalledSubTab::FileManager`) ----
         // Row 1: Back, Forward, Up + Clickable Breadcrumb Trail + Import & New Folder CTAs
-        let nav_y = 94.0 + slide_y;
+        let nav_y = 118.0 + slide_y;
         let nav_btn_w = 32.0;
         let has_back = !self.catalog.fm_back_stack.is_empty();
         let has_fwd = !self.catalog.fm_forward_stack.is_empty();
@@ -4936,7 +4844,7 @@ impl Launcher {
                 Face::SemiBold,
                 20.0,
                 content_x,
-                62.0 + slide_y,
+                84.0 + slide_y,
                 my3_text(),
                 "Settings",
             );
@@ -4986,7 +4894,7 @@ impl Launcher {
                 ),
             ];
 
-            let grid_top = 98.0 + slide_y;
+            let grid_top = 120.0 + slide_y;
             let gap_x = 14.0;
             let gap_y = 12.0;
             let cols = if compact { 1 } else { 2 };
@@ -5054,7 +4962,7 @@ impl Launcher {
         }
 
         // Sub-category Header Bar with hierarchical Back button
-        let header_y = 60.0 + slide_y;
+        let header_y = 84.0 + slide_y;
         let back_cat = if cat == SettingsCategory::Theme {
             SettingsCategory::Launcher
         } else {
@@ -5083,7 +4991,7 @@ impl Launcher {
             &fitted_cat,
         );
 
-        let list_top = 102.0 + slide_y;
+        let list_top = 124.0 + slide_y;
         let list_bottom = h - 42.0;
         let card_h = 58.0;
         let step_y = 66.0;
@@ -7701,6 +7609,22 @@ impl Launcher {
             Some(Action::ResetAutoGraphics) => {
                 crate::android::freedom_reset_auto_graphics();
                 self.catalog.status = "Auto-Graphics reset! Restarting detection on next launch.".into();
+            }
+            Some(Action::FreedomShaderOff) => {
+                let game_home = self.catalog.config.game_home(&self.home);
+                self.catalog.status = apply_freedom_shader_preset(&self.home, &game_home, None);
+            }
+            Some(Action::FreedomShaderTier(tier)) => {
+                let game_home = self.catalog.config.game_home(&self.home);
+                let (_, _, cur_style) = freedom_shader_state(&game_home);
+                self.catalog.status =
+                    apply_freedom_shader_preset(&self.home, &game_home, Some((tier, cur_style)));
+            }
+            Some(Action::FreedomShaderStyle(style)) => {
+                let game_home = self.catalog.config.game_home(&self.home);
+                let (_, cur_tier, _) = freedom_shader_state(&game_home);
+                self.catalog.status =
+                    apply_freedom_shader_preset(&self.home, &game_home, Some((cur_tier, style)));
             }
             Some(Action::WardrobeKind(cape)) => {
                 self.wardrobe.set_tab(cape);

@@ -42,6 +42,9 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -68,6 +71,7 @@ public final class FreedomFloatingMenu {
         void onApplyGraphicsPreset(int presetId);
         void onApplyShader(String shaderFile);
         void onToggleFps(boolean enabled);
+        void onToggleShowCoordinates(boolean enabled);
         void onResetAutoGraphics();
         void onSubmitPinNow(String pin);
         void onSetPerformanceBoost(boolean enabled, int flags);
@@ -100,6 +104,7 @@ public final class FreedomFloatingMenu {
     private static final int DEFAULT_VOICE_PORT = 47740;
     private static final String UI_PREFS = "freedom_ui_prefs";
     private static final String KEY_SHOW_ORB = "show_floating_orb";
+    private static final String KEY_SHOW_COORDS = "show_coordinates_hud";
     private static final String KEY_PERF_BOOST = "ultra_perf_boost_enabled";
     private static final String KEY_AUTO_FPS_TUNER = "auto_fps_tuner_enabled";
     private static final String KEY_AUTO_FPS_RESET_V170 = "auto_fps_tuner_reset_v170";
@@ -293,6 +298,74 @@ public final class FreedomFloatingMenu {
     private String lastShopResultShown = "";
     private int currentRange = 48;
     private List<String[]> bundledShaderPacks = null;
+
+    private int[] readFreedomNativeShaderOptions() {
+        int tier = 0;
+        int style = 0;
+        try {
+            File f = new File(activity.getFilesDir(), "shaderpacks/freedom_native.hshader.txt");
+            if (f.isFile()) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        int eq = line.indexOf('=');
+                        if (eq <= 0) continue;
+                        String k = line.substring(0, eq).trim();
+                        String v = line.substring(eq + 1).trim();
+                        if ("perf_tier".equals(k)) {
+                            tier = Math.max(0, Math.min(2, (int) Math.round(Double.parseDouble(v))));
+                        } else if ("visual_style".equals(k)) {
+                            style = Math.max(0, Math.min(2, (int) Math.round(Double.parseDouble(v))));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return new int[]{tier, style};
+    }
+
+    private void writeFreedomNativeShaderOptions(int tier, int style) {
+        int t = Math.max(0, Math.min(2, tier));
+        int s = Math.max(0, Math.min(2, style));
+        int shMode = t == 0 ? 0 : 1;
+        int shRes = t >= 2 ? 1 : 0;
+        int shDist = t >= 2 ? 1 : 0;
+        int mirror = t >= 2 ? 1 : 0;
+        String txt = "perf_tier=" + t + "\nvisual_style=" + s
+                + "\nwaving_world=1\nbloom=1\nfog_density=1.0"
+                + "\nshadow_mode=" + shMode + "\nshadow_res=" + shRes
+                + "\nshadow_dist=" + shDist + "\nwater_mirror=" + mirror + "\n";
+        try {
+            File sp = new File(activity.getFilesDir(), "shaderpacks");
+            if (!sp.exists()) sp.mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(new File(sp, "freedom_native.hshader.txt"))) {
+                fos.write(txt.getBytes(StandardCharsets.UTF_8));
+            }
+            File profiles = new File(activity.getFilesDir(), "profiles");
+            if (profiles.isDirectory()) {
+                File[] arr = profiles.listFiles();
+                if (arr != null) {
+                    for (File p : arr) {
+                        if (!p.isDirectory()) continue;
+                        File psp = new File(p, "shaderpacks");
+                        if (!psp.exists()) psp.mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(new File(psp, "freedom_native.hshader.txt"))) {
+                            fos.write(txt.getBytes(StandardCharsets.UTF_8));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void writeFreedomActiveShaderFile(String value) {
+        try {
+            File f = new File(activity.getFilesDir(), "freedom_active_shader.txt");
+            try (FileOutputStream fos = new FileOutputStream(f)) {
+                fos.write((value == null ? "" : value).getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Throwable ignored) {}
+    }
 
     private List<String[]> loadBundledShaderCatalog() {
         if (bundledShaderPacks != null) return bundledShaderPacks;
@@ -2897,107 +2970,94 @@ public final class FreedomFloatingMenu {
 
 
         } else if (gfxSubTab == 1) {
-        // Shaders are separate from the quality preset: show the real engine status,
-        // bundled native multi-pass `.hshader` packs, and honest fast lighting looks.
+        // Flagship Freedom Native Shader: 1 real TBDR-tuned WGSL shader with 3 Tiers & 3 Styles.
         contentContainer.addView(makeSectionLabel("SHADER STATUS: " + shaderRuntimeStatus));
-        List<String[]> realPacks = loadBundledShaderCatalog();
-        if (!realPacks.isEmpty()) {
-            contentContainer.addView(makeSectionLabel("REAL SHADER PACKS (NATIVE WGSL • MULTI-PASS)"));
-            for (int i = 0; i < realPacks.size(); i += 2) {
-                LinearLayout gridRow = makeRow();
-                for (int col = 0; col < 2; col++) {
-                    int idx = i + col;
-                    if (idx < realPacks.size()) {
-                        final String[] pack = realPacks.get(idx);
-                        final String file = pack[0];
-                        final String title = pack[1];
-                        final String badge = pack[2];
-                        final boolean sel = file.equals(activeShader);
+        final int[] curOpts = readFreedomNativeShaderOptions();
+        final int curTier = curOpts[0];
+        final int curStyle = curOpts[1];
+        final boolean fnActive = "freedom_native.hshader".equals(activeShader);
+        final String[] tierNames = {"Fast (Default)", "Balanced", "Ultra"};
+        final String[] styleNames = {"Reimagined", "Unbound", "Spooky"};
 
-                        LinearLayout tile = new LinearLayout(activity);
-                        tile.setOrientation(LinearLayout.VERTICAL);
-                        tile.setPadding(dp(7), dp(5), dp(7), dp(5));
-                        tile.setBackground(StarkHudKit.pillBg(
-                                activity, sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
-                                sel ? StarkHudKit.COL_CYAN : StarkHudKit.COL_BORDER, 5f));
-
-                        TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_CYAN : COL_TEXT);
-                        tTv.setTypeface(Typeface.DEFAULT_BOLD);
-                        tTv.setTextSize(10.5f);
-                        TextView dTv = makeInfoText(badge, COL_MUTED);
-                        dTv.setTextSize(9f);
-                        tile.addView(tTv);
-                        tile.addView(dTv);
-                        tile.setOnClickListener(new View.OnClickListener() {
-                            @Override public void onClick(View v) {
-                                activeShader = file;
-                                shaderRuntimeStatus = "Loading " + title + "...";
-                                callbacks.onApplyShader(file);
-                                lastTabRenderSig = "";
-                                renderGraphicsTab();
-                            }
-                        });
-                        gridRow.addView(tile, weightLp(1f));
-                    } else {
-                        gridRow.addView(new View(activity), weightLp(1f));
+        LinearLayout hdrRow = makeRow();
+        hdrRow.addView(makePillBtn(
+                (!fnActive && activeShader.isEmpty()) ? "✓ OFF (Vanilla)" : "OFF (Vanilla)",
+                (!fnActive && activeShader.isEmpty()) ? COL_EMERALD : COL_CARD,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        activeShader = "";
+                        writeFreedomActiveShaderFile("");
+                        shaderRuntimeStatus = "OFF (Vanilla Standard)";
+                        callbacks.onApplyShader("");
+                        lastTabRenderSig = "";
+                        renderGraphicsTab();
                     }
-                }
-                contentContainer.addView(gridRow, fullLp(4));
-            }
-        }
+                }), weightLp(1f));
+        hdrRow.addView(makePillBtn(
+                fnActive ? "✓ Freedom Native ON" : "Enable Freedom Native",
+                fnActive ? COL_CYAN : COL_PANEL,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        writeFreedomNativeShaderOptions(curTier, curStyle);
+                        writeFreedomActiveShaderFile("freedom_native.hshader");
+                        activeShader = "freedom_native.hshader";
+                        shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[curStyle] + ")";
+                        callbacks.onApplyShader("freedom_native.hshader");
+                        lastTabRenderSig = "";
+                        renderGraphicsTab();
+                    }
+                }), weightLp(1.4f));
+        contentContainer.addView(hdrRow, fullLp(4));
 
-        contentContainer.addView(makeSectionLabel("LITE LIGHTING LOOKS (FAST, NO SHADOWS)"));
-        final String[][] styleCards = {
-            {"", "OFF (Vanilla)", "Crisp vanilla • max FPS"},
-            {"complementary", "Complementary Lite", "Single-pass color & fog"},
-            {"bsl", "BSL Soft Lite", "Soft pastel tone • no shadows"},
-            {"sildur", "Sildur's Lite", "Vibrant saturation • no shadows"}
-        };
-        for (int i = 0; i < styleCards.length; i += 2) {
-            LinearLayout gridRow = makeRow();
-            for (int col = 0; col < 2; col++) {
-                int idx = i + col;
-                if (idx < styleCards.length) {
-                    final String[] card = styleCards[idx];
-                    final String tag = card[0];
-                    final String title = card[1];
-                    final String desc = card[2];
-                    final boolean sel = tag.equals(activeShader)
-                            || (tag.isEmpty() && activeShader.isEmpty());
-
-                    LinearLayout tile = new LinearLayout(activity);
-                    tile.setOrientation(LinearLayout.VERTICAL);
-                    tile.setPadding(dp(7), dp(5), dp(7), dp(5));
-                    tile.setBackground(StarkHudKit.pillBg(
-                            activity, sel ? StarkHudKit.COL_PANEL_SEL : StarkHudKit.COL_PANEL,
-                            sel ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
-
-                    TextView tTv = makeInfoText((sel ? "✓ " : "") + title, sel ? COL_GOLD_BRIGHT : COL_TEXT);
-                    tTv.setTypeface(Typeface.DEFAULT_BOLD);
-                    tTv.setTextSize(11.5f);
-                    TextView dTv = makeInfoText(desc, COL_MUTED);
-                    dTv.setTextSize(9.5f);
-                    tile.addView(tTv);
-                    tile.addView(dTv);
-                    tile.setOnClickListener(new View.OnClickListener() {
+        contentContainer.addView(makeSectionLabel("PERFORMANCE TIER (WGSL TBDR)"));
+        LinearLayout tierRow = makeRow();
+        for (int ti = 0; ti < 3; ti++) {
+            final int tVal = ti;
+            final boolean sel = fnActive && curTier == ti;
+            tierRow.addView(makePillBtn(
+                    (sel ? "✓ " : "") + tierNames[ti],
+                    sel ? COL_EMERALD : COL_CARD,
+                    new View.OnClickListener() {
                         @Override public void onClick(View v) {
-                            activeShader = tag;
-                            callbacks.onApplyShader(tag);
-                            shaderRuntimeStatus = title;
+                            writeFreedomNativeShaderOptions(tVal, curStyle);
+                            writeFreedomActiveShaderFile("freedom_native.hshader");
+                            activeShader = "freedom_native.hshader";
+                            shaderRuntimeStatus = "Freedom Native (" + tierNames[tVal] + " • " + styleNames[curStyle] + ")";
+                            callbacks.onApplyShader("freedom_native.hshader");
                             lastTabRenderSig = "";
                             renderGraphicsTab();
                         }
-                    });
-                    gridRow.addView(tile, weightLp(1f));
-                } else {
-                    View spacer = new View(activity);
-                    gridRow.addView(spacer, weightLp(1f));
-                }
-            }
-            contentContainer.addView(gridRow, fullLp(4));
+                    }), weightLp(1f));
         }
+        contentContainer.addView(tierRow, fullLp(3));
 
-        // Single clean toggle row: Occlusion Culling (ON) | Auto FPS Distance (OFF) | Performance Boost (OFF)
+        contentContainer.addView(makeSectionLabel("VISUAL STYLE"));
+        LinearLayout styleRow = makeRow();
+        for (int si = 0; si < 3; si++) {
+            final int sVal = si;
+            final boolean sel = fnActive && curStyle == si;
+            styleRow.addView(makePillBtn(
+                    (sel ? "✓ " : "") + styleNames[si],
+                    sel ? COL_CYAN : COL_CARD,
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            writeFreedomNativeShaderOptions(curTier, sVal);
+                            writeFreedomActiveShaderFile("freedom_native.hshader");
+                            activeShader = "freedom_native.hshader";
+                            shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[sVal] + ")";
+                            callbacks.onApplyShader("freedom_native.hshader");
+                            lastTabRenderSig = "";
+                            renderGraphicsTab();
+                        }
+                    }), weightLp(1f));
+        }
+        contentContainer.addView(styleRow, fullLp(3));
+
+        TextView fnHint = makeInfoText(
+                "Fast: Shadowless Pro (waving, refraction water, 3D lights, glowing ores, 0.25x bloom, ACES) • Balanced: 512px PCF shadows • Ultra: 1024px shadows + Water mirror.",
+                COL_MUTED);
+        fnHint.setTextSize(9.2f);
+        contentContainer.addView(fnHint, fullLp(4));
 
         } else if (gfxSubTab == 2) {
         // ---- Display Refresh Rate / FPS Selector (2 rows of 3 for crisp small-screen layout) ----
@@ -3152,6 +3212,19 @@ public final class FreedomFloatingMenu {
             @Override public void onClick(View v) {
                 fpsEnabled = !fpsEnabled;
                 callbacks.onToggleFps(fpsEnabled);
+                lastTabRenderSig = "";
+                renderGraphicsTab();
+            }
+        }), weightLp(1f));
+        final boolean coordsOn = activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_SHOW_COORDS, true);
+        fpsRow.addView(makePillBtn(coordsOn ? "XYZ HUD: ON" : "XYZ HUD: OFF",
+                coordsOn ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean next = !coordsOn;
+                activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                        .edit().putBoolean(KEY_SHOW_COORDS, next).apply();
+                callbacks.onToggleShowCoordinates(next);
                 lastTabRenderSig = "";
                 renderGraphicsTab();
             }

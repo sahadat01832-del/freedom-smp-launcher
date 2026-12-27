@@ -588,132 +588,195 @@ mod tests {
     }
 
     #[test]
-    fn all_22_builtin_hshader_packs_compile_and_validate() {
-        let mut failures = Vec::new();
-        for (id, _, _, _) in horizon_shader_api::all_horizon_shader_packs() {
-            let Some(pack) = horizon_shader_api::builtin_shader_pack(id) else {
-                failures.push(format!("{id}: missing builtin_shader_pack"));
-                continue;
-            };
-            let report = match horizon_shader_api::check(&pack) {
-                Ok(r) => r,
-                Err(p) => {
-                    failures.push(format!("{id}: check failed: {p:?}"));
+    fn freedom_native_builtin_and_bundled_validate_vulkan_and_gles30() {
+        fn check_spirv_and_gles(
+            label: &str,
+            m: &naga::Module,
+            info: &naga::valid::ModuleInfo,
+            constants: &naga::back::PipelineConstants,
+            skip_flat: bool,
+        ) {
+            let (proc_mod, proc_info) = naga::back::pipeline_constants::process_overrides(
+                m,
+                info,
+                None,
+                constants,
+            )
+            .unwrap_or_else(|e| panic!("{label}: process_overrides failed: {e:?}"));
+            let spv = naga::back::spv::write_vec(
+                &proc_mod,
+                &proc_info,
+                &naga::back::spv::Options::default(),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label}: SPIR-V failed: {e:?}"));
+            assert!(!spv.is_empty(), "{label}: empty SPIR-V");
+            for ep in &proc_mod.entry_points {
+                if skip_flat && ep.name.contains("_flat") {
                     continue;
                 }
-            };
-            if let Some(mat) = report.stages.iter().find(|s| s.kind == StageKind::Material) {
-                let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
-                let tags = pack.manifest.sprite_tags(std::iter::empty());
-                let materials = pack.manifest.sprite_materials(std::iter::empty());
-                match module(mat, vertex, &tags, &materials, report.material_fog) {
-                    Ok(m) => {
-                        if let Err(e) = naga::valid::Validator::new(
-                            naga::valid::ValidationFlags::all(),
-                            naga::valid::Capabilities::all(),
-                        )
-                        .validate(&m)
-                        {
-                            failures.push(format!("{id}: naga validate failed: {e:?}"));
-                        }
-                    }
-                    Err(e) => failures.push(format!("{id}: {e}")),
-                }
+                let mut out = String::new();
+                let glsl_opts = naga::back::glsl::Options {
+                    version: naga::back::glsl::Version::Embedded {
+                        version: 310,
+                        is_webgl: false,
+                    },
+                    ..Default::default()
+                };
+                let pipe_opts = naga::back::glsl::PipelineOptions {
+                    shader_stage: ep.stage,
+                    entry_point: ep.name.clone(),
+                    multiview: None,
+                };
+                let mut writer = naga::back::glsl::Writer::new(
+                    &mut out,
+                    &proc_mod,
+                    &proc_info,
+                    &glsl_opts,
+                    &pipe_opts,
+                    naga::proc::BoundsCheckPolicies::default(),
+                )
+                .unwrap_or_else(|e| panic!("{label}::{}: GLES init failed: {e:?}", ep.name));
+                writer
+                    .write()
+                    .unwrap_or_else(|e| panic!("{label}::{}: GLES write failed: {e:?}", ep.name));
+                assert!(!out.is_empty(), "{label}::{}: empty GLES output", ep.name);
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} builtin .hshader pack(s) failed native_material compilation:\n{}",
-            failures.len(),
-            failures.join("\n---\n")
-        );
-    }
 
-    #[test]
-    fn all_22_bundled_hshader_files_parse_check_and_naga_validate() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/android/gradle-assets/shaderpacks");
-        let mut paths: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        let bundled = dir.join("freedom_native.hshader");
+        assert!(
+            bundled.is_file(),
+            "missing flagship shader at {}",
+            bundled.display()
+        );
+        let hshaders: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hshader"))
             .collect();
-        paths.sort();
         assert_eq!(
-            paths.len(),
-            22,
-            "expected 22 bundled .hshader files in {}",
-            dir.display()
+            hshaders.len(),
+            1,
+            "expected only freedom_native.hshader in {}, found {:?}",
+            dir.display(),
+            hshaders
         );
-        let mut failures = Vec::new();
-        for path in &paths {
-            let label = path.file_name().unwrap_or_default().to_string_lossy();
-            let pack = match Pack::read(path) {
-                Ok(p) => p,
-                Err(e) => {
-                    failures.push(format!("{label}: Pack::read failed: {e}"));
-                    continue;
-                }
-            };
-            let report = match check(&pack) {
-                Ok(r) => r,
-                Err(p) => {
-                    failures.push(format!("{label}: check failed: {p:?}"));
-                    continue;
-                }
-            };
-            // Validate every individual stage returned by check() with Naga.
+
+        let builtin = horizon_shader_api::builtin_shader_pack("freedom_native")
+            .expect("freedom_native builtin pack missing");
+        let disk = Pack::read(&bundled).expect("Pack::read freedom_native.hshader failed");
+        for (label, pack) in [("builtin", builtin), ("bundled", disk)] {
+            let report = check(&pack).unwrap_or_else(|p| panic!("{label} check failed: {p:?}"));
+            assert_eq!(report.manifest.id, "freedom_native");
+            // Validate every standalone stage for both Vulkan SPIR-V & GLSL ES 3.10.
             for stage in &report.stages {
                 if stage.kind == StageKind::Material {
                     continue;
                 }
-                match naga::front::wgsl::parse_str(&stage.source) {
-                    Ok(m) => {
-                        if let Err(e) = naga::valid::Validator::new(
-                            naga::valid::ValidationFlags::all(),
-                            naga::valid::Capabilities::all(),
-                        )
-                        .validate(&m)
-                        {
-                            failures.push(format!(
-                                "{label} ({}): naga validate failed: {e:?}",
-                                stage.file
-                            ));
+                let m = naga::front::wgsl::parse_str(&stage.source).unwrap_or_else(|e| {
+                    panic!(
+                        "{label} ({}): wgsl parse failed: {}",
+                        stage.file,
+                        e.emit_to_string(&stage.source)
+                    )
+                });
+                let info = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&m)
+                .unwrap_or_else(|e| panic!("{label} ({}): validate failed: {e:?}", stage.file));
+                for tier in [0.0f64, 1.0, 2.0] {
+                    for style in [0.0f64, 1.0, 2.0] {
+                        let mut pc = naga::back::PipelineConstants::default();
+                        for (_, ov) in m.overrides.iter() {
+                            if let Some(name) = &ov.name {
+                                let val = match name.as_str() {
+                                    "perf_tier" => tier,
+                                    "visual_style" => style,
+                                    "waving_world" | "bloom" => 1.0,
+                                    "fog_density" => 1.0,
+                                    _ => continue,
+                                };
+                                pc.insert(name.clone(), val);
+                            }
                         }
-                    }
-                    Err(e) => {
-                        failures.push(format!(
-                            "{label} ({}): wgsl parse failed: {}",
-                            stage.file,
-                            e.emit_to_string(&stage.source)
-                        ));
+                        let (pm, pi) = naga::back::pipeline_constants::process_overrides(
+                            &m, &info, None, &pc,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{label} ({}) t={tier} s={style}: process_overrides failed: {e:?}",
+                                stage.file
+                            )
+                        });
+                        let spv = naga::back::spv::write_vec(
+                            &pm,
+                            &pi,
+                            &naga::back::spv::Options::default(),
+                            None,
+                        )
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{label} ({}) t={tier} s={style}: SPIR-V failed: {e:?}",
+                                stage.file
+                            )
+                        });
+                        assert!(!spv.is_empty());
                     }
                 }
             }
-            if let Some(mat) = report.stages.iter().find(|s| s.kind == StageKind::Material) {
-                let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
-                let tags = pack.manifest.sprite_tags(std::iter::empty());
-                let materials = pack.manifest.sprite_materials(std::iter::empty());
-                match module(mat, vertex, &tags, &materials, report.material_fog) {
-                    Ok(m) => {
-                        if let Err(e) = naga::valid::Validator::new(
-                            naga::valid::ValidationFlags::all(),
-                            naga::valid::Capabilities::all(),
-                        )
-                        .validate(&m)
-                        {
-                            failures.push(format!("{label} (material): naga validate failed: {e:?}"));
+            // Validate composed material+vertex stage across all (perf_tier, visual_style) combos
+            // for BOTH Vulkan SPIR-V and GLSL ES 3.10.
+            let mat = report
+                .stages
+                .iter()
+                .find(|s| s.kind == StageKind::Material)
+                .expect("material stage missing");
+            let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
+            let tags = pack.manifest.sprite_tags(std::iter::empty());
+            let materials = pack.manifest.sprite_materials(std::iter::empty());
+            let m = module(mat, vertex, &tags, &materials, report.material_fog)
+                .unwrap_or_else(|e| panic!("{label} material module failed: {e}"));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&m)
+            .unwrap_or_else(|e| panic!("{label} material naga validate failed: {e:?}"));
+            for tier in [0.0f64, 1.0, 2.0] {
+                for style in [0.0f64, 1.0, 2.0] {
+                    let mut pc = naga::back::PipelineConstants::default();
+                    pc.insert("horizon_terrain_SPRITE_ARRAYS".into(), 1.0);
+                    pc.insert("horizon_terrain_SPRITE_SPLIT".into(), 1024.0);
+                    for (_, ov) in m.overrides.iter() {
+                        if let Some(name) = &ov.name {
+                            match name.as_str() {
+                                "perf_tier" => {
+                                    pc.insert(name.clone(), tier);
+                                }
+                                "visual_style" => {
+                                    pc.insert(name.clone(), style);
+                                }
+                                "waving_world" => {
+                                    pc.insert(name.clone(), 1.0);
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                    Err(e) => failures.push(format!("{label} (material): {e}")),
+                    check_spirv_and_gles(
+                        &format!("{label}[tier={tier},style={style}]"),
+                        &m,
+                        &info,
+                        &pc,
+                        true,
+                    );
                 }
             }
         }
-        assert!(
-            failures.is_empty(),
-            "{} bundled .hshader file(s) failed validation:\n{}",
-            failures.len(),
-            failures.join("\n---\n")
-        );
     }
 }

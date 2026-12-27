@@ -50,9 +50,9 @@ pub enum RendererMode {
 impl RendererMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Vulkan => "Vulkan / GPU batching",
-            Self::OpenGl => "OpenGL ES / experimental",
-            Self::VulkanCompatibility => "Vulkan / compatibility",
+            Self::Vulkan => "Vulkan Fast",
+            Self::OpenGl => "OpenGL ES 3.0",
+            Self::VulkanCompatibility => "Vulkan Safe",
         }
     }
 }

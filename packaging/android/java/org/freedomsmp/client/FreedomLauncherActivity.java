@@ -1202,8 +1202,19 @@ public final class FreedomLauncherActivity extends Activity {
             if (packs == null || packs.length == 0) return;
             File outDir = new File(getFilesDir(), "shaderpacks");
             if (!outDir.exists()) outDir.mkdirs();
-            // Remove obsolete untested classic ZIP packs from older builds
-            String[] obsolete = {"Mellow-v3.5.1.zip", "MakeUp-UltraFast-9.6b.zip", "miniature-shader-2.19.zip"};
+            // Remove obsolete classic ZIP packs and superseded 22 tweak .hshader packs on upgrade
+            // (custom user-imported packs are never touched).
+            String[] obsolete = {
+                "Mellow-v3.5.1.zip", "MakeUp-UltraFast-9.6b.zip", "miniature-shader-2.19.zip",
+                "astralex_stars.hshader", "aurora_sky.hshader", "bsl_horizon.hshader",
+                "cave_ember.hshader", "chocapic_mobile.hshader", "cinema_grade.hshader",
+                "complementary_horizon.hshader", "crisp_contrast.hshader", "crystal_water.hshader",
+                "end_nebula.hshader", "freedom_reflections.hshader", "glow.hshader",
+                "golden_hour.hshader", "golden_hour_0_2.hshader", "kappa_lite.hshader",
+                "makeup_ultra_fast.hshader", "nostalgia_vx.hshader", "rethinking_voxels_lite.hshader",
+                "sildurs_vibrant_horizon.hshader", "solas_clouds.hshader", "vibrant_pbr.hshader",
+                "waving_foliage.hshader"
+            };
             for (String oldZip : obsolete) {
                 File f = new File(outDir, oldZip);
                 if (f.exists()) f.delete();

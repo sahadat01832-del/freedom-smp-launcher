@@ -29,6 +29,7 @@ pub const PRESET_LAST: i32 = PRESET_VANILLA;
 static PENDING_PRESET: AtomicI32 = AtomicI32::new(PRESET_NONE);
 static ACTIVE_PRESET: AtomicI32 = AtomicI32::new(PRESET_STANDARD);
 static PENDING_FPS_TOGGLE: AtomicI32 = AtomicI32::new(-1);
+static SHOW_COORDINATES: AtomicBool = AtomicBool::new(true);
 static LOW_MEMORY_PENDING: AtomicBool = AtomicBool::new(false);
 static RENDERED_FRAMES: AtomicU32 = AtomicU32::new(0);
 
@@ -110,6 +111,14 @@ pub fn take_pending_fps_overlay() -> Option<bool> {
         1 => Some(true),
         _ => None,
     }
+}
+
+pub fn set_show_coordinates(enabled: bool) {
+    SHOW_COORDINATES.store(enabled, Ordering::Relaxed);
+}
+
+pub fn show_coordinates_enabled() -> bool {
+    SHOW_COORDINATES.load(Ordering::Relaxed)
 }
 
 static TRIM_LEVEL_PENDING: AtomicI32 = AtomicI32::new(0);

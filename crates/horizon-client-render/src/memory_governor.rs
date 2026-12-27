@@ -110,13 +110,10 @@ pub fn total_ram_mb() -> u64 {
 }
 
 /// Cache budget split `(mesh_mib, sound_mib)` for a device of `total_mb`:
-/// 32 MiB total on 4 GB phones (16/16), 48 MiB total on 6 GB and above (24/24).
-pub fn cache_budget_split(total_mb: u64) -> (usize, usize) {
-    if total_mb > 0 && total_mb <= 4600 {
-        (16, 16)
-    } else {
-        (24, 24)
-    }
+/// 48 MiB total (24 MiB mesh / 24 MiB sound) across 4 GB, 6 GB, and 8 GB+ phones
+/// so walking chunk caches never thrash on Mali-G52 / Helio G85 devices.
+pub fn cache_budget_split(_total_mb: u64) -> (usize, usize) {
+    (24, 24)
 }
 
 /// Hard terrain vertex arena cap in bytes: 96 MiB on 4 GB phones, 128 MiB on
@@ -194,8 +191,8 @@ mod tests {
 
     #[test]
     fn cache_budget_split_matches_memory_class() {
-        assert_eq!(cache_budget_split(3623), (16, 16));
-        assert_eq!(cache_budget_split(4600), (16, 16));
+        assert_eq!(cache_budget_split(3623), (24, 24));
+        assert_eq!(cache_budget_split(4600), (24, 24));
         assert_eq!(cache_budget_split(6000), (24, 24));
         assert_eq!(cache_budget_split(8192), (24, 24));
         assert_eq!(cache_budget_split(0), (24, 24));

@@ -19,15 +19,18 @@ fn all_bundled_hshaders_validate_with_naga_and_zero_missing_wgsl() {
     hshaders.sort();
 
     assert!(
-        hshaders.len() >= 10,
-        "Expected at least 10 bundled .hshader packs, found {}",
-        hshaders.len()
+        !hshaders.is_empty(),
+        "Expected at least 1 bundled .hshader pack (freedom_native.hshader), found 0"
     );
 
+    let mut found_flagship = false;
     let mut passed = 0usize;
     let mut failures = Vec::new();
     for path in &hshaders {
         let fname = path.file_name().unwrap().to_string_lossy().to_string();
+        if fname == "freedom_native.hshader" {
+            found_flagship = true;
+        }
         match horizon_shader_api::Pack::read(path) {
             Err(err) => failures.push(format!("{fname}: Pack::read failed: {err}")),
             Ok(pack) => match horizon_shader_api::check(&pack) {
@@ -54,6 +57,11 @@ fn all_bundled_hshaders_validate_with_naga_and_zero_missing_wgsl() {
         }
     }
 
+    assert!(
+        found_flagship,
+        "Expected freedom_native.hshader in {}",
+        shader_dir.display()
+    );
     assert!(
         failures.is_empty(),
         "Bundled shader validation failed ({} passed, {} failed):\n{}",

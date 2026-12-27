@@ -58,6 +58,14 @@ public final class FreedomWorldMapStore {
     public static final int REGION_LEN = REGION_SIZE * REGION_SIZE;
     public static final short HEIGHT_EMPTY = Short.MIN_VALUE;
     private static final int MAX_CACHED_REGIONS = 6;
+    private static final int MAX_CACHED_ISO_TILES = 4;
+    public static final int ISO_TILE_W = 512;
+    public static final int ISO_TILE_H = 304;
+    public static final float ISO_OX = 256f;
+    public static final float ISO_OY = 152f;
+    public static final float ISO_KX = 0.475f;
+    public static final float ISO_KY = 0.2375f;
+    public static final float ISO_KZ = 0.48f;
     private static final int FILE_MAGIC = 0x46574D31; // "FWM1"
     private static final int FILE_VERSION = 1;
     private static final int RAW_BYTES_LEN = REGION_LEN * 4 + REGION_LEN * 2;
@@ -153,6 +161,8 @@ public final class FreedomWorldMapStore {
 
     private String serverKey = "freedom_smp";
     private final LinkedHashMap<String, Region> lru = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<String, Bitmap> isoLru = new LinkedHashMap<>(8, 0.75f, true);
+    private final Set<String> isoBaking = new HashSet<>();
     private final Map<String, Set<Long>> diskIndex = new HashMap<>();
     private final Map<String, Integer> cachedRegionCounts = new HashMap<>();
     private final Set<String> indexedLayers = new HashSet<>();
@@ -164,6 +174,7 @@ public final class FreedomWorldMapStore {
     /** Revision per generated server region tile already merged into the cache. */
     private final SharedPreferences srvPrefs;
     private final Set<String> serverSyncing = new HashSet<>();
+    private final Set<String> hdDetailSyncing = new HashSet<>();
 
     public FreedomWorldMapStore(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
@@ -204,18 +215,23 @@ public final class FreedomWorldMapStore {
                                 int rz = r.optInt("rz", Integer.MIN_VALUE);
                                 String rev = r.optString("rev", "");
                                 if (rx == Integer.MIN_VALUE || rz == Integer.MIN_VALUE || rev.isEmpty()) continue;
-                                String rk = "srvrev_" + layerKey + "_" + rx + "_" + rz;
+                                String rk = "srvlod2_" + layerKey + "_" + rx + "_" + rz;
                                 if (rev.equals(srvPrefs.getString(rk, ""))) continue;
                                 String body = FreedomSecurityManager.apiGet(ctx,
-                                        "/api/features/worldmap/region?dim=overworld&rx=" + rx + "&rz=" + rz, 8000);
+                                        "/api/features/worldmap/region?dim=overworld&lod=2&rx=" + rx + "&rz=" + rz, 8000);
                                 if (body == null || body.isEmpty()) continue;
                                 JSONObject t = new JSONObject(body);
                                 if (!t.optBoolean("ok", false)) continue;
-                                int size = t.optInt("size", 128);
+                                int size = t.optInt("size", 256);
+                                String enc = t.optString("encoding", "raw");
                                 byte[] pix = android.util.Base64.decode(t.optString("pixels", ""), android.util.Base64.DEFAULT);
                                 byte[] hgt = android.util.Base64.decode(t.optString("heights", ""), android.util.Base64.DEFAULT);
+                                if ("deflate".equals(enc)) {
+                                    pix = inflateBytes(pix, size * size * 2);
+                                    hgt = inflateBytes(hgt, size * size);
+                                }
                                 if (size <= 0 || REGION_SIZE % size != 0 || pix.length < size * size * 2 || hgt.length < size * size) continue;
-                                if (mergeServerTile(layerKey, rx, rz, size, pix, hgt)) {
+                                if (mergeServerTileOffset(layerKey, rx, rz, size, 0, 0, pix, hgt, false)) {
                                     merged++;
                                 }
                                 srvPrefs.edit().putString(rk, t.optString("rev", rev)).apply();
@@ -234,21 +250,114 @@ public final class FreedomWorldMapStore {
         });
     }
 
+    /** Lazily fetches a pixel-exact 1:1 256x256 HD quadrant when zoomed in on a region. */
+    public void syncDetailQuadrantAsync(
+            final Context ctx,
+            final String layerKey,
+            final int dimCode,
+            final double worldX,
+            final double worldZ,
+            final Runnable onChanged) {
+        if (dimCode != 0) return;
+        final int wx = (int) Math.floor(worldX);
+        final int wz = (int) Math.floor(worldZ);
+        final int rx = Math.floorDiv(wx, REGION_SIZE);
+        final int rz = Math.floorDiv(wz, REGION_SIZE);
+        final int qx = (wx - (rx << REGION_SHIFT)) >= 256 ? 1 : 0;
+        final int qz = (wz - (rz << REGION_SHIFT)) >= 256 ? 1 : 0;
+        final String rk = "srvhd_" + layerKey + "_" + rx + "_" + rz + "_" + qx + "_" + qz;
+        if (!srvPrefs.getString(rk, "").isEmpty()) return;
+        synchronized (lock) {
+            if (hdDetailSyncing.contains(rk)) return;
+            hdDetailSyncing.add(rk);
+        }
+        ioExec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    String body = FreedomSecurityManager.apiGet(ctx,
+                            "/api/features/worldmap/region?dim=overworld&lod=1&rx=" + rx + "&rz=" + rz + "&qx=" + qx + "&qz=" + qz,
+                            8000);
+                    if (body == null || body.isEmpty()) return;
+                    JSONObject t = new JSONObject(body);
+                    if (!t.optBoolean("ok", false)) return;
+                    int size = t.optInt("size", 256);
+                    String enc = t.optString("encoding", "raw");
+                    byte[] pix = android.util.Base64.decode(t.optString("pixels", ""), android.util.Base64.DEFAULT);
+                    byte[] hgt = android.util.Base64.decode(t.optString("heights", ""), android.util.Base64.DEFAULT);
+                    if ("deflate".equals(enc)) {
+                        pix = inflateBytes(pix, size * size * 2);
+                        hgt = inflateBytes(hgt, size * size);
+                    }
+                    if (size == 256 && pix.length >= 256 * 256 * 2 && hgt.length >= 256 * 256) {
+                        if (mergeServerTileOffset(layerKey, rx, rz, 256, qx * 256, qz * 256, pix, hgt, true)) {
+                            srvPrefs.edit().putString(rk, t.optString("rev", "1")).apply();
+                            if (onChanged != null) onChanged.run();
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "syncDetailQuadrant failed: " + t.getMessage());
+                } finally {
+                    synchronized (lock) { hdDetailSyncing.remove(rk); }
+                }
+            }
+        });
+    }
+
+    private static byte[] inflateBytes(byte[] src, int expectedLen) {
+        Inflater inf = new Inflater();
+        inf.setInput(src);
+        byte[] out = new byte[expectedLen];
+        int pos = 0;
+        try {
+            while (!inf.finished() && pos < expectedLen) {
+                int n = inf.inflate(out, pos, expectedLen - pos);
+                if (n <= 0) {
+                    if (inf.needsInput() || inf.needsDictionary()) break;
+                    continue;
+                }
+                pos += n;
+            }
+        } catch (Throwable ignored) {
+            return new byte[0];
+        } finally {
+            inf.end();
+        }
+        return out;
+    }
+
+    private static int shadeRgb(int argb, float factor) {
+        int a = argb & 0xFF000000;
+        int r = Math.min(255, Math.max(0, Math.round(((argb >>> 16) & 0xFF) * factor)));
+        int g = Math.min(255, Math.max(0, Math.round(((argb >>> 8) & 0xFF) * factor)));
+        int b = Math.min(255, Math.max(0, Math.round((argb & 0xFF) * factor)));
+        return a | (r << 16) | (g << 8) | b;
+    }
+
     /**
-     * Merges one downsampled server region tile into the 512x512 region cache.
-     * Terrain already explored by the player (non-empty height) is kept as is.
+     * Merges a 1:2 overview (`bpp=2`, full region) or 1:1 HD quadrant (`bpp=1`, `256x256` at `offX, offZ`)
+     * with NW Topographic Hill-Shading (`h(x,z) - h(x-1,z-1)`) and crisp water depth tinting.
      */
-    private boolean mergeServerTile(String layerKey, int rx, int rz, int size, byte[] pix, byte[] hgt) {
+    private boolean mergeServerTileOffset(
+            String layerKey,
+            int rx,
+            int rz,
+            int size,
+            int offX,
+            int offZ,
+            byte[] pix,
+            byte[] hgt,
+            boolean exactDetail) {
         Region reg = getOrLoadSync(layerKey, rx, rz);
         if (reg == null) return false;
-        int bpp = REGION_SIZE / size;
-        int[] strip = new int[REGION_SIZE * bpp];
+        int bpp = exactDetail ? 1 : (REGION_SIZE / size);
+        int spanX = size * bpp;
+        int[] strip = new int[spanX * bpp];
         boolean changed = false;
         synchronized (lock) {
             if (reg.bmp.isRecycled()) return false;
             for (int tz = 0; tz < size; tz++) {
-                int lz = tz * bpp;
-                reg.bmp.getPixels(strip, 0, REGION_SIZE, 0, lz, REGION_SIZE, bpp);
+                int lz = offZ + tz * bpp;
+                reg.bmp.getPixels(strip, 0, spanX, offX, lz, spanX, bpp);
                 boolean rowChanged = false;
                 for (int tx = 0; tx < size; tx++) {
                     int idx = tz * size + tx;
@@ -256,16 +365,23 @@ public final class FreedomWorldMapStore {
                     int r = ((rgb565 >> 11) & 0x1F) * 255 / 31;
                     int g = ((rgb565 >> 5) & 0x3F) * 255 / 63;
                     int b = (rgb565 & 0x1F) * 255 / 31;
-                    int argb = 0xFF000000 | (r << 16) | (g << 8) | b;
                     int hv = 64 + (int) hgt[idx];
                     if (hv < -64) hv = -64;
                     if (hv > 511) hv = 511;
+                    // NW Topographic Hill-Shading: h(x,z) - h(x-1,z-1)
+                    int nwH = hv;
+                    if (tx > 0 && tz > 0) {
+                        nwH = 64 + (int) hgt[(tz - 1) * size + (tx - 1)];
+                    }
+                    int slope = hv - nwH;
+                    float shade = Math.max(0.76f, Math.min(1.22f, 1.0f + slope * 0.048f));
+                    int argb = shadeRgb(0xFF000000 | (r << 16) | (g << 8) | b, shade);
                     int lx = tx * bpp;
                     for (int dz = 0; dz < bpp; dz++) {
-                        int hRow = (lz + dz) * REGION_SIZE + lx;
-                        int sRow = dz * REGION_SIZE + lx;
+                        int hRow = (lz + dz) * REGION_SIZE + offX + lx;
+                        int sRow = dz * spanX + lx;
                         for (int dx = 0; dx < bpp; dx++) {
-                            if (reg.heights[hRow + dx] != HEIGHT_EMPTY) continue;
+                            if (!exactDetail && reg.heights[hRow + dx] != HEIGHT_EMPTY) continue;
                             reg.heights[hRow + dx] = (short) hv;
                             if (strip[sRow + dx] != argb) {
                                 strip[sRow + dx] = argb;
@@ -276,12 +392,15 @@ public final class FreedomWorldMapStore {
                     }
                 }
                 if (rowChanged) {
-                    reg.bmp.setPixels(strip, 0, REGION_SIZE, 0, lz, REGION_SIZE, bpp);
+                    reg.bmp.setPixels(strip, 0, spanX, offX, lz, spanX, bpp);
                 }
             }
             if (changed) {
                 reg.dirty = true;
                 reg.dirtyVersion++;
+                // Invalidate cached 2.5D iso bitmap so it re-bakes once in background.
+                Bitmap stale = isoLru.remove(mapKey(layerKey, rx, rz));
+                if (stale != null && !stale.isRecycled()) stale.recycle();
                 Set<Long> set = diskIndex.get(layerKey);
                 if (set == null) {
                     set = new HashSet<>();
@@ -295,6 +414,140 @@ public final class FreedomWorldMapStore {
             flushDirtyAsync();
         }
         return true;
+    }
+
+    /** Hardware-accelerated 60 FPS cached 2.5D isometric tile compositor. */
+    public void drawCachedIsoRegions(
+            Canvas c,
+            String layerKey,
+            double camX,
+            double camZ,
+            float zoom,
+            int viewW,
+            int viewH,
+            Paint bmpPaint,
+            final Runnable onReady) {
+        ensureLayerIndexedAsync(layerKey);
+        float radius = (Math.max(viewW, viewH) * 0.8f) / Math.max(0.15f, zoom * ISO_KX);
+        int rx0 = Math.floorDiv((int) Math.floor(camX - radius), REGION_SIZE);
+        int rx1 = Math.floorDiv((int) Math.ceil(camX + radius), REGION_SIZE);
+        int rz0 = Math.floorDiv((int) Math.floor(camZ - radius), REGION_SIZE);
+        int rz1 = Math.floorDiv((int) Math.ceil(camZ + radius), REGION_SIZE);
+        float cx = viewW * 0.5f;
+        float cy = viewH * 0.5f;
+        bmpPaint.setFilterBitmap(zoom < 1.25f);
+
+        for (int rz = rz0; rz <= rz1; rz++) {
+            for (int rx = rx0; rx <= rx1; rx++) {
+                final String k = mapKey(layerKey, rx, rz);
+                Bitmap iso;
+                boolean needBake = false;
+                synchronized (lock) {
+                    iso = isoLru.get(k);
+                    if (iso == null || iso.isRecycled()) {
+                        Set<Long> idx = diskIndex.get(layerKey);
+                        if (idx != null && idx.contains(packCoords(rx, rz)) && !isoBaking.contains(k)) {
+                            isoBaking.add(k);
+                            needBake = true;
+                        }
+                    }
+                }
+                if (iso != null && !iso.isRecycled()) {
+                    double rcx = (rx << REGION_SHIFT) + 256.0;
+                    double rcz = (rz << REGION_SHIFT) + 256.0;
+                    float dx = (float) (rcx - camX);
+                    float dz = (float) (rcz - camZ);
+                    float dstCx = cx + (dx - dz) * ISO_KX * zoom;
+                    float dstCy = cy + (dx + dz) * ISO_KY * zoom;
+                    srcRect.set(0, 0, ISO_TILE_W, ISO_TILE_H);
+                    dstRect.set(
+                            dstCx - ISO_OX * zoom,
+                            dstCy - ISO_OY * zoom,
+                            dstCx + (ISO_TILE_W - ISO_OX) * zoom,
+                            dstCy + (ISO_TILE_H - ISO_OY) * zoom);
+                    c.drawBitmap(iso, srcRect, dstRect, bmpPaint);
+                } else if (needBake) {
+                    final String lk = layerKey;
+                    final int frx = rx;
+                    final int frz = rz;
+                    ioExec.execute(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                Region reg = getOrLoadSync(lk, frx, frz);
+                                if (reg != null && !reg.bmp.isRecycled()) {
+                                    Bitmap baked = bakeIsoTile(reg);
+                                    if (baked != null) {
+                                        synchronized (lock) {
+                                            isoLru.put(k, baked);
+                                            while (isoLru.size() > MAX_CACHED_ISO_TILES) {
+                                                Iterator<Map.Entry<String, Bitmap>> it = isoLru.entrySet().iterator();
+                                                if (!it.hasNext()) break;
+                                                Bitmap old = it.next().getValue();
+                                                it.remove();
+                                                if (old != null && !old.isRecycled()) old.recycle();
+                                            }
+                                        }
+                                        if (onReady != null) onReady.run();
+                                    }
+                                }
+                            } finally {
+                                synchronized (lock) { isoBaking.remove(k); }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    private Bitmap bakeIsoTile(Region reg) {
+        int[] pix = new int[REGION_LEN];
+        short[] hs = new short[REGION_LEN];
+        synchronized (lock) {
+            if (reg.bmp.isRecycled()) return null;
+            reg.bmp.getPixels(pix, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
+            System.arraycopy(reg.heights, 0, hs, 0, REGION_LEN);
+        }
+        Bitmap out = Bitmap.createBitmap(ISO_TILE_W, ISO_TILE_H, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Paint p = new Paint();
+        p.setStyle(Paint.Style.FILL);
+        final int step = 4;
+        final float hw = 1.9f;
+        final float hh = 0.95f;
+        android.graphics.Path quad = new android.graphics.Path();
+        for (int lz = 0; lz < REGION_SIZE; lz += step) {
+            for (int lx = 0; lx < REGION_SIZE; lx += step) {
+                int idx = lz * REGION_SIZE + lx;
+                short hv = hs[idx];
+                if (hv == HEIGHT_EMPTY) continue;
+                int col = pix[idx];
+                if (((col >>> 24) & 0xFF) < 80) continue;
+                float sx = ISO_OX + ((lx - 256) - (lz - 256)) * ISO_KX;
+                float sy = ISO_OY + ((lx - 256) + (lz - 256)) * ISO_KY - (hv - 64f) * ISO_KZ;
+                // NW slope shading for crisp 3D relief
+                int nwH = (lx >= step && lz >= step && hs[(lz - step) * REGION_SIZE + (lx - step)] != HEIGHT_EMPTY)
+                        ? hs[(lz - step) * REGION_SIZE + (lx - step)] : hv;
+                float shade = Math.max(0.72f, Math.min(1.25f, 1.0f + (hv - nwH) * 0.042f));
+                int hS = (lz + step < REGION_SIZE && hs[(lz + step) * REGION_SIZE + lx] != HEIGHT_EMPTY)
+                        ? hs[(lz + step) * REGION_SIZE + lx] : (hv - 6);
+                int drop = hv - hS;
+                if (drop > 1) {
+                    float wallH = Math.min(16f, Math.max(2f, drop * ISO_KZ));
+                    p.setColor(shadeRgb(col, 0.54f));
+                    c.drawRect(sx - hw, sy + hh * 0.3f, sx + hw, sy + hh * 0.3f + wallH, p);
+                }
+                quad.reset();
+                quad.moveTo(sx, sy - hh);
+                quad.lineTo(sx + hw + 0.5f, sy);
+                quad.lineTo(sx, sy + hh + 0.5f);
+                quad.lineTo(sx - hw - 0.5f, sy);
+                quad.close();
+                p.setColor(shadeRgb(col, shade));
+                c.drawPath(quad, p);
+            }
+        }
+        return out;
     }
 
     public static String layerKeyFor(int dimCode, boolean cave) {
@@ -516,6 +769,8 @@ public final class FreedomWorldMapStore {
                         reg.bmp.setPixels(stampScratch, 0, w, lx0, lz0, w, h);
                         reg.dirty = true;
                         reg.dirtyVersion++;
+                        Bitmap staleIso = isoLru.remove(mapKey(layerKey, rx, rz));
+                        if (staleIso != null && !staleIso.isRecycled()) staleIso.recycle();
                         anyChanged = true;
                         Set<Long> set = diskIndex.get(layerKey);
                         if (set == null) {
@@ -561,7 +816,7 @@ public final class FreedomWorldMapStore {
         int rz1 = Math.floorDiv((int) Math.ceil(camZ + halfH), REGION_SIZE);
         float cx = viewW / 2f;
         float cy = viewH / 2f;
-        bmpPaint.setFilterBitmap(zoom < 1.0f);
+        bmpPaint.setFilterBitmap(false);
 
         for (int rz = rz0; rz <= rz1; rz++) {
             for (int rx = rx0; rx <= rx1; rx++) {

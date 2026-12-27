@@ -61,6 +61,7 @@ public final class FreedomMapOverlay {
     private static final String KEY_MM_ROUND = "mm_round";
     private static final String KEY_MM_SIZE = "mm_size"; // 0=S(110dp), 1=M(145dp), 2=L(185dp)
     private static final String KEY_MODE_3D = "mode_3d";
+    private static final String KEY_SHOW_MY_LOCATION = "show_my_location";
     private static final int[] MM_SIZES_DP = {110, 145, 185};
     private static final String[] MM_SIZE_LABELS = {"S", "M", "L"};
     private static final int ISO_GRID = 96;
@@ -118,6 +119,8 @@ public final class FreedomMapOverlay {
     private boolean mmRotate = false;
     private boolean mmRound = false;
     private boolean mode3d = false;
+    private volatile boolean showMyLocation = true;
+    private String selfTeam = "";
     private int mmSizeIdx = 1; // M (145dp)
     private boolean viewCave = false;
     private volatile boolean autoCaveDetected = false;
@@ -160,7 +163,7 @@ public final class FreedomMapOverlay {
     private LinearLayout fsToolbar;
     private FrameLayout fsControls;
     private TextView mmFooter;
-    private TextView layerBtn, modeBtn, gridBtn, rotBtn, shapeBtn, sizeBtn, wpBtn, playersBtn;
+    private TextView layerBtn, modeBtn, locBtn, gridBtn, rotBtn, shapeBtn, sizeBtn, wpBtn, playersBtn;
     private MapCanvasView canvas;
     private WindowManager.LayoutParams params;
     private int cornerX = -1, cornerY = -1;
@@ -229,6 +232,9 @@ public final class FreedomMapOverlay {
                 lastServerSyncMs = now;
                 store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
             }
+            if (visible && fullscreen && !mode3d && fsZoom >= 1.25f) {
+                store.syncDetailQuadrantAsync(activity, currentLayerKey(), selfDimCode, camX, camZ, invalidateUi);
+            }
             if (now - lastNetPushMs >= 2500L) {
                 lastNetPushMs = now;
                 syncMapAsync(now - lastBadgePushMs >= 10_000L);
@@ -251,6 +257,7 @@ public final class FreedomMapOverlay {
         this.mmRotate = sp.getBoolean(KEY_MM_ROTATE, false);
         this.mmRound = sp.getBoolean(KEY_MM_ROUND, false);
         this.mode3d = sp.getBoolean(KEY_MODE_3D, false);
+        this.showMyLocation = sp.getBoolean(KEY_SHOW_MY_LOCATION, true);
         this.mmSizeIdx = Math.max(0, Math.min(2, sp.getInt(KEY_MM_SIZE, 1)));
         this.waypoints = store.loadWaypoints();
         pushTargetWaypointToRust();
@@ -444,7 +451,6 @@ public final class FreedomMapOverlay {
                     // Dirty-only: redraw and rebuild 3D relief only when a tile
                     // actually changed (or the auto cave layer switched).
                     if (stamped) {
-                        if (visible && mode3d) rasterizeIsometric3DAsync(true);
                         ui.post(invalidateUi);
                     }
                     if (!manualLayerOverride && viewCave != autoCaveDetected) {
@@ -452,7 +458,6 @@ public final class FreedomMapOverlay {
                             @Override public void run() {
                                 if (!manualLayerOverride) viewCave = autoCaveDetected;
                                 updateToolbarLabels();
-                                if (visible) rasterizeIsometric3DAsync(true);
                                 if (visible && canvas != null) canvas.invalidate();
                             }
                         });
@@ -483,8 +488,29 @@ public final class FreedomMapOverlay {
         }
     }
 
+    private void pushPrivacyAsync(final boolean show) {
+        final String u = selfName;
+        final String tm = selfTeam;
+        if (u.isEmpty()) return;
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("username", u);
+                    body.put("show_location", show);
+                    body.put("team", tm);
+                    body.put("device_hash", FreedomSecurityManager.computeDeviceHash(activity));
+                    String tok = FreedomSecurityManager.getSessionToken(activity);
+                    if (!tok.isEmpty()) body.put("session_token", tok);
+                    FreedomSecurityManager.apiPost(activity, "/api/features/map/privacy", body, 4000);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     private void syncMapAsync(final boolean includeBadges) {
         final String u = selfName;
+        final String tm = selfTeam;
         final double x = selfX, y = selfY, z = selfZ;
         final float yaw = selfYaw;
         final String dim = selfDim;
@@ -502,10 +528,19 @@ public final class FreedomMapOverlay {
                         FreedomSecurityManager.apiPost(activity, "/api/features/map/pos", p, 4000);
                     } catch (Throwable ignored) {}
                 }
-                String mRaw = FreedomSecurityManager.apiGet(activity, "/api/features/map/state", 4000);
+                String q = "/api/features/map/players?viewer=" + android.net.Uri.encode(u)
+                        + (tm.isEmpty() ? "" : "&team=" + android.net.Uri.encode(tm));
+                String mRaw = FreedomSecurityManager.apiGet(activity, q, 4000);
+                if (mRaw == null || mRaw.isEmpty()) {
+                    mRaw = FreedomSecurityManager.apiGet(activity, "/api/features/map/state?viewer=" + android.net.Uri.encode(u), 4000);
+                }
                 if (mRaw != null && !mRaw.isEmpty()) {
                     try {
                         JSONObject obj = new JSONObject(mRaw);
+                        if (obj.has("team")) {
+                            String srvTeam = obj.optString("team", "");
+                            if (!srvTeam.isEmpty()) selfTeam = srvTeam;
+                        }
                         JSONArray arr = obj.optJSONArray("players");
                         if (arr != null) {
                             List<MapPlayer> next = new ArrayList<>();
@@ -966,7 +1001,20 @@ public final class FreedomMapOverlay {
         tbBg.setStroke(dp(1), 0x6638BDF8);
         fsToolbar.setBackground(tbBg);
 
-        layerBtn = makeTbBtn("SFC", COL_GOLD, new View.OnClickListener() {
+        locBtn = makeTbBtn(showMyLocation ? "My Location: ON" : "My Location: HIDDEN",
+                showMyLocation ? COL_EMERALD : COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showMyLocation = !showMyLocation;
+                activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_SHOW_MY_LOCATION, showMyLocation).apply();
+                pushPrivacyAsync(showMyLocation);
+                Toast.makeText(activity,
+                        showMyLocation ? "Location visible to everyone" : "Location hidden (teammates only)",
+                        Toast.LENGTH_SHORT).show();
+                updateToolbarLabels();
+            }
+        });
+        layerBtn = makeTbBtn("Surface", COL_GOLD, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (selfDimCode == 1) {
                     Toast.makeText(activity, "Nether uses ceiling-safe cave view automatically.", Toast.LENGTH_SHORT).show();
@@ -974,7 +1022,6 @@ public final class FreedomMapOverlay {
                 }
                 manualLayerOverride = true;
                 viewCave = !viewCave;
-                if (mode3d) rasterizeIsometric3DAsync(true);
                 updateToolbarLabels();
                 if (canvas != null) canvas.invalidate();
             }
@@ -984,7 +1031,6 @@ public final class FreedomMapOverlay {
                 mode3d = !mode3d;
                 activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                         .putBoolean(KEY_MODE_3D, mode3d).apply();
-                if (mode3d) rasterizeIsometric3DAsync(true);
                 updateToolbarLabels();
                 if (canvas != null) canvas.invalidate();
             }
@@ -1033,7 +1079,7 @@ public final class FreedomMapOverlay {
             @Override public void onClick(View v) { toggleFullscreen(); }
         });
 
-        for (TextView tv : new TextView[]{modeBtn, layerBtn, gridBtn, wpBtn, rotBtn, shapeBtn, sizeBtn, playersBtn}) {
+        for (TextView tv : new TextView[]{locBtn, modeBtn, layerBtn, gridBtn, wpBtn, playersBtn}) {
             fsToolbar.addView(tv);
         }
         fsToolbar.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
@@ -1088,12 +1134,16 @@ public final class FreedomMapOverlay {
             modeBtn.setText(mode3d ? "3D" : "2D");
             modeBtn.setTextColor(mode3d ? COL_GOLD : COL_CYAN);
         }
+        if (locBtn != null) {
+            locBtn.setText(showMyLocation ? "My Location: ON" : "My Location: HIDDEN");
+            locBtn.setTextColor(showMyLocation ? COL_EMERALD : COL_ROSE);
+        }
         if (layerBtn != null) {
             if (selfDimCode == 1) {
                 layerBtn.setText("NETHER");
                 layerBtn.setTextColor(COL_ROSE);
             } else {
-                layerBtn.setText(cave ? "CAVE" : "SFC");
+                layerBtn.setText(cave ? "Cave" : "Surface");
                 layerBtn.setTextColor(cave ? COL_CYAN : COL_GOLD);
             }
         }
@@ -1267,10 +1317,7 @@ public final class FreedomMapOverlay {
                         } else if (which == 2) {
                             camX = w.x; camZ = w.z;
                             if (!fullscreen) openFullscreen();
-                            else {
-                                if (mode3d) rasterizeIsometric3DAsync(true);
-                                if (canvas != null) canvas.invalidate();
-                            }
+                            else if (canvas != null) canvas.invalidate();
                         } else if (which == 3) {
                             promptWaypointEditor(w, w.x, w.y, w.z);
                         } else if (which == 4) {
@@ -1482,21 +1529,12 @@ public final class FreedomMapOverlay {
 
             c.save();
             if (mode3d) {
-                Bitmap iso = terrain3dBmp;
-                if (iso != null && !iso.isRecycled()) {
-                    bmpPaint.setFilterBitmap(true);
-                    android.graphics.Rect src = new android.graphics.Rect(0, 0, iso.getWidth(), iso.getHeight());
-                    float scale = Math.max(w / (float) iso.getWidth(), h / (float) iso.getHeight());
-                    float dw = iso.getWidth() * scale;
-                    float dh = iso.getHeight() * scale;
-                    android.graphics.RectF dst = new android.graphics.RectF(cx - dw / 2f, cy - dh / 2f, cx + dw / 2f, cy + dh / 2f);
-                    c.drawBitmap(iso, src, dst, bmpPaint);
-                } else {
-                    rasterizeIsometric3DAsync(false);
-                }
+                // 60 FPS Cached 2.5D Isometric Tiles: pure hardware-accelerated Canvas matrix composite!
+                store.drawCachedIsoRegions(c, layerKey, drawCamX, drawCamZ, zoom, w, h, bmpPaint, invalidateUi);
             } else {
                 if (rotateMap) c.rotate(mapRotDeg, cx, cy);
-                // Draw persistent stitched explored regions (never flickers dark!)
+                // Xaero-style razor-sharp 2D tiles (FILTER_BITMAP = false)
+                bmpPaint.setFilterBitmap(false);
                 store.drawVisibleRegions(c, layerKey, drawCamX, drawCamZ, zoom, w, h, bmpPaint, invalidateUi);
 
                 // Chunk borders
@@ -1525,13 +1563,11 @@ public final class FreedomMapOverlay {
                 paint.setTextAlign(Paint.Align.LEFT);
             }
 
-            // Online remote players
-            float isoScale = (mode3d && terrain3dBmp != null && !terrain3dBmp.isRecycled())
-                    ? Math.max(w / (float) ISO_BMP_W, h / (float) ISO_BMP_H) : 1f;
+            // Online remote players (projected onto cached 2.5D isometric plane or sharp 2D plane)
             for (MapPlayer mp : remotePlayers) {
                 if (mp.name.equalsIgnoreCase(selfName)) continue;
                 float[] sp = mode3d
-                        ? worldToIsoScreen(mp.x, mp.y, mp.z, isoCamX, isoCamZ, isoBaseH, isoStep, cx, cy, isoScale)
+                        ? worldToIsoScreen(mp.x, mp.y, mp.z, drawCamX, drawCamZ, zoom, cx, cy)
                         : worldToScreen(mp.x, mp.z, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
                 if (sp[0] < -16 || sp[0] > w + 16 || sp[1] < -16 || sp[1] > h + 16) continue;
                 paint.setStyle(Paint.Style.FILL);
@@ -1549,14 +1585,20 @@ public final class FreedomMapOverlay {
                 }
             }
 
-            // Waypoints (pins inside map, directional edge arrows on Corner Minimap!)
+            // Waypoints (with vertical sky beams in 3D cached isometric view!)
             for (FreedomWorldMapStore.Waypoint wp : waypoints) {
                 if (!wp.visible || wp.dimCode != selfDimCode) continue;
                 float[] sp = mode3d
-                        ? worldToIsoScreen(wp.x, wp.y, wp.z, isoCamX, isoCamZ, isoBaseH, isoStep, cx, cy, isoScale)
+                        ? worldToIsoScreen(wp.x, wp.y, wp.z, drawCamX, drawCamZ, zoom, cx, cy)
                         : worldToScreen(wp.x, wp.z, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
                 boolean inside = sp[0] >= 8 && sp[0] <= w - 8 && sp[1] >= 8 && sp[1] <= h - 8;
                 if (inside) {
+                    if (mode3d && fullscreen) {
+                        paint.setStyle(Paint.Style.STROKE);
+                        paint.setStrokeWidth(dp(2));
+                        paint.setColor((wp.color & 0x00FFFFFF) | 0x99000000);
+                        c.drawLine(sp[0], sp[1], sp[0], Math.max(0, sp[1] - dp(44)), paint);
+                    }
                     paint.setStyle(Paint.Style.FILL);
                     paint.setColor(wp.color);
                     float r = dp(fullscreen ? 6 : 4);
@@ -1595,7 +1637,7 @@ public final class FreedomMapOverlay {
 
             // Local player arrow
             float[] selfPt = mode3d
-                    ? worldToIsoScreen(selfX, selfY, selfZ, isoCamX, isoCamZ, isoBaseH, isoStep, cx, cy, isoScale)
+                    ? worldToIsoScreen(selfX, selfY, selfZ, drawCamX, drawCamZ, zoom, cx, cy)
                     : worldToScreen(selfX, selfZ, drawCamX, drawCamZ, zoom, cx, cy, mapRotDeg);
             c.save();
             c.translate(selfPt[0], selfPt[1]);
@@ -1651,29 +1693,25 @@ public final class FreedomMapOverlay {
                 int regs = store.regionCount(layerKey);
                 c.drawText(
                         String.format(Locale.US,
-                                "%s  •  You: %d, %d, %d  •  View: %d, %d  •  %.2fx  •  %d region%s  •  Long-press = WP",
-                                mode3d ? "3D RELIEF" : "2D SATELLITE",
+                                "%s  •  X:%d Y:%d Z:%d  •  %s  •  %.2fx  •  %d region%s  •  %s",
+                                mode3d ? "3D CACHED ISO" : "2D HD",
                                 Math.round(selfX), Math.round(selfY), Math.round(selfZ),
-                                Math.round(camX), Math.round(camZ),
-                                fsZoom, regs, regs == 1 ? "" : "s"),
+                                selfDim,
+                                fsZoom, regs, regs == 1 ? "" : "s",
+                                showMyLocation ? "Loc: ON" : "Loc: HIDDEN"),
                         dp(10), h - dp(7), paint);
             }
         }
     }
 
     private static float[] worldToIsoScreen(
-            double wx, double wy, double wz, double camX, double camZ, float baseH, int step,
-            float cx, float cy, float viewScale) {
-        if (Double.isNaN(camX) || Double.isNaN(camZ)) return new float[]{cx, cy};
-        float safeStep = Math.max(1f, step);
-        float tileW = (ISO_BMP_W * 0.48f) / ISO_GRID;
-        float tileH = tileW * 0.52f;
-        float relief = 0.85f / Math.max(1f, safeStep * 0.65f);
-        float dx = (float) ((wx - camX) / safeStep);
-        float dz = (float) ((wz - camZ) / safeStep);
-        float bx = (dx - dz) * tileW;
-        float by = ISO_BMP_H * 0.04f + (dx + dz) * tileH - ((float) wy - baseH) * relief;
-        return new float[]{cx + bx * viewScale, cy + by * viewScale};
+            double wx, double wy, double wz, double camX, double camZ, float zoom,
+            float cx, float cy) {
+        float dx = (float) (wx - camX);
+        float dz = (float) (wz - camZ);
+        float sx = cx + (dx - dz) * FreedomWorldMapStore.ISO_KX * zoom;
+        float sy = cy + ((dx + dz) * FreedomWorldMapStore.ISO_KY - ((float) wy - 64f) * FreedomWorldMapStore.ISO_KZ) * zoom;
+        return new float[]{sx, sy};
     }
 
     private static float[] worldToScreen(

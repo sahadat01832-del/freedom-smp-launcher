@@ -37,35 +37,30 @@ impl UploadBudget {
             Self::with_wait(count_limit, byte_limit, false, wait)
         };
         if mobile {
-            let max_upload: u64 = if crate::android_runtime::gpu_batching() {
-                4 << 20
-            } else {
-                2 << 20
-            };
+            let max_upload: u64 = 4 << 20;
             let max_time = if crate::android_runtime::gpu_batching() {
-                Duration::from_millis(3)
+                Duration::from_millis(4)
             } else {
-                Duration::from_millis(2)
+                Duration::from_millis(3)
             };
             let boost = budget.byte_limit >= (4 << 20);
-            // Streaming floor: while the player is moving (interactive stays
-            // true for the whole joystick walk) or frames are slow, always let
-            // at least 4 nearest sections and 2 MiB advance per frame so new
-            // chunks and their border remeshes never queue up behind the UI.
+            // Non-starving walking upload pacing (16-96 sections/frame, 4 MiB/frame cap):
+            // keeps newly streamed terrain and border remeshes flowing continuously
+            // on Mali-G52 / Adreno / GLES 3.0 phones while walking without spike stalls.
             let floor_bytes = (2u64 << 20).min(max_upload);
-            let floor_count = 4usize;
+            let floor_count = 16usize;
+            let max_count = 96usize;
+            budget.count_limit = if budget.count_limit == 0 {
+                max_count
+            } else {
+                budget.count_limit.clamp(floor_count, max_count)
+            };
             if boost {
-                budget.byte_limit = budget.byte_limit.min(4 << 20);
+                budget.byte_limit = budget.byte_limit.min(max_upload);
                 budget.time_limit = Some(max_time);
-            } else if frame_dt > Duration::from_millis(22)
-                || frame_dt > Duration::from_millis(18)
-                || interactive
-            {
+            } else if frame_dt > Duration::from_millis(18) || interactive {
                 budget.byte_limit = budget.byte_limit.clamp(floor_bytes, max_upload);
                 budget.time_limit = Some(max_time);
-                if budget.count_limit != 0 && budget.count_limit < floor_count {
-                    budget.count_limit = floor_count;
-                }
             } else {
                 budget.byte_limit = budget.byte_limit.min(max_upload);
                 budget.time_limit = Some(max_time);
@@ -127,20 +122,30 @@ mod tests {
     #[test]
     fn interactive_mobile_keeps_a_streaming_floor() {
         // Moving with the joystick keeps `interactive` true every frame: the
-        // budget must still allow at least 4 sections and 2 MiB per frame.
+        // budget must allow 16-96 sections and at least 2 MiB (capped at 4 MiB).
         let budget = UploadBudget::with_frame_state(
             2,
             512 << 10,
             true,
-            Duration::from_millis(16),
-            Duration::from_millis(10),
+            Duration::millis(16),
+            Duration::millis(10),
             true,
         );
         assert!(budget.allows(2 << 20, Duration::ZERO));
         let mut spent = budget;
         spent.record(2 << 20);
         assert!(!spent.allows(64, Duration::ZERO));
-        assert_eq!(spent.count_limit, 4);
+        assert_eq!(spent.count_limit, 16);
+        let unlimited = UploadBudget::with_frame_state(
+            0,
+            0,
+            true,
+            Duration::from_millis(16),
+            Duration::from_millis(16),
+            true,
+        );
+        assert_eq!(unlimited.count_limit, 96);
+        assert_eq!(unlimited.byte_limit, 4 << 20);
         // Slow frames keep the same floor instead of dropping to 1 MiB/1 ms.
         let slow = UploadBudget::with_frame_state(
             2,

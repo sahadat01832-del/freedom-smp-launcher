@@ -4105,6 +4105,21 @@ impl ParticleEngine {
         light_at: &dyn Fn([i32; 3]) -> u8,
         out: &mut Vec<Vertex>,
     ) {
+        self.render_culled(camera, yaw, pitch, partial, None, light_at, out);
+    }
+
+    /// Camera-facing quads with optional 6-plane view frustum culling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_culled(
+        &self,
+        camera: DVec3,
+        yaw: f32,
+        pitch: f32,
+        partial: f32,
+        frustum: Option<&crate::gfx::Frustum>,
+        light_at: &dyn Fn([i32; 3]) -> u8,
+        out: &mut Vec<Vertex>,
+    ) {
         // Camera.setRotation: rotationYXZ(PI - yRot, -xRot, 0).
         let base = Quat::from_rotation_y(std::f32::consts::PI - yaw.to_radians())
             * Quat::from_rotation_x(-pitch.to_radians());
@@ -4140,12 +4155,19 @@ impl ParticleEngine {
                 p.previous[2] + (p.position[2] - p.previous[2]) * a,
             ) - camera;
             let center = pos.as_vec3();
+            let size = p.quad_size(partial);
+            if let Some(f) = frustum {
+                let r = size.abs().max(0.25) + 0.15;
+                let ext = FVec3::splat(r);
+                if !f.intersects(center - ext, center + ext) {
+                    continue;
+                }
+            }
             let rotation = if p.roll != 0.0 {
                 base * Quat::from_rotation_z(p.o_roll + (p.roll - p.o_roll) * partial)
             } else {
                 base
             };
-            let size = p.quad_size(partial);
             let mut alpha = p.rgba[3];
             // OverlayParticle.extract: the flash fades as it pulses.
             if p.ty == ParticleType::Flash {

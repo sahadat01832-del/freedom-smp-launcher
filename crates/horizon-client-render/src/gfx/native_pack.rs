@@ -25,6 +25,62 @@ pub struct NativePack {
     pub timing: Option<PassTiming>,
 }
 
+fn lookup_numeric_option(
+    options: &[horizon_shader_api::manifest::PackOption],
+    id: &str,
+    raw: f64,
+) -> Option<f64> {
+    let opt = options.iter().find(|o| o.id == id)?;
+    match &opt.kind {
+        horizon_shader_api::manifest::OptionKind::Int { .. } => Some(raw),
+        horizon_shader_api::manifest::OptionKind::Choice { values, .. } => {
+            let idx = raw.round().max(0.0) as usize;
+            values.get(idx)?.trim().parse::<f64>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn resolve_shadow_settings(
+    report: &Report,
+    constants: &[(String, f64)],
+) -> Option<horizon_shader_api::manifest::Shadow> {
+    let s = report.shadow.as_ref()?;
+    let val = |id: &str| {
+        constants
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| *v)
+            .or_else(|| {
+                report
+                    .manifest
+                    .options
+                    .iter()
+                    .find(|o| o.id == id)
+                    .map(|o| o.kind.default_constant())
+            })
+    };
+    if let Some(opt) = &s.option
+        && val(opt).unwrap_or(0.0) == 0.0
+    {
+        return None;
+    }
+    let mut resolved = s.clone();
+    if let Some(opt) = &s.resolution_option
+        && let Some(raw) = val(opt)
+        && let Some(res) = lookup_numeric_option(&report.manifest.options, opt, raw)
+    {
+        resolved.resolution = (res.round() as u32).clamp(256, 8192);
+    }
+    if let Some(opt) = &s.distance_option
+        && let Some(raw) = val(opt)
+        && let Some(dist) = lookup_numeric_option(&report.manifest.options, opt, raw)
+    {
+        resolved.distance = (dist as f32).clamp(32.0, 512.0);
+    }
+    Some(resolved)
+}
+
 impl NativePack {
     /// The pack of the checked stages `report` with the option values `constants`, drawing
     /// onto the world's targets as `terrain` describes; the sky reads the terrain's group 0.
@@ -40,13 +96,10 @@ impl NativePack {
     ) -> Result<(Self, Vec<String>), String> {
         let (globals, format) = (terrain.globals, terrain.format);
         let textures = super::native_post::pack_textures(device, queue, &report);
-        let settings = report
-            .shadow
-            .as_ref()
-            .map(|settings| super::native_shadow::fitted(device, settings));
+        let settings = resolve_shadow_settings(&report, constants)
+            .map(|s| super::native_shadow::fitted(device, &s));
         let mut frame = NativeFrame::new(device, settings.as_ref(), textures, lights, terrain.pbr);
-        let shadow = report
-            .shadow
+        let shadow = settings
             .as_ref()
             .map(|s| NativeShadow::new(device, terrain, &frame, &s.solid_materials))
             .transpose()?;

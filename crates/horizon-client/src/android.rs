@@ -131,6 +131,15 @@ pub extern "system" fn freedom_native_set_fps_overlay(
     horizon_client::freedom_bridge::queue_fps_overlay(enabled != 0);
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetShowCoordinates")]
+pub extern "system" fn freedom_native_set_show_coordinates(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    horizon_client::freedom_bridge::set_show_coordinates(enabled != 0);
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnLowMemory")]
 pub extern "system" fn freedom_native_on_low_memory(
     _env: jni::JNIEnv<'_>,

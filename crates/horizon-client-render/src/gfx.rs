@@ -850,7 +850,7 @@ pub struct Renderer {
     outline: wgpu::Buffer,
     depth: wgpu::TextureView,
     sections: resident::Resident<SectionGpu>,
-    lods: HashMap<crate::lod::TileKey, lod::Tile>,
+    lods: crate::fast_hash::FxHashMap<crate::lod::TileKey, lod::Tile>,
     /// The chunk columns the resident tiles leave out (`Lod::take_cutout`):
     /// their sections are drawn even past the render distance, so terrain
     /// leaving it never opens a hole before the tiles fill it in.
@@ -1467,6 +1467,52 @@ pub(crate) fn is_powervr_adapter(name: &str, vendor: u32, driver: &str) -> bool 
         || driver.contains("powervr")
         || driver.contains("imagination") || driver.starts_with("img ")
 }
+/// Returns true for legacy Mali (400/450/T/G31) or Unisoc/Spreadtrum adapters
+/// that should keep conservative single-draw submission and GLES fallback.
+#[allow(dead_code)]
+pub(crate) fn is_legacy_mobile_adapter(name: &str, vendor: u32, driver: &str) -> bool {
+    if is_powervr_adapter(name, vendor, driver) {
+        return true;
+    }
+    let n = name.to_ascii_lowercase();
+    let d = driver.to_ascii_lowercase();
+    n.contains("mali-400")
+        || n.contains("mali-450")
+        || n.contains("mali-t")
+        || n.contains("mali-g31")
+        || n.contains("unisoc")
+        || n.contains("spreadtrum")
+        || d.contains("unisoc")
+        || d.contains("spreadtrum")
+}
+/// Returns true when an Android adapter is safe for native Vulkan
+/// `multi_draw_indexed_indirect` (Mali-G52+, Adreno 6xx/7xx/8xx, Immortalis, Xclipse).
+#[allow(dead_code)]
+pub(crate) fn android_supports_multi_draw(info: &wgpu::AdapterInfo) -> bool {
+    if info.backend != wgpu::Backend::Vulkan {
+        return false;
+    }
+    if is_legacy_mobile_adapter(&info.name, info.vendor, &info.driver) {
+        return false;
+    }
+    let n = info.name.to_ascii_lowercase();
+    if n.contains("mali-g") || n.contains("immortalis") || n.contains("xclipse") {
+        return true;
+    }
+    if n.contains("adreno") {
+        return ![
+            "adreno 3",
+            "adreno (tm) 3",
+            "adreno 4",
+            "adreno (tm) 4",
+            "adreno 5",
+            "adreno (tm) 5",
+        ]
+        .iter()
+        .any(|p| n.contains(p));
+    }
+    false
+}
 #[cfg(target_os = "android")]
 fn is_powervr(info: &wgpu::AdapterInfo) -> bool {
     is_powervr_adapter(&info.name, info.vendor, &info.driver)
@@ -1730,9 +1776,11 @@ async fn open_backend(
     describe_adapter(&adapter);
     let info = adapter.get_info();
     #[cfg(target_os = "android")]
-    if backends == wgpu::Backends::VULKAN && is_powervr(&info) {
+    if backends == wgpu::Backends::VULKAN
+        && (is_powervr(&info) || is_legacy_mobile_adapter(&info.name, info.vendor, &info.driver))
+    {
         return Err(NoDevice::Failed(format!(
-            "{name}: PowerVR/IMG Vulkan driver ({}) is unstable on Android; falling back to OpenGL ES",
+            "{name}: legacy/PowerVR Vulkan driver ({}) is unstable on Android; falling back to OpenGL ES",
             info.name
         )));
     }
@@ -1756,6 +1804,7 @@ async fn open_backend(
     // atomics on images: their buffers and images.
     let mobile = cfg!(target_os = "android");
     let compatibility = crate::android_runtime::compatibility();
+    let allow_android_multi_draw = mobile && !compatibility && android_supports_multi_draw(&info);
     let features = timing::GpuTimer::features(&adapter)
         | if compatibility || mobile {
             wgpu::Features::empty()
@@ -1764,7 +1813,7 @@ async fn open_backend(
         }
         | oit::features(&adapter)
         | (adapter.features()
-            & (if compatibility || mobile {
+            & (if compatibility || (mobile && !allow_android_multi_draw) {
                 wgpu::Features::empty()
             } else {
                 wgpu::Features::INDIRECT_FIRST_INSTANCE
@@ -3898,7 +3947,8 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             .get_downlevel_capabilities()
             .flags
             .contains(wgpu::DownlevelFlags::BASE_VERTEX);
-        let multi_draw = !cfg!(target_os = "android")
+        let adapter_info = adapter.get_info();
+        let multi_draw = (!cfg!(target_os = "android") || android_supports_multi_draw(&adapter_info))
             && device
                 .features()
                 .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
@@ -3924,7 +3974,6 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         // frame however few its draws and little it hides, `shader` tests in
         // the shader as on Metal (A/B checks).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
-        let adapter_info = adapter.get_info();
         let cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| !cfg!(target_os = "android"))
             .filter(|_| !crate::android_runtime::compatibility())
@@ -4128,7 +4177,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             outline,
             depth,
             sections: resident::Resident::default(),
-            lods: HashMap::new(),
+            lods: crate::fast_hash::FxHashMap::default(),
             lod_cutout: Default::default(),
             lod_retiring: Default::default(),
             lod_leaving: Vec::new(),
@@ -5410,8 +5459,12 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     /// arena in system memory (video memory full) are slow, so this is what
     /// keeps the terrain in video memory.
     fn compact_arena(&mut self) {
-        // Copied per frame: a page empties over a few frames, with no hitch.
-        const BUDGET: u64 = 32 << 20;
+        // Copied per frame: cap at 4 MiB on Android so compaction never hitches walking frames.
+        const BUDGET: u64 = if cfg!(target_os = "android") {
+            4 << 20
+        } else {
+            32 << 20
+        };
         if self.arena.closing().is_none()
             && let Some(page) = self.arena.sparsest()
         {
@@ -7010,7 +7063,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 let mut boxed = Vec::new();
                 self.sections
                     .visible(camera, radius, &light, |_| true, |_, _| false, &mut boxed);
-                let seen: std::collections::HashSet<_> =
+                let seen: crate::fast_hash::FxHashSet<_> =
                     shadow_visible.iter().map(|s| s.key).collect();
                 shadow_visible.extend(boxed.into_iter().filter(|s| !seen.contains(&s.key)));
             });
@@ -10330,6 +10383,61 @@ mod tests {
             "Qualcomm driver"
         ));
         assert!(!is_powervr_adapter("Mali-G57 MC2", 0x13b5, "ARM"));
+    }
+    #[test]
+    fn android_multi_draw_capability_policy() {
+        use super::{android_supports_multi_draw, is_legacy_mobile_adapter};
+        let mk = |name: &str, vendor: u32, driver: &str, backend| {
+            let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend);
+            info.name = name.into();
+            info.vendor = vendor;
+            info.driver = driver.into();
+            info
+        };
+        assert!(android_supports_multi_draw(&mk(
+            "Mali-G52 MC2",
+            0x13b5,
+            "ARM",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(android_supports_multi_draw(&mk(
+            "Adreno (TM) 610",
+            0x5143,
+            "Qualcomm",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(android_supports_multi_draw(&mk(
+            "Adreno (TM) 740",
+            0x5143,
+            "Qualcomm",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(!android_supports_multi_draw(&mk(
+            "Mali-G52 MC2",
+            0x13b5,
+            "ARM",
+            wgpu::Backend::Gl
+        )));
+        assert!(!android_supports_multi_draw(&mk(
+            "PowerVR Rogue GE8320",
+            0x1010,
+            "PowerVR",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(!android_supports_multi_draw(&mk(
+            "Mali-G31",
+            0x13b5,
+            "ARM",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(!android_supports_multi_draw(&mk(
+            "Adreno (TM) 506",
+            0x5143,
+            "Qualcomm",
+            wgpu::Backend::Vulkan
+        )));
+        assert!(is_legacy_mobile_adapter("Mali-T880", 0x13b5, "ARM"));
+        assert!(is_legacy_mobile_adapter("Unisoc SC9863A", 0, "Unisoc"));
     }
     #[test]
     fn auto_tries_vulkan_then_directx_12_then_opengl() {
