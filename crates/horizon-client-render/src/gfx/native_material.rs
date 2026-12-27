@@ -754,7 +754,7 @@ mod tests {
             .iter()
             .find(|s| s.kind == StageKind::Material)
             .unwrap();
-        let m = module(ms, vs, &[], &[], true).expect("material + vertex with waving_plants compiles");
+        let m = module(ms, vs, &[], &[], true, 1, false).expect("material + vertex with waving_plants compiles");
         let opts = [
             ("waving_plants".into(), 1.0),
             ("wind_speed".into(), 2.0),
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn the_terrain_takes_a_prefix_and_validates_with_a_pack() {
-        let terrain = vanilla_terrain();
+        let terrain = vanilla_terrain(8);
         for name in [
             "Globals",
             "globals",
