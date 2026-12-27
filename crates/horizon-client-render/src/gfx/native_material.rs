@@ -890,6 +890,25 @@ mod tests {
                     .write()
                     .unwrap_or_else(|e| panic!("{label}::{}: GLES write failed: {e:?}", ep.name));
                 assert!(!out.is_empty(), "{label}::{}: empty GLES output", ep.name);
+                // Guard against invalid GLSL ES 3.x calls on `sampler2DShadow` (PowerVR Rogue GE8320).
+                let shadow_vars: Vec<String> = out
+                    .lines()
+                    .filter(|l| l.contains("sampler2DShadow "))
+                    .filter_map(|l| l.split_whitespace().last())
+                    .map(|s| s.trim_end_matches(';').to_owned())
+                    .collect();
+                for sv in &shadow_vars {
+                    assert!(
+                        !out.contains(&format!("texelFetch({sv},")),
+                        "{label}::{}: invalid texelFetch on sampler2DShadow `{sv}`",
+                        ep.name
+                    );
+                    assert!(
+                        !out.contains(&format!("textureLod({sv},")),
+                        "{label}::{}: invalid textureLod on sampler2DShadow `{sv}`",
+                        ep.name
+                    );
+                }
             }
         }
 
@@ -975,6 +994,13 @@ mod tests {
                             )
                         });
                         assert!(!spv.is_empty());
+                        check_spirv_and_gles(
+                            &format!("{label}[{},t={tier},s={style}]", stage.file),
+                            &m,
+                            &info,
+                            &pc,
+                            false,
+                        );
                     }
                 }
             }

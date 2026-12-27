@@ -384,7 +384,9 @@ impl<'a, W: Write> Writer<'a, W> {
                     //
                     // This is way we need the leading space because `write_image_type` doesn't add
                     // any spaces at the beginning or end
-                    self.write_image_type(dim, arrayed, class)?;
+                    let depth_cmp = matches!(class, crate::ImageClass::Depth { multi: false })
+                        .then(|| self.depth_image_uses_comparison(handle));
+                    self.write_image_type(dim, arrayed, class, depth_cmp)?;
 
                     // Finally write the name and end the global with a `;`
                     // The leading space is important
@@ -568,11 +570,48 @@ impl<'a, W: Write> Writer<'a, W> {
     ///
     /// # Notes
     /// Adds no leading or trailing whitespace
+    fn depth_image_uses_comparison(&self, target: crate::Handle<crate::GlobalVariable>) -> bool {
+        let funcs = self
+            .module
+            .functions
+            .iter()
+            .map(|(_, f)| f)
+            .chain(self.module.entry_points.iter().map(|ep| &ep.function));
+        for f in funcs {
+            for (_, expr) in f.expressions.iter() {
+                if let crate::Expression::ImageSample {
+                    image,
+                    sampler,
+                    depth_ref,
+                    ..
+                } = *expr
+                {
+                    if matches!(f.expressions[image], crate::Expression::GlobalVariable(gv) if gv == target)
+                    {
+                        if depth_ref.is_some() {
+                            return true;
+                        }
+                        if let crate::Expression::GlobalVariable(sv) = f.expressions[sampler] {
+                            if matches!(
+                                self.module.types[self.module.global_variables[sv].ty].inner,
+                                TypeInner::Sampler { comparison: true }
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn write_image_type(
         &mut self,
         dim: crate::ImageDimension,
         arrayed: bool,
         class: crate::ImageClass,
+        depth_comparison: Option<bool>,
     ) -> BackendResult {
         // glsl images consist of four parts the scalar prefix, the image "type", the dimensions
         // and modifiers
@@ -597,8 +636,13 @@ impl<'a, W: Write> Writer<'a, W> {
             Ic::Sampled { kind, multi: false } => ("sampler", S { kind, width: 4 }, "", ""),
             Ic::Depth { multi: true } => ("sampler", float, "MS", ""),
             Ic::Depth { multi: false } => {
-                let has_cmp = self.module.types.iter().any(|(_, ty)| {
-                    matches!(ty.inner, TypeInner::Sampler { comparison: true })
+                // Only emit `sampler*Shadow` for depth images actually sampled with comparison;
+                // depth images read only via `texelFetch` (`opaque_depth`, `scene_depth`) must
+                // remain `sampler2D` because GLSL ES 3.x has no `texelFetch(sampler2DShadow, ...)`.
+                let has_cmp = depth_comparison.unwrap_or_else(|| {
+                    self.module.types.iter().any(|(_, ty)| {
+                        matches!(ty.inner, TypeInner::Sampler { comparison: true })
+                    })
                 });
                 ("sampler", float, "", if has_cmp { "Shadow" } else { "" })
             }
@@ -1292,7 +1336,7 @@ impl<'a, W: Write> Writer<'a, W> {
                     //
                     // This is way we need the leading space because `write_image_type` doesn't add
                     // any spaces at the beginning or end
-                    this.write_image_type(dim, arrayed, class)?;
+                    this.write_image_type(dim, arrayed, class, None)?;
                 }
                 TypeInner::Pointer { base, .. } => {
                     // write parameter qualifiers
@@ -2581,10 +2625,15 @@ impl<'a, W: Write> Writer<'a, W> {
                 }
 
                 // `textureLod[Offset]` on `sampler2DArrayShadow` and `samplerCubeShadow` does not exist in GLSL,
-                // unless `GL_EXT_texture_shadow_lod` is present.
-                // But if the target LOD is zero, we can emulate that by using `textureGrad[Offset]` with a constant gradient of 0.
+                // and `textureLod(sampler2DShadow, ...)` does not exist in core GLSL ES 3.x without
+                // `GL_EXT_texture_shadow_lod` (missing on PowerVR Rogue GE8320).
+                // Emulate LOD 0 with `textureGrad[Offset]` and zero gradients (core GLSL ES 3.00).
                 let workaround_lod_with_grad = ((dim == crate::ImageDimension::Cube && !arrayed)
-                    || (dim == crate::ImageDimension::D2 && arrayed))
+                    || (dim == crate::ImageDimension::D2
+                        && (arrayed
+                            || (self.options.version.is_es()
+                                && depth_ref.is_some()
+                                && gather.is_none()))))
                     && level == crate::SampleLevel::Zero
                     && matches!(class, crate::ImageClass::Depth { .. })
                     && !self.features.contains(Features::TEXTURE_SHADOW_LOD);
