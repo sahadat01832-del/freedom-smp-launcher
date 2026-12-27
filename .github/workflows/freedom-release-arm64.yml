@@ -153,7 +153,7 @@ jobs:
           CARGO_PROFILE_TEST_DEBUG: '0'
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          cargo test -p horizon-shader-api --lib --test bundled_shaders --nocapture
+          cargo test -p horizon-shader-api --lib --test bundled_shaders -- --nocapture
           cargo test -p horizon-client-render --lib -- shader_compat_tests mesher::greedy::tests memory_governor::tests gfx::terrain_source::tests gfx::native_material::tests gfx::upload_budget::tests gfx::tests::android_multi_draw_capability_policy title_edition::tests --nocapture
 
       - name: Build libhorizon_android.so (aarch64-linux-android release)
