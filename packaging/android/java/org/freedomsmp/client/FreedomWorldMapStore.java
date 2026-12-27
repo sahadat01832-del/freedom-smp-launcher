@@ -1038,7 +1038,7 @@ public final class FreedomWorldMapStore {
             for (Map.Entry<String, Region> e : lru.entrySet()) {
                 Region r = e.getValue();
                 if (r.dirty && !r.bmp.isRecycled()) {
-                    if (keys == null) keys = new ArrayList<>(MAX_CACHED_REGIONS);
+                    if (keys == null) keys = new ArrayList<>(maxCachedRegions);
                     keys.add(e.getKey());
                 }
             }
