@@ -895,21 +895,30 @@ public final class FreedomLauncherActivity extends Activity {
     private void showFirstLaunchUsernameUi(
             final FreedomGraphicsProbe.ProbeResult probe,
             final FreedomRemoteConfig.Config cfg) {
+        if (getWindow() != null) {
+            getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        int screenHDp = getResources().getConfiguration().screenHeightDp;
+        boolean compactHeight = screenHDp > 0 && screenHDp < 420;
+
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(0xFF070910);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
+        // Align TOP|CENTER_HORIZONTAL so soft keyboard resize on 720p landscape
+        // never clips or pushes the username input / Continue button off-screen.
+        root.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         root.setBackgroundColor(0xFF070910);
-        int pad = dp(12);
-        root.setPadding(pad, pad, pad, pad);
+        int pad = dp(compactHeight ? 10 : 14);
+        root.setPadding(pad, dp(compactHeight ? 12 : 24), pad, dp(compactHeight ? 18 : 24));
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        card.setPadding(dp(compactHeight ? 14 : 18), dp(compactHeight ? 10 : 14),
+                dp(compactHeight ? 14 : 18), dp(compactHeight ? 10 : 14));
         GradientDrawable cardBg = new GradientDrawable();
         cardBg.setColor(0xFF0E1422);
         cardBg.setCornerRadius(dp(16));
@@ -919,41 +928,53 @@ public final class FreedomLauncherActivity extends Activity {
         ImageView logo = new ImageView(this);
         int logoRes = getResources().getIdentifier("launcher_icon", "drawable", getPackageName());
         if (logoRes != 0) logo.setImageResource(logoRes);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        logoLp.bottomMargin = dp(6);
+        int logoSz = dp(compactHeight ? 32 : 44);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(logoSz, logoSz);
+        logoLp.bottomMargin = dp(compactHeight ? 4 : 6);
         card.addView(logo, logoLp);
 
         TextView title = new TextView(this);
         title.setText("Welcome to Freedom SMP");
         title.setTextColor(0xFFDC2626);
-        title.setTextSize(18);
+        title.setTextSize(compactHeight ? 16 : 18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(title);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         if (cfg != null && cfg.announcement != null && !cfg.announcement.isEmpty()) {
             TextView ann = new TextView(this);
             ann.setText(cfg.announcement);
             ann.setTextColor(0xFF38BDF8);
-            ann.setTextSize(11);
+            ann.setTextSize(10.5f);
             ann.setGravity(Gravity.CENTER);
+            ann.setSingleLine(false);
+            ann.setMaxLines(3);
+            ann.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            ann.setPadding(dp(8), dp(4), dp(8), dp(4));
+            GradientDrawable annBg = new GradientDrawable();
+            annBg.setColor(0x2238BDF8);
+            annBg.setCornerRadius(dp(8));
+            annBg.setStroke(dp(1), 0x4438BDF8);
+            ann.setBackground(annBg);
             LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            aLp.topMargin = dp(4);
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            aLp.topMargin = dp(6);
             card.addView(ann, aLp);
         }
 
         TextView sub = new TextView(this);
         sub.setText("Choose your player name (3–16 chars: A-Z, 0-9, _) • No Microsoft account required.");
         sub.setTextColor(0xFF94A3B8);
-        sub.setTextSize(12);
+        sub.setTextSize(compactHeight ? 11 : 12);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(4);
-        subLp.bottomMargin = dp(10);
+        subLp.bottomMargin = dp(compactHeight ? 8 : 10);
         card.addView(sub, subLp);
 
-        // Compact side-by-side horizontal row so EditText + Enter button stay visible with keyboard open
+        // Responsive side-by-side row so EditText + Continue button fit cleanly at 720p landscape.
         LinearLayout inputRow = new LinearLayout(this);
         inputRow.setOrientation(LinearLayout.HORIZONTAL);
         inputRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -963,20 +984,20 @@ public final class FreedomLauncherActivity extends Activity {
         input.setHintTextColor(0xFF64748B);
         input.setTextColor(Color.WHITE);
         input.setSingleLine(true);
-        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(16)});
-        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setPadding(dp(12), dp(9), dp(12), dp(9));
         GradientDrawable inputBg = new GradientDrawable();
         inputBg.setColor(0xFF070910);
         inputBg.setCornerRadius(dp(10));
         inputBg.setStroke(dp(1), 0x8838BDF8);
         input.setBackground(inputBg);
-        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(dp(220), LinearLayout.LayoutParams.WRAP_CONTENT);
-        inLp.rightMargin = dp(10);
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        inLp.rightMargin = dp(8);
         inputRow.addView(input, inLp);
 
         final Button playBtn = new Button(this);
-        playBtn.setText("Enter Freedom SMP");
+        playBtn.setText("Continue");
         playBtn.setTextColor(0xFFF8FAFC);
         playBtn.setTypeface(Typeface.DEFAULT_BOLD);
         playBtn.setAllCaps(false);
@@ -984,7 +1005,7 @@ public final class FreedomLauncherActivity extends Activity {
         btnBg.setColor(0xFFDC2626);
         btnBg.setCornerRadius(dp(10));
         playBtn.setBackground(btnBg);
-        playBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        playBtn.setPadding(dp(16), dp(9), dp(16), dp(9));
         playBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -999,7 +1020,8 @@ public final class FreedomLauncherActivity extends Activity {
                 launchGameProcess(probe, name, cfg);
             }
         });
-        inputRow.addView(playBtn);
+        inputRow.addView(playBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
             @Override
@@ -1014,7 +1036,8 @@ public final class FreedomLauncherActivity extends Activity {
             }
         });
 
-        card.addView(inputRow);
+        card.addView(inputRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Clean, non-intrusive Terms of Service notice (no checkbox friction)
         TextView tosLine = new TextView(this);
@@ -1031,19 +1054,19 @@ public final class FreedomLauncherActivity extends Activity {
         }
         tosLine.setText(tosSpan);
         tosLine.setTextColor(0xFF94A3B8);
-        tosLine.setTextSize(11f);
+        tosLine.setTextSize(10.5f);
         tosLine.setGravity(Gravity.CENTER);
-        tosLine.setPadding(dp(4), dp(12), dp(4), dp(2));
+        tosLine.setPadding(dp(4), dp(compactHeight ? 8 : 12), dp(4), dp(2));
         tosLine.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { showTermsOfServiceDialog(); }
         });
         card.addView(tosLine, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        root.addView(card, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        int maxCardW = Math.min(dp(500), Math.max(dp(280), getResources().getDisplayMetrics().widthPixels - dp(24)));
+        root.addView(card, new LinearLayout.LayoutParams(maxCardW, LinearLayout.LayoutParams.WRAP_CONTENT));
         scroll.addView(root, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.MATCH_PARENT));
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         setContentView(scroll);
     }
 

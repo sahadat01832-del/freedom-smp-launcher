@@ -58,8 +58,10 @@ public final class FreedomWorldMapStore {
     public static final int REGION_SHIFT = 9;
     public static final int REGION_LEN = REGION_SIZE * REGION_SIZE;
     public static final short HEIGHT_EMPTY = Short.MIN_VALUE;
-    private static final int MAX_CACHED_REGIONS = 6;
-    private static final int MAX_CACHED_ISO_TILES = 8;
+    private static final int DEFAULT_MAX_CACHED_REGIONS = 6;
+    private static final int DEFAULT_MAX_CACHED_ISO_TILES = 8;
+    private final int maxCachedRegions;
+    private final int maxCachedIsoTiles;
     public static final int ISO_TILE_W = 512;
     public static final int ISO_TILE_H = 304;
     public static final float ISO_OX = 256f;
@@ -166,6 +168,9 @@ public final class FreedomWorldMapStore {
     public FreedomWorldMapStore(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
         this.srvPrefs = appCtx.getSharedPreferences("freedom_worldmap_server", Context.MODE_PRIVATE);
+        boolean lowRam = FreedomGraphicsProbe.isLowRamOrPowerVr(appCtx);
+        this.maxCachedRegions = lowRam ? 3 : DEFAULT_MAX_CACHED_REGIONS;
+        this.maxCachedIsoTiles = lowRam ? 4 : DEFAULT_MAX_CACHED_ISO_TILES;
     }
 
     /**
@@ -363,10 +368,15 @@ public final class FreedomWorldMapStore {
                 for (int tx = 0; tx < size; tx++) {
                     int idx = tz * size + tx;
                     int rgb565 = (pix[idx * 2] & 0xFF) | ((pix[idx * 2 + 1] & 0xFF) << 8);
+                    int rawH = hgt[idx];
+                    // Skip unmapped sentinel cells and magenta/purple missing-texture artifacts
+                    // so clean dark map background shows instead of lavender edge glitches.
+                    if (rgb565 == 0x0000 || rgb565 == 0xF81F || rawH == -128) continue;
                     int r = ((rgb565 >> 11) & 0x1F) * 255 / 31;
                     int g = ((rgb565 >> 5) & 0x3F) * 255 / 63;
                     int b = (rgb565 & 0x1F) * 255 / 31;
-                    int hv = 64 + (int) hgt[idx];
+                    if (isArtifactPurple(r, g, b)) continue;
+                    int hv = 64 + rawH;
                     if (hv < -64) hv = -64;
                     if (hv > 511) hv = 511;
                     // NW Topographic Hill-Shading: h(x,z) - h(x-1,z-1)
@@ -481,7 +491,7 @@ public final class FreedomWorldMapStore {
                                     if (baked != null) {
                                         synchronized (lock) {
                                             isoLru.put(k, baked);
-                                            while (isoLru.size() > MAX_CACHED_ISO_TILES) {
+                                            while (isoLru.size() > maxCachedIsoTiles) {
                                                 Iterator<Map.Entry<String, Bitmap>> it = isoLru.entrySet().iterator();
                                                 if (!it.hasNext()) break;
                                                 Bitmap old = it.next().getValue();
@@ -788,6 +798,10 @@ public final class FreedomWorldMapStore {
                             if (hv == HEIGHT_EMPTY) continue;
                             int px = argb[sIdx];
                             if (((px >>> 24) & 0xFF) < 120) continue;
+                            int pr = (px >>> 16) & 0xFF;
+                            int pg = (px >>> 8) & 0xFF;
+                            int pb = px & 0xFF;
+                            if (isArtifactPurple(pr, pg, pb)) continue;
                             int hIdx = dstHRow + col;
                             int scIdx = scratchRow + col;
                             if (reg.heights[hIdx] != hv || stampScratch[scIdx] != px) {
@@ -933,9 +947,60 @@ public final class FreedomWorldMapStore {
         return loaded;
     }
 
+    /**
+     * Filters missing-texture magenta / unmapped lavender artifact colors while keeping
+     * real water, ice, stone, grass, sand, and biome tints untouched.
+     */
+    private static boolean isArtifactPurple(int r, int g, int b) {
+        return (r >= 200 && g <= 48 && b >= 200)
+                || (r >= 150 && g <= 90 && b >= 195 && (b - g) >= 110 && (r - g) >= 70);
+    }
+
+    /** Evicts cached region/isometric bitmaps on Android memory pressure. */
+    public void trimMemory(boolean aggressive) {
+        List<Region> toFlush = null;
+        String sk;
+        int keepRegions = aggressive ? 0 : Math.min(2, maxCachedRegions);
+        int keepIso = aggressive ? 0 : Math.min(1, maxCachedIsoTiles);
+        synchronized (lock) {
+            sk = serverKey;
+            while (isoLru.size() > keepIso) {
+                Iterator<Map.Entry<String, Bitmap>> it = isoLru.entrySet().iterator();
+                if (!it.hasNext()) break;
+                Bitmap old = it.next().getValue();
+                it.remove();
+                if (old != null && !old.isRecycled()) old.recycle();
+            }
+            while (lru.size() > keepRegions) {
+                Iterator<Map.Entry<String, Region>> it = lru.entrySet().iterator();
+                if (!it.hasNext()) break;
+                Region victim = it.next().getValue();
+                it.remove();
+                if (victim.dirty && !victim.bmp.isRecycled()) {
+                    if (toFlush == null) toFlush = new ArrayList<>(2);
+                    toFlush.add(victim);
+                } else if (!victim.bmp.isRecycled()) {
+                    victim.bmp.recycle();
+                }
+            }
+        }
+        if (toFlush != null) {
+            final List<Region> flushList = toFlush;
+            final String fsk = sk;
+            ioExec.execute(new Runnable() {
+                @Override public void run() {
+                    for (Region r : flushList) {
+                        writeRegionDirect(r, fsk);
+                        if (!r.bmp.isRecycled()) r.bmp.recycle();
+                    }
+                }
+            });
+        }
+    }
+
     private List<Region> evictIfNeededLocked() {
         List<Region> evictedDirty = null;
-        while (lru.size() >= MAX_CACHED_REGIONS) {
+        while (lru.size() >= maxCachedRegions) {
             Iterator<Map.Entry<String, Region>> it = lru.entrySet().iterator();
             if (!it.hasNext()) break;
             Region victim = it.next().getValue();
@@ -1101,7 +1166,7 @@ public final class FreedomWorldMapStore {
         }
         try {
             ioExec.shutdown();
-            ioExec.awaitTermination(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            ioExec.awaitTermination(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {}
     }
 

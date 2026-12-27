@@ -18526,9 +18526,14 @@ impl Game<'_> {
                                 && self.screen == Screen::Playing
                                 && self.player.is_some()
                                 && !self.singleplayer_paused();
+                            let in_world = self.title.is_none() && self.player.is_some();
+                            if in_world {
+                                // Always export live inventory while in-world (even if a screen
+                                // or overlay is open) so Android's Trade tab never reports stale empty.
+                                self.sync_freedom_inventory_snapshot();
+                            }
                             if in_3d_gameplay {
                                 horizon_client::freedom_bridge::tick_playtime_heartbeat();
-                                self.sync_freedom_inventory_snapshot();
                                 if let Some(ref p) = self.player {
                                     let dim_str = match self.dim {
                                         Dim::Overworld => "Overworld",
@@ -22785,11 +22790,32 @@ impl Game<'_> {
 
         if let Some(trim_level) = horizon_client::freedom_bridge::take_memory_trim_level() {
             // Android sends running-low memory callbacks during normal play.
-            // Freeing caches is safe; shrinking the render distance or the
-            // resolution scale here was permanent and cut the world down to
-            // 3-4 chunks with no way back except restarting the game.
+            // Freeing caches & out-of-range columns is safe; shrinking the
+            // user's render distance or resolution scale permanently is not.
             let aggressive = trim_level >= 15; // TRIM_MEMORY_RUNNING_CRITICAL / COMPLETE
             self.particles.clear();
+            if aggressive {
+                self.extras.minimap.clear();
+                // Evict cached chunks strictly beyond active render radius + 1
+                // so RSS stays well under Android RMS OOM limits on 4 GB phones.
+                let (cx, cz) = self.streaming.center;
+                let keep_r = self.streaming.radius.max(2) + 1;
+                let stale_cols: Vec<(i32, i32)> = self
+                    .world
+                    .chunks
+                    .keys()
+                    .copied()
+                    .filter(|&(x, z)| (x - cx).abs() > keep_r || (z - cz).abs() > keep_r)
+                    .collect();
+                if !stale_cols.is_empty() {
+                    for &(x, z) in &stale_cols {
+                        let _ = self.streaming.forget(&mut self.world, x, z);
+                    }
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.remove_columns(stale_cols);
+                    }
+                }
+            }
             if let Some(renderer) = &mut self.renderer {
                 renderer.trim_gpu_memory(aggressive);
             }

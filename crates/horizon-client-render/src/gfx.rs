@@ -5128,7 +5128,10 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         let Some(camera) = self.last_camera else {
             return false;
         };
+        let cam_cx = (camera.x.floor() as i32) >> 4;
+        let cam_cz = (camera.z.floor() as i32) >> 4;
         let mut worst: Option<(f64, SectionKey)> = None;
+        let mut fallback_worst: Option<(f64, SectionKey)> = None;
         for key in self.sections.keys() {
             if key == skip {
                 continue;
@@ -5139,11 +5142,18 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             // Weight horizontal distance higher than vertical so ascending
             // keeps the terrain directly beneath the player loaded.
             let distance = dx * dx + dz * dz + dy * dy * 0.25;
+            if fallback_worst.is_none_or(|(best, _)| distance > best) {
+                fallback_worst = Some((distance, key));
+            }
+            // Protect the 3x3 chunk ring around the player from arena eviction.
+            if (key.0 - cam_cx).abs() <= 1 && (key.2 - cam_cz).abs() <= 1 {
+                continue;
+            }
             if worst.is_none_or(|(best, _)| distance > best) {
                 worst = Some((distance, key));
             }
         }
-        let Some((_, key)) = worst else {
+        let Some((_, key)) = worst.or(fallback_worst) else {
             return false;
         };
         self.release_section(key);
@@ -7277,7 +7287,14 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                         _ => part,
                     };
                     let start = self.draws.len();
-                    let local_eye = eye.map(|eye| eye - Vec3::from(v.origin));
+                    let near_exempt = cfg!(target_os = "android")
+                        && (v.key.0 - camera_section.0).abs() <= 1
+                        && (v.key.2 - camera_section.2).abs() <= 1;
+                    let local_eye = if near_exempt {
+                        None
+                    } else {
+                        eye.map(|eye| eye - Vec3::from(v.origin))
+                    };
                     let mut indices = 0u32;
                     let mut draw = |first, quads| {
                         indices += quads * 6;

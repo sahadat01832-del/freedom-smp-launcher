@@ -155,15 +155,47 @@ public final class FreedomEconomyClient {
         public final int maxPlayers;
         public final long uptimeSecs;
         public final float tps;
+        public final boolean homeEnabled;
+        public final boolean sethomeEnabled;
+        public final boolean spawnEnabled;
+        public final boolean backEnabled;
 
         public ServerLiveStatus(boolean online, int pingMs, int playersOnline, int maxPlayers, long uptimeSecs, float tps) {
+            this(online, pingMs, playersOnline, maxPlayers, uptimeSecs, tps, true, true, true, true);
+        }
+
+        public ServerLiveStatus(
+                boolean online, int pingMs, int playersOnline, int maxPlayers, long uptimeSecs, float tps,
+                boolean homeEnabled, boolean sethomeEnabled, boolean spawnEnabled, boolean backEnabled) {
             this.online = online;
             this.pingMs = pingMs;
             this.playersOnline = playersOnline;
             this.maxPlayers = maxPlayers;
             this.uptimeSecs = uptimeSecs;
             this.tps = tps;
+            this.homeEnabled = homeEnabled;
+            this.sethomeEnabled = sethomeEnabled;
+            this.spawnEnabled = spawnEnabled;
+            this.backEnabled = backEnabled;
         }
+    }
+
+    private static boolean optWarpFlag(JSONObject obj, String topKey, String nestedKey, boolean fallback) {
+        if (obj.has(topKey)) return obj.optBoolean(topKey, fallback);
+        JSONObject features = obj.optJSONObject("features");
+        if (features != null && features.has(topKey)) return features.optBoolean(topKey, fallback);
+        if (features != null && features.has(nestedKey)) return features.optBoolean(nestedKey, fallback);
+        JSONObject warps = obj.optJSONObject("warps");
+        if (warps != null && warps.has(nestedKey)) return warps.optBoolean(nestedKey, fallback);
+        JSONObject cmds = obj.optJSONObject("commands");
+        if (cmds != null) {
+            JSONObject c = cmds.optJSONObject(nestedKey);
+            if (c != null && c.has("enabled")) return c.optBoolean("enabled", fallback);
+            if (cmds.has(nestedKey) && !(cmds.opt(nestedKey) instanceof JSONObject)) {
+                return cmds.optBoolean(nestedKey, fallback);
+            }
+        }
+        return fallback;
     }
 
     /** Calls GET /api/features/status via the active UDP OP_API_PROXY or HTTP LAN transport. */
@@ -174,13 +206,18 @@ public final class FreedomEconomyClient {
             int rtt = (int) Math.max(1L, android.os.SystemClock.elapsedRealtime() - t0);
             if (raw == null || raw.isEmpty()) return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
             JSONObject obj = new JSONObject(raw);
+            boolean homeOn = optWarpFlag(obj, "smp_home_enabled", "home", true);
+            boolean sethomeOn = optWarpFlag(obj, "smp_sethome_enabled", "sethome", homeOn);
+            boolean spawnOn = optWarpFlag(obj, "smp_spawn_enabled", "spawn", true);
+            boolean backOn = optWarpFlag(obj, "smp_back_enabled", "back", true);
             return new ServerLiveStatus(
                     obj.optBoolean("online", false),
                     rtt,
                     Math.max(0, obj.optInt("players_online", 0)),
                     Math.max(1, obj.optInt("max_players", 50)),
                     Math.max(0L, obj.optLong("uptime_secs", 0L)),
-                    (float) obj.optDouble("tps", 20.0));
+                    (float) obj.optDouble("tps", 20.0),
+                    homeOn, sethomeOn, spawnOn, backOn);
         } catch (Throwable ignored) {
             return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
         }
@@ -259,12 +296,16 @@ public final class FreedomEconomyClient {
         return sCachedCatalog;
     }
 
+    public static boolean isCatalogFresh() {
+        return !sCachedCatalog.isEmpty() && (System.currentTimeMillis() - sCatalogFetchedAtMs) < 120_000L;
+    }
+
     public static List<CatalogItem> fetchCatalog(Context ctx, boolean forceRefresh) {
         long now = System.currentTimeMillis();
         if (!forceRefresh && !sCachedCatalog.isEmpty() && (now - sCatalogFetchedAtMs) < 120_000L) {
             return sCachedCatalog;
         }
-        String body = FreedomSecurityManager.apiGet(ctx, "/api/economy/catalog", TIMEOUT_MS);
+        String body = FreedomSecurityManager.apiGet(ctx, "/api/economy/catalog", 4500);
         if (body == null || body.isEmpty()) return sCachedCatalog;
         try {
             JSONObject obj = new JSONObject(body);

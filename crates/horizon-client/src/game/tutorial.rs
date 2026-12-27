@@ -442,6 +442,11 @@ impl super::Game<'_> {
         batch: &mut horizon_client::hud::HudBatch,
         hidden: bool,
     ) {
+        #[cfg(target_os = "android")]
+        let touch_hud_active = crate::touch_visible() && !self.settings.keypad.enabled;
+        #[cfg(not(target_os = "android"))]
+        let touch_hud_active = false;
+        let hidden = hidden || touch_hud_active;
         let wanted = self.tutorial.hint();
         for t in &mut self.tutorial_toasts {
             t.wanted = wanted.is_some_and(|(hint, _)| hint == t.hint);
@@ -483,7 +488,9 @@ impl super::Game<'_> {
                 continue;
             }
             let (sound, finished) = t.slide.update_now(|_| t.wanted);
-            if let Some(show) = sound {
+            if let Some(show) = sound
+                && !touch_hud_active
+            {
                 let event = if show { "ui.toast.in" } else { "ui.toast.out" };
                 self.audio
                     .play(&format!("minecraft:{event}"), None, 1.0, 1.0);

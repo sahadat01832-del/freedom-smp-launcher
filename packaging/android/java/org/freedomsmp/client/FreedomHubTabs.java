@@ -92,8 +92,17 @@ public final class FreedomHubTabs {
         public List<FreedomEconomyClient.TradeOffer> outgoingTrades = new ArrayList<>();
         public List<FreedomEconomyClient.TpaRequest> incomingTpa = new ArrayList<>();
         public boolean busy = false;
+        public volatile boolean catalogSyncing = false;
+        public volatile long catalogSyncStartedMs = 0L;
         public boolean catalogFetchFailed = false;
         public long lastCatalogAutoFetchMs = 0L;
+        public boolean tradeInvRetryScheduled = false;
+        // Live server warp feature flags (updated from /api/features/status).
+        public boolean homeEnabled = true;
+        public boolean sethomeEnabled = true;
+        public boolean spawnEnabled = true;
+        public boolean backEnabled = true;
+        public long lastStatusFetchMs = 0L;
     }
 
     private FreedomHubTabs() {}
@@ -131,7 +140,25 @@ public final class FreedomHubTabs {
         exec.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    FreedomEconomyClient.fetchCatalog(activity, forceCatalog);
+                    long now = System.currentTimeMillis();
+                    if (forceCatalog || (now - st.lastStatusFetchMs) >= 15_000L) {
+                        FreedomEconomyClient.ServerLiveStatus srv = FreedomEconomyClient.fetchServerStatus(activity);
+                        if (srv != null && srv.online) {
+                            st.homeEnabled = srv.homeEnabled;
+                            st.sethomeEnabled = srv.sethomeEnabled;
+                            st.spawnEnabled = srv.spawnEnabled;
+                            st.backEnabled = srv.backEnabled;
+                            st.lastStatusFetchMs = now;
+                        }
+                    }
+                    // Keep Smart Shop catalog fetch completely decoupled from Pay / Balance / Trade.
+                    if (forceCatalog || FreedomEconomyClient.getCachedCatalog().isEmpty()) {
+                        st.catalogSyncing = true;
+                        st.catalogSyncStartedMs = now;
+                        List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, forceCatalog);
+                        st.catalogSyncing = false;
+                        st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
+                    }
                     long bal = FreedomEconomyClient.fetchBalance(activity, username);
                     if (bal >= 0L) st.economyBalance = bal;
                     List<FreedomEconomyClient.OnlineEntry> online = FreedomEconomyClient.fetchOnlinePlayers(activity);
@@ -155,7 +182,9 @@ public final class FreedomHubTabs {
                             host.onRefreshActiveTab();
                         }
                     });
-                } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {
+                    st.catalogSyncing = false;
+                }
             }
         });
     }
@@ -528,13 +557,53 @@ public final class FreedomHubTabs {
             List<FreedomEconomyClient.CatalogItem> source = FreedomEconomyClient.getCachedCatalog();
             if (source.isEmpty()) {
                 long now = System.currentTimeMillis();
-                if (!st.catalogFetchFailed && (now - st.lastCatalogAutoFetchMs) >= 15_000L) {
+                // Explicit 8s watchdog so "Syncing Smart Shop..." never gets stuck forever.
+                if (st.catalogSyncing && (now - st.catalogSyncStartedMs) >= 8_000L) {
+                    st.catalogSyncing = false;
+                    st.catalogFetchFailed = true;
+                }
+                if (st.catalogSyncing) {
+                    container.addView(makeInfo(activity, "Syncing Smart Shop catalog... You can still use Pay Player.", COL_MUTED));
+                    container.addView(makePillBtn(activity, "Pay Player Now", COL_CYAN, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            st.shopMode = "pay";
+                            rerender.run();
+                        }
+                    }), fullLp(activity, 4));
+                } else if (!st.catalogFetchFailed && (now - st.lastCatalogAutoFetchMs) >= 15_000L) {
                     st.lastCatalogAutoFetchMs = now;
-                    container.addView(makeInfo(activity, "Syncing Smart Shop...", COL_MUTED));
+                    st.catalogSyncing = true;
+                    st.catalogSyncStartedMs = now;
+                    container.addView(makeInfo(activity, "Syncing Smart Shop catalog... You can still use Pay Player.", COL_MUTED));
+                    container.addView(makePillBtn(activity, "Pay Player Now", COL_CYAN, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            st.shopMode = "pay";
+                            rerender.run();
+                        }
+                    }), fullLp(activity, 4));
+                    final long reqStarted = now;
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (st.catalogSyncing && st.catalogSyncStartedMs == reqStarted
+                                    && FreedomEconomyClient.getCachedCatalog().isEmpty()) {
+                                st.catalogSyncing = false;
+                                st.catalogFetchFailed = true;
+                                if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                    host.onRefreshActiveTab();
+                                }
+                            }
+                        }
+                    }, 8_000L);
                     exec.execute(new Runnable() {
                         @Override public void run() {
-                            List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, false);
-                            st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
+                            try {
+                                List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, true);
+                                st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
+                            } finally {
+                                if (st.catalogSyncStartedMs == reqStarted) {
+                                    st.catalogSyncing = false;
+                                }
+                            }
                             ui.post(new Runnable() {
                                 @Override public void run() {
                                     if (!activity.isFinishing() && !activity.isDestroyed()) host.onRefreshActiveTab();
@@ -543,14 +612,24 @@ public final class FreedomHubTabs {
                         }
                     });
                 } else {
-                    container.addView(makeInfo(activity, "Shop catalog offline right now. Check connection and retry.", COL_MUTED));
-                    container.addView(makePillBtn(activity, "↻ Retry Shop Sync", COL_CYAN, new View.OnClickListener() {
+                    container.addView(makeInfo(activity, "Shop catalog timed out or offline. Tap Retry, or use Pay Player anytime.", COL_MUTED));
+                    LinearLayout actions = makeRow(activity, 4);
+                    actions.addView(makePillBtn(activity, "↻ Retry Shop", COL_CYAN, new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             st.catalogFetchFailed = false;
+                            st.catalogSyncing = false;
                             st.lastCatalogAutoFetchMs = 0L;
                             refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                            rerender.run();
                         }
-                    }), fullLp(activity, 4));
+                    }), weightLp(activity, 1f));
+                    actions.addView(makePillBtn(activity, "Pay Player", COL_EMERALD, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            st.shopMode = "pay";
+                            rerender.run();
+                        }
+                    }), weightLp(activity, 1f));
+                    container.addView(actions);
                 }
                 return;
             }
@@ -775,11 +854,44 @@ public final class FreedomHubTabs {
         }
 
         // Seller: Live 36-Slot In-Game Inventory Grid
-        container.addView(makeSection(activity, "2. PICK FROM LIVE INVENTORY"));
+        LinearLayout invHdr = makeRow(activity, 4);
+        invHdr.addView(makeSection(activity, "2. PICK FROM LIVE INVENTORY"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        invHdr.addView(makeSmallBtn(activity, "↻ Refresh", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                st.tradeInvRetryScheduled = false;
+                renderTradeTab(activity, container, username, st, exec, ui, host);
+            }
+        }));
+        container.addView(invHdr);
         List<InvSlot> inv = parseInventory(host.getInventoryJson());
         if (inv.isEmpty()) {
-            container.addView(makeInfo(activity, "Join the game with items in your inventory to trade live.", COL_MUTED));
+            boolean inWorld = false;
+            try {
+                inWorld = dev.horizon.android.HorizonActivity.readMapSnapshot(new long[4]);
+            } catch (Throwable ignored) {}
+            if (inWorld) {
+                container.addView(makeInfo(activity,
+                        "No items detected yet (inventory empty or syncing). Tap ↻ Refresh.", COL_MUTED));
+                if (!st.tradeInvRetryScheduled) {
+                    st.tradeInvRetryScheduled = true;
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (!activity.isFinishing() && !activity.isDestroyed()) {
+                                List<InvSlot> retryInv = parseInventory(host.getInventoryJson());
+                                if (!retryInv.isEmpty()) {
+                                    renderTradeTab(activity, container, username, st, exec, ui, host);
+                                }
+                            }
+                        }
+                    }, 600L);
+                }
+            } else {
+                container.addView(makeInfo(activity,
+                        "Join the game with items in your inventory to trade live.", COL_MUTED));
+            }
         } else {
+            st.tradeInvRetryScheduled = false;
             for (int i = 0; i < inv.size(); i += 3) {
                 LinearLayout grid = makeRow(activity, 3);
                 for (int col = 0; col < 3; col++) {
@@ -1121,34 +1233,66 @@ public final class FreedomHubTabs {
         hdr.addView(refreshBtn);
         container.addView(hdr);
 
-        // Quick 1-Tap Warp Shortcuts (/home, /spawn, /sethome)
+        // Quick 1-Tap Warp Shortcuts (/home, /spawn, /sethome, /back) synced to server feature flags.
         LinearLayout warps = new LinearLayout(activity);
         warps.setOrientation(LinearLayout.HORIZONTAL);
         warps.setLayoutParams(fullLp(activity, 5));
-        warps.addView(makePillBtn(activity, "🏠 Home", COL_EMERALD, new View.OnClickListener() {
+
+        Button homeBtn = makePillBtn(activity, st.homeEnabled ? "🏠 Home" : "🏠 Home (Off)",
+                st.homeEnabled ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (!st.homeEnabled) {
+                    Toast.makeText(activity, "/home is disabled on this server.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (cmdSender != null) cmdSender.send("home");
-                Toast.makeText(activity, "Teleporting to /home...", Toast.LENGTH_SHORT).show();
             }
-        }), weightLp(activity, 1f));
-        warps.addView(makePillBtn(activity, "⭐ Spawn", COL_CYAN, new View.OnClickListener() {
+        });
+        homeBtn.setEnabled(st.homeEnabled);
+        homeBtn.setAlpha(st.homeEnabled ? 1f : 0.42f);
+        warps.addView(homeBtn, weightLp(activity, 1f));
+
+        Button spawnBtn = makePillBtn(activity, st.spawnEnabled ? "⭐ Spawn" : "⭐ Spawn (Off)",
+                st.spawnEnabled ? COL_CYAN : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (!st.spawnEnabled) {
+                    Toast.makeText(activity, "/spawn is disabled on this server.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (cmdSender != null) cmdSender.send("spawn");
-                Toast.makeText(activity, "Teleporting to /spawn...", Toast.LENGTH_SHORT).show();
             }
-        }), weightLp(activity, 1f));
-        warps.addView(makePillBtn(activity, "📌 Set Home", COL_CARD, new View.OnClickListener() {
+        });
+        spawnBtn.setEnabled(st.spawnEnabled);
+        spawnBtn.setAlpha(st.spawnEnabled ? 1f : 0.42f);
+        warps.addView(spawnBtn, weightLp(activity, 1f));
+
+        Button setHomeBtn = makePillBtn(activity, st.sethomeEnabled ? "📌 Set Home" : "📌 Set Home (Off)",
+                st.sethomeEnabled ? COL_CARD : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (!st.sethomeEnabled) {
+                    Toast.makeText(activity, "/sethome is disabled on this server.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (cmdSender != null) cmdSender.send("sethome");
-                Toast.makeText(activity, "Saved /sethome!", Toast.LENGTH_SHORT).show();
             }
-        }), weightLp(activity, 1f));
-        warps.addView(makePillBtn(activity, "Back", StarkHudKit.COL_PANEL_ALT, new View.OnClickListener() {
+        });
+        setHomeBtn.setEnabled(st.sethomeEnabled);
+        setHomeBtn.setAlpha(st.sethomeEnabled ? 1f : 0.42f);
+        warps.addView(setHomeBtn, weightLp(activity, 1f));
+
+        Button backBtn = makePillBtn(activity, st.backEnabled ? "Back" : "Back (Off)",
+                st.backEnabled ? StarkHudKit.COL_PANEL_ALT : COL_CARD, new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (!st.backEnabled) {
+                    Toast.makeText(activity, "/back is disabled on this server.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 if (cmdSender != null) cmdSender.send("back");
-                Toast.makeText(activity, "Teleporting /back...", Toast.LENGTH_SHORT).show();
             }
-        }), weightLp(activity, 0.85f));
+        });
+        backBtn.setEnabled(st.backEnabled);
+        backBtn.setAlpha(st.backEnabled ? 1f : 0.42f);
+        warps.addView(backBtn, weightLp(activity, 0.85f));
         container.addView(warps);
 
         // Incoming TPA Requests (Zero-Typing Accept / Deny)

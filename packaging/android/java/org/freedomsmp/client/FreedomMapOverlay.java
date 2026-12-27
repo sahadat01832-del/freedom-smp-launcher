@@ -112,6 +112,7 @@ public final class FreedomMapOverlay {
 
     private boolean visible = false;
     private boolean masterHidden = false;
+    private boolean overlaySuppressed = false;
     private volatile boolean inWorld = false;
     private boolean attached = false;
     private boolean compassAttached = false;
@@ -195,12 +196,12 @@ public final class FreedomMapOverlay {
             boolean hasTarget = inWorld && activeTargetWaypoint() != null;
             if (visible && inWorld && !attached) ensureAttached();
             if (root != null) {
-                int wantVis = (visible && inWorld && !masterHidden) ? View.VISIBLE : View.GONE;
+                int wantVis = (visible && inWorld && !masterHidden && !overlaySuppressed) ? View.VISIBLE : View.GONE;
                 if (root.getVisibility() != wantVis) root.setVisibility(wantVis);
             }
-            if (hasTarget && !compassAttached && !fullscreen) ensureCompassAttached();
+            if (hasTarget && !compassAttached && !fullscreen && !overlaySuppressed) ensureCompassAttached();
             if (compassPill != null) {
-                compassPill.setVisibility((hasTarget && !fullscreen) ? View.VISIBLE : View.GONE);
+                compassPill.setVisibility((hasTarget && !fullscreen && !overlaySuppressed) ? View.VISIBLE : View.GONE);
             }
             updateCompassPill();
             long now = System.currentTimeMillis();
@@ -286,6 +287,42 @@ public final class FreedomMapOverlay {
         if (!fullscreen) toggleFullscreen();
     }
 
+    /**
+     * Hides the minimap HUD view while the Freedom SMP overlay is open so it never
+     * covers the Gfx / Controls tabs, without modifying the user's minimap preference.
+     */
+    public void setOverlaySuppressed(boolean suppressed) {
+        if (this.overlaySuppressed == suppressed) return;
+        this.overlaySuppressed = suppressed;
+        if (suppressed) {
+            if (root != null) root.setVisibility(View.GONE);
+            if (compassPill != null) compassPill.setVisibility(View.GONE);
+        } else if (!masterHidden && visible && inWorld) {
+            ensureAttached();
+            if (root != null) root.setVisibility(View.VISIBLE);
+            if (activeTargetWaypoint() != null && !fullscreen) {
+                ensureCompassAttached();
+                if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
+            }
+            needsRedraw = true;
+            if (canvas != null) canvas.invalidate();
+        }
+    }
+
+    /** Releases non-visible map bitmaps when Android signals memory pressure. */
+    public void trimMemory(boolean aggressive) {
+        if (aggressive) {
+            Bitmap old3d = terrain3dBmp;
+            terrain3dBmp = null;
+            if (old3d != null && !old3d.isRecycled()) old3d.recycle();
+        }
+        store.trimMemory(aggressive);
+        if (visible && !overlaySuppressed && !masterHidden) {
+            needsRedraw = true;
+            if (canvas != null) ui.post(invalidateUi);
+        }
+    }
+
     public void setMasterHidden(boolean hidden) {
         if (this.masterHidden == hidden) return;
         this.masterHidden = hidden;
@@ -339,8 +376,8 @@ public final class FreedomMapOverlay {
                 lastServerSyncMs = System.currentTimeMillis();
                 store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
                 ensureAttached();
-                if (root != null) root.setVisibility(View.VISIBLE);
-                if (activeTargetWaypoint() != null && !fullscreen) {
+                if (root != null) root.setVisibility(overlaySuppressed ? View.GONE : View.VISIBLE);
+                if (activeTargetWaypoint() != null && !fullscreen && !overlaySuppressed) {
                     ensureCompassAttached();
                     if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
                 }
@@ -383,8 +420,8 @@ public final class FreedomMapOverlay {
             try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
             if (inWorld) {
                 ensureAttached();
-                if (root != null) root.setVisibility(View.VISIBLE);
-                if (activeTargetWaypoint() != null && !fullscreen) ensureCompassAttached();
+                if (root != null) root.setVisibility(overlaySuppressed ? View.GONE : View.VISIBLE);
+                if (activeTargetWaypoint() != null && !fullscreen && !overlaySuppressed) ensureCompassAttached();
             }
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);

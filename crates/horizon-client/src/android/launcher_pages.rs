@@ -1884,23 +1884,38 @@ impl Launcher {
             self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
         } else if page.is_catalog() {
             let header_y = 84.0 + slide_y;
+            let heading = if page == Page::Mods {
+                "Mods"
+            } else if page == Page::Shaders {
+                "Shader Packs"
+            } else {
+                "Resource Packs"
+            };
+            let seg_w = if page == Page::Shaders {
+                if compact {
+                    ((content_w * 0.28).clamp(76.0, 96.0)).floor()
+                } else {
+                    104.0
+                }
+            } else {
+                0.0
+            };
+            let heading_max = if page == Page::Shaders {
+                (content_w - seg_w * 2.0 - 14.0).max(60.0)
+            } else {
+                content_w
+            };
+            let fitted_heading = ui.fit_text(Face::SemiBold, if compact { 16.5 } else { 19.0 }, heading, heading_max);
             ui.text(
                 Face::SemiBold,
-                19.0,
+                if compact { 16.5 } else { 19.0 },
                 content_x,
                 header_y,
                 my3_text(),
-                if page == Page::Mods {
-                    "Mods"
-                } else if page == Page::Shaders {
-                    "Shader Packs"
-                } else {
-                    "Resource Packs"
-                },
+                &fitted_heading,
             );
             if page == Page::Shaders {
                 use crate::shader_catalog::Origin;
-                let seg_w = 104.0;
                 let group_x = content_x + content_w - seg_w * 2.0 - 3.0;
                 for (i, origin) in [Origin::Horizon, Origin::Modrinth].into_iter().enumerate() {
                     let rx = group_x + i as f32 * (seg_w + 3.0);
@@ -1912,7 +1927,7 @@ impl Launcher {
                         2,
                         origin.source().label(),
                         active,
-                        Some(Icon::Shaders),
+                        if compact { None } else { Some(Icon::Shaders) },
                     );
                     self.targets.push((rect, Action::ShaderSource(origin)));
                 }
@@ -1920,7 +1935,7 @@ impl Launcher {
 
             // Search bar + Search button + Open folder / Import file pills
             let search_y = 120.0 + slide_y;
-            let search_btn_w = 98.0;
+            let search_btn_w = if compact { 82.0 } else { 98.0 };
             let field_w = (content_w - search_btn_w - 8.0).max(120.0);
             let search_hint = if page == Page::Mods {
                 "Search mods or paste .hmod HTTPS link..."
@@ -2297,6 +2312,7 @@ impl Launcher {
 
             ui.set_clip(None);
             let pager_y = h - 42.0;
+            let pager_btn_w = if compact { 84.0 } else { 102.0 };
             let has_prev = self.catalog.offset >= crate::catalog::CATALOG_PAGE_SIZE;
             let has_next = if is_horizon_paged {
                 self.catalog.offset + crate::catalog::CATALOG_PAGE_SIZE < total_horizon_items
@@ -2306,7 +2322,7 @@ impl Launcher {
             button(
                 &mut ui,
                 &mut self.targets,
-                [content_x, pager_y, 102.0, 32.0],
+                [content_x, pager_y, pager_btn_w, 32.0],
                 "Previous",
                 Action::Previous,
                 has_prev,
@@ -2314,13 +2330,19 @@ impl Launcher {
             button(
                 &mut ui,
                 &mut self.targets,
-                [content_x + 110.0, pager_y, 102.0, 32.0],
+                [content_x + pager_btn_w + 8.0, pager_y, pager_btn_w, 32.0],
                 "Next",
                 Action::Next,
                 has_next,
             );
             let page_num = (self.catalog.offset / crate::catalog::CATALOG_PAGE_SIZE) + 1;
-            let page_info = if is_horizon_paged {
+            let page_info = if compact {
+                if is_horizon_paged {
+                    format!("Page {page_num}/{total_pages}")
+                } else {
+                    format!("Page {page_num}")
+                }
+            } else if is_horizon_paged {
                 let shown_first = if total_horizon_items == 0 {
                     0
                 } else {
@@ -2332,16 +2354,17 @@ impl Launcher {
             } else {
                 format!("Page {page_num}  •  {} per page", crate::catalog::CATALOG_PAGE_SIZE)
             };
+            let info_x = content_x + pager_btn_w * 2.0 + 18.0;
             let fitted_page_info = ui.fit_text(
                 Face::Medium,
                 12.5,
                 &page_info,
-                (content_w - 226.0).max(60.0),
+                (content_w - (pager_btn_w * 2.0 + 24.0)).max(50.0),
             );
             ui.text(
                 Face::Medium,
                 12.5,
-                content_x + 222.0,
+                info_x,
                 pager_y + 7.0,
                 my3_muted(),
                 &fitted_page_info,

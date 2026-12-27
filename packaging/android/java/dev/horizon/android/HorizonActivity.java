@@ -261,6 +261,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         freedomUsername = resolveFreedomUsername(it);
         try {
             boolean isBudget = org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(this);
+            boolean isLowRam4Gb = org.freedomsmp.client.FreedomGraphicsProbe.isLowRamOrPowerVr(this);
             boolean isSafeMode = org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(this);
             String backendOverride = org.freedomsmp.client.FreedomGraphicsProbe.getBackendOverride(this);
 
@@ -275,10 +276,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
             // Always disable fake HDR10 (PQ) on Android SDR surfaces.
             android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
-            // Chunk generation/meshing workers: 4 on 8-core phones (the engine
-            // caps Android at 4), 2 in safe mode. Two gave budget phones only
-            // two builders, so new chunks arrived one by one.
-            android.system.Os.setenv("HORIZON_WORKER_THREADS", isSafeMode ? "2" : "4", true);
+            // Chunk generation/meshing workers: 2 on safe mode or <=4.2GB/PowerVR phones
+            // so worker heaps never push RSS into Vivo RMS OOM kills; 4 on higher-RAM phones.
+            android.system.Os.setenv("HORIZON_WORKER_THREADS", (isSafeMode || isLowRam4Gb) ? "2" : "4", true);
             // Wire explicit graphics backend API to Rust.
             String graphicsApi = "auto";
             if ("gles".equals(backendOverride)) {
@@ -317,11 +317,6 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 }
             } catch (Throwable ignored) {}
             android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", savedShader != null ? savedShader : "", true);
-            try {
-                boolean showCoords = getSharedPreferences("freedom_ui_prefs", MODE_PRIVATE)
-                        .getBoolean("show_coordinates_hud", true);
-                nativeSetShowCoordinates(showCoords);
-            } catch (Throwable ignored) {}
             android.system.Os.setenv("FREEDOM_APP_VERSION_CODE", String.valueOf(BuildConfig.VERSION_CODE), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
@@ -334,14 +329,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_PERF_BOOST", (initPbOn ? "1:" : "0:") + initPbFlags, true);
 
             int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
-            if (isBudget || isSafeMode) {
+            if (isBudget || isLowRam4Gb || isSafeMode) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
-                // 5 chunks on budget (4 safe) loads new chunks while walking
-                // and keeps outdoor frame rate and memory in range; 70% render
-                // scale cuts the GPU fill cost outdoors.
-                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "4" : "5", true);
-                // FREEDOM_DEFAULT_RENDER_SCALE was already exported above from
-                // the saved scale pref (70% default on budget/safe devices).
+                // Keep <=4.2GB/PowerVR phones within safe RSS thresholds (~500 MB)
+                // by capping default max chunks to 4 (3 in safe mode).
+                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : (isLowRam4Gb ? "4" : "5"), true);
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
             }
             if (isSafeMode) {
@@ -376,6 +368,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
         sActiveInstance = this;
         loadGame();
         super.onCreate(savedInstanceState);
+        try {
+            boolean showCoords = getSharedPreferences("freedom_ui_prefs", MODE_PRIVATE)
+                    .getBoolean("show_coordinates_hud", true);
+            nativeSetShowCoordinates(showCoords);
+        } catch (Throwable ignored) {}
         attachFullscreenInsetsListener();
         applyImmersiveFullscreen();
         applyHighRefreshRate(this,
@@ -522,10 +519,17 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 }
             }
         }, 20000L);
+        // Offload APK/certificate hashing and integrity probe off the UI thread to prevent ANR stalls.
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String certSha = org.freedomsmp.client.FreedomSecurityManager.computeCertSha256(HorizonActivity.this);
+                    String apkPath = getApplicationInfo() != null ? getApplicationInfo().sourceDir : "";
+                    nativeStartIntegrityProbe(getFilesDir().getAbsolutePath(), apkPath != null ? apkPath : "", certSha);
+                } catch (Throwable ignored) {}
+            }
+        }, "freedom-integrity-init").start();
         try {
-            String certSha = org.freedomsmp.client.FreedomSecurityManager.computeCertSha256(this);
-            String apkPath = getApplicationInfo() != null ? getApplicationInfo().sourceDir : "";
-            nativeStartIntegrityProbe(getFilesDir().getAbsolutePath(), apkPath != null ? apkPath : "", certSha);
             org.freedomsmp.client.FreedomSecurityManager.startPeriodicCheckin(this, freedomUsername);
             org.freedomsmp.client.FreedomSkinsTab.syncManualEventAsync(this);
         } catch (Throwable ignored) {}
@@ -766,12 +770,28 @@ public final class HorizonActivity extends android.app.NativeActivity {
         mainHandler.postDelayed(pendingFullscreenSync, 250L);
     }
 
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        try {
+            if (freedomMenu != null) {
+                freedomMenu.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            nativeOnLowMemory();
+        } catch (Throwable ignored) {}
+    }
+
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            try {
+                if (freedomMenu != null) {
+                    freedomMenu.onTrimMemory(level);
+                }
+            } catch (Throwable ignored) {}
             try {
                 nativeTrimMemory(level);
             } catch (Throwable ignored) {}

@@ -607,7 +607,20 @@ impl Occlusion {
     /// (before the first search lands, or with the camera somewhere the graph
     /// never reached) every section is.
     pub fn contains(&self, key: SectionKey) -> bool {
-        self.graph.as_ref().is_none_or(|g| g.contains(key))
+        let Some(g) = self.graph.as_ref() else {
+            return true;
+        };
+        // Never occlusion-cull the player's own vertical chunk column or its
+        // immediate 3x3 Chebyshev neighbors on Android (prevents ground voids
+        // and floating mobs when looking steeply up/down near trees).
+        if cfg!(target_os = "android")
+            && (0..g.sections).contains(&key.1)
+            && (key.0 - g.from.0).abs() <= 1
+            && (key.2 - g.from.2).abs() <= 1
+        {
+            return true;
+        }
+        g.contains(key)
     }
     /// Take a finished search, propagate changed sections into the graph,
     /// and start a search when sections changed or the camera moved to

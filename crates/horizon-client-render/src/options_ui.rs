@@ -3999,7 +3999,11 @@ impl OptionsUi {
             }
             self.settings_search = search;
         }
-        if let Some(lines) = tooltip {
+        // On Android touchscreens, sticky hover tooltips overlap adjacent buttons
+        // inside compact 720p landscape option grids.
+        if !cfg!(target_os = "android")
+            && let Some(lines) = tooltip
+        {
             ui::tooltip(batch, atlas, &lines, cursor);
         }
     }

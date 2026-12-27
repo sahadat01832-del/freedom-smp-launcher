@@ -226,12 +226,15 @@ public final class FreedomGraphicsProbe {
         }
 
         // Default tier per device, used only until the player picks a preset:
-        // safe mode -> Very Low, potato GPU -> Low, budget phone -> Medium,
-        // everything else -> Standard.
+        // safe mode -> Very Low, <=4.2GB RAM or PowerVR -> Very Low / Low (rd 3-4)
+        // to stay safely under Android RMS OOM kill thresholds (~500 MB RSS),
+        // potato GPU -> Low, budget phone -> Medium, everything else -> Standard.
+        boolean lowRam4Gb = (ramMb > 0L && ramMb <= 4200L);
+        boolean powerVr = isPowerVrGpu(renderer, vendor);
         int defaultPreset;
-        if (safeMode) {
+        if (safeMode || (lowRam4Gb && powerVr) || (ramMb > 0L && ramMb <= 3800L)) {
             defaultPreset = PRESET_VERY_LOW;
-        } else if (chosenTier >= TIER_4_GLES_POTATO) {
+        } else if (lowRam4Gb || powerVr || chosenTier >= TIER_4_GLES_POTATO) {
             defaultPreset = PRESET_LOW;
         } else if (budgetDev) {
             defaultPreset = PRESET_MEDIUM;
@@ -375,12 +378,12 @@ public final class FreedomGraphicsProbe {
 
     public static void markShaderPending(Context ctx, String shaderFile) {
         if (shaderFile == null || shaderFile.trim().isEmpty()) {
-            prefs(ctx).edit().remove(KEY_SHADER_PENDING).putString(KEY_ACTIVE_SHADER, "").commit();
+            prefs(ctx).edit().remove(KEY_SHADER_PENDING).putString(KEY_ACTIVE_SHADER, "").apply();
         } else {
             prefs(ctx).edit()
                     .putString(KEY_SHADER_PENDING, shaderFile.trim())
                     .putString(KEY_ACTIVE_SHADER, shaderFile.trim())
-                    .commit();
+                    .apply();
         }
     }
 
@@ -504,8 +507,9 @@ public final class FreedomGraphicsProbe {
     }
 
     public static int getDefaultRenderDistance(Context ctx) {
-        if (isSafeUltraLowMode(ctx)) return 4;
-        if (isBudgetDevice(ctx)) return 5;
+        if (isSafeUltraLowMode(ctx)) return 3;
+        if (isLowRamOrPowerVr(ctx)) return 3;
+        if (isBudgetDevice(ctx)) return 4;
         return 8;
     }
 
@@ -708,6 +712,27 @@ public final class FreedomGraphicsProbe {
             } catch (Throwable ignored) {}
         }
         return new String[]{renderer, vendor};
+    }
+
+    public static boolean isPowerVrGpu(String renderer, String vendor) {
+        String r = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
+        String v = vendor != null ? vendor.toLowerCase(Locale.ROOT) : "";
+        return r.contains("powervr") || v.contains("imagination")
+                || r.contains("rogue") || r.contains("ge8") || r.contains("img bxm");
+    }
+
+    public static boolean isLowRam4Gb(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        long ramMb = sp.getLong(KEY_LAST_RAM_MB, 0L);
+        if (ramMb <= 0L) ramMb = getTotalRamMb(ctx);
+        return ramMb > 0L && ramMb <= 4200L;
+    }
+
+    public static boolean isLowRamOrPowerVr(Context ctx) {
+        SharedPreferences sp = prefs(ctx);
+        String renderer = sp.getString(KEY_LAST_GPU, "");
+        String vendor = sp.getString(KEY_LAST_VENDOR, "");
+        return isLowRam4Gb(ctx) || isPowerVrGpu(renderer, vendor);
     }
 
     public static boolean isLowTierGpu(String renderer, String vendor) {

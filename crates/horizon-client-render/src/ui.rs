@@ -723,11 +723,17 @@ pub fn tooltip(batch: &mut HudBatch, atlas: &HudAtlas, lines: &[Text], cursor: (
     };
     let mut x = cursor.0 + 12.0;
     let mut y = cursor.1 - 12.0;
-    if x + w > batch.width {
-        x = (cursor.0 - 24.0 - w).max(4.0);
+    if x + w + 12.0 > batch.width {
+        x = (cursor.0 - 24.0 - w).max(16.0);
     }
-    if y + h + 3.0 > batch.height {
-        y = batch.height - h - 3.0;
+    if x < 16.0 {
+        x = 16.0;
+    }
+    if y + h + 15.0 > batch.height {
+        y = (batch.height - h - 15.0).max(16.0);
+    }
+    if y < 16.0 {
+        y = 16.0;
     }
     nine_slice(
         batch,

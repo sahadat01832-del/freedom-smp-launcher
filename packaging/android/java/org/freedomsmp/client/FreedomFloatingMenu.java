@@ -2236,6 +2236,7 @@ public final class FreedomFloatingMenu {
             }
             panelOpen = true;
             lastTabRenderSig = "";
+            if (mapOverlay != null) mapOverlay.setOverlaySuppressed(true);
             wakeOrb();
 
             // Instant zero-lag open: render immediately from cached snapshot
@@ -2274,6 +2275,7 @@ public final class FreedomFloatingMenu {
     private void closePanelImmediate() {
         panelOpen = false;
         panelFocusable = false;
+        if (mapOverlay != null) mapOverlay.setOverlaySuppressed(false);
         // Phase 4: keep the one attached overlay and hide it (no WindowManager
         // remove/add transaction on every panel toggle).
         if (dev.horizon.android.HorizonActivity.phase4Flag("FREEDOM_UI_ZERO_BLOCK", true)
@@ -2287,6 +2289,18 @@ public final class FreedomFloatingMenu {
             } catch (Throwable ignored) {}
         }
         panelAttached = false;
+    }
+
+    /** Evicts map/skin/economy caches cleanly when Android reports memory pressure. */
+    public void onTrimMemory(int level) {
+        boolean aggressive = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE;
+        if (mapOverlay != null) {
+            try { mapOverlay.trimMemory(aggressive); } catch (Throwable ignored) {}
+        }
+        if (aggressive) {
+            try { FreedomEconomyClient.clearCache(); } catch (Throwable ignored) {}
+        }
     }
 
     private void updateOrbAlertDot() {

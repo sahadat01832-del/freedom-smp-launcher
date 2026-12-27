@@ -275,9 +275,9 @@ impl SectionMesh {
         self.sprite_layers.dedup();
     }
 
-    /// Padding applied to mesh vertex bounds to prevent clipping at the frustum
-    /// boundary when shader packs with vertex displacement (e.g. waving foliage, water) are active.
-    pub const BOUNDS_PAD: f32 = 0.5;
+    /// Conservative padding applied to mesh vertex bounds to prevent clipping at the frustum
+    /// boundary on mobile/PowerVR GPUs, narrow FOV, steep pitch angles, and waving foliage.
+    pub const BOUNDS_PAD: f32 = 1.5;
 
     /// Retain geometry capacity after an upload, but none of its old contents.
     pub(crate) fn clear(&mut self) {

@@ -125,21 +125,28 @@ pub fn total_ram_mb() -> u64 {
 }
 
 /// Cache budget split `(mesh_mib, sound_mib)` for a device of `total_mb`:
-/// 48 MiB total (24 MiB mesh / 24 MiB sound) across 4 GB, 6 GB, and 8 GB+ phones
-/// so walking chunk caches never thrash on Mali-G52 / Helio G85 devices.
-pub fn cache_budget_split(_total_mb: u64) -> (usize, usize) {
-    (24, 24)
+/// 24 MiB total (12 MiB mesh / 12 MiB sound) on <= 4.2 GB phones to prevent
+/// Vivo/Android RMS OOM kills, and 48 MiB (24/24) on 6 GB+ devices.
+pub fn cache_budget_split(total_mb: u64) -> (usize, usize) {
+    if total_mb > 0 && total_mb <= 4200 {
+        (12, 12)
+    } else {
+        (24, 24)
+    }
 }
 
-/// Hard terrain vertex arena cap in bytes: 96 MiB on 4 GB phones, 128 MiB on
-/// 6 GB, 192 MiB on 8 GB and above. `0` means the legacy unlimited arena.
+/// Hard terrain vertex arena cap in bytes: 48 MiB on <= 4.2 GB phones,
+/// 64 MiB on 4.2–4.6 GB, 128 MiB on 6 GB, 192 MiB on 8 GB and above.
+/// `0` means the legacy unlimited arena.
 pub fn terrain_arena_budget_bytes() -> u64 {
     if !target_budget_v2() || !cfg!(target_os = "android") {
         return 0;
     }
     let total = total_ram_mb();
-    if total == 0 || total <= 4600 {
-        96 << 20
+    if total == 0 || total <= 4200 {
+        48 << 20
+    } else if total <= 4600 {
+        64 << 20
     } else if total <= 7000 {
         128 << 20
     } else {
@@ -206,7 +213,8 @@ mod tests {
 
     #[test]
     fn cache_budget_split_matches_memory_class() {
-        assert_eq!(cache_budget_split(3623), (24, 24));
+        assert_eq!(cache_budget_split(3623), (12, 12));
+        assert_eq!(cache_budget_split(4200), (12, 12));
         assert_eq!(cache_budget_split(4600), (24, 24));
         assert_eq!(cache_budget_split(6000), (24, 24));
         assert_eq!(cache_budget_split(8192), (24, 24));

@@ -253,8 +253,8 @@ fn brightness(color: u8, height: i16, north: Option<i16>, depth: u8, parity: i32
         1
     }
 }
-const UNKNOWN: [u8; 4] = [20, 20, 20, 200];
-const BORDER: [u8; 4] = [10, 10, 10, 230];
+const UNKNOWN: [u8; 4] = [10, 18, 32, 255];
+const BORDER: [u8; 4] = [7, 11, 20, 255];
 
 #[derive(Default)]
 pub struct Minimap {

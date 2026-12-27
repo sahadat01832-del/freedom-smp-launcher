@@ -894,14 +894,14 @@ pub fn take_playtime_event() -> Option<PlaytimeEvent> {
 static INVENTORY_JSON: Mutex<String> = Mutex::new(String::new());
 
 pub fn set_inventory_json(json: String) {
-    if let Ok(mut g) = INVENTORY_JSON.lock() {
+    if let Ok(mut g) = INVENTORY_JSON.try_lock() {
         *g = json;
     }
 }
 
 pub fn inventory_json() -> String {
     INVENTORY_JSON
-        .lock()
+        .try_lock()
         .ok()
         .map(|g| {
             if g.is_empty() {

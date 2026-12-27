@@ -195,12 +195,33 @@ fn camera_column(camera: DVec3) -> (i32, i32) {
     )
 }
 
-/// The world AABB (min, max) of a section from its origin and optional tight bounds.
+/// Conservative AABB padding added during frustum culling so PowerVR / narrow-FOV /
+/// steep-pitch angles never clip visible terrain sections at the frustum edge.
+#[cfg(target_os = "android")]
+const FRUSTUM_PAD: f32 = 1.5;
+#[cfg(not(target_os = "android"))]
+const FRUSTUM_PAD: f32 = 0.75;
+
+/// Horizontal Chebyshev chunk radius around the camera always exempt from
+/// frustum and occlusion culling (covers the player's own column vertically and
+/// its immediate 3x3 neighbors so ground never vanishes when looking up/down).
+const NEAR_COLUMN_EXEMPT_RADIUS: i32 = 1;
+
+/// True when chunk column `(cx, cz)` lies within Chebyshev distance `<= 1` of `from`.
+#[inline]
+fn is_exempt_near_column(from: (i32, i32), cx: i32, cz: i32) -> bool {
+    (cx - from.0).abs() <= NEAR_COLUMN_EXEMPT_RADIUS
+        && (cz - from.1).abs() <= NEAR_COLUMN_EXEMPT_RADIUS
+}
+
+/// The world AABB (min, max) of a section from its origin and optional tight bounds,
+/// expanded by `FRUSTUM_PAD` so edge sections stay conservatively visible.
 #[inline]
 fn section_box(min: Vec3, bounds: Option<[Vec3; 2]>) -> (Vec3, Vec3) {
+    let pad = Vec3::splat(FRUSTUM_PAD);
     match bounds {
-        Some([bmin, bmax]) => (min + bmin, min + bmax),
-        None => (min, min + Vec3::splat(16.0)),
+        Some([bmin, bmax]) => (min + bmin - pad, min + bmax + pad),
+        None => (min - pad, min + Vec3::splat(16.0) + pad),
     }
 }
 
@@ -222,10 +243,12 @@ fn in_view_with_bounds(
     frustum: &Frustum,
     bounds: Option<[Vec3; 2]>,
 ) -> Option<(f64, Vec3)> {
-    if !in_view_distance(camera_column(camera), radius, key.0, key.2) {
+    let from = camera_column(camera);
+    if !in_view_distance(from, radius, key.0, key.2) {
         return None;
     }
-    in_frustum(key, crate::chunk::MIN_Y, camera, frustum, false, bounds)
+    let exempt = is_exempt_near_column(from, key.0, key.2);
+    in_frustum(key, crate::chunk::MIN_Y, camera, frustum, exempt, bounds)
 }
 
 /// `in_view` without the distance test; `inside`: the section's column is
@@ -278,10 +301,15 @@ impl<T> Resident<T> {
             if !near && !beyond(column.x, column.z) {
                 continue;
             }
-            let min = origin((column.x, column.low, column.z), self.min_y, camera).as_vec3();
+            // Always keep the player's own chunk column (full vertical stack)
+            // and immediate 3x3 Chebyshev neighbors so steep pitch angles near
+            // trees or PowerVR precision quirks never expose sky void under mobs.
+            let exempt = near && is_exempt_near_column(from, column.x, column.z);
+            let pad = Vec3::splat(FRUSTUM_PAD);
+            let min = origin((column.x, column.low, column.z), self.min_y, camera).as_vec3() - pad;
             let top = origin((column.x, column.high, column.z), self.min_y, camera).as_vec3();
-            let max = top + Vec3::splat(16.0);
-            let inside = frustum.contains(min, max);
+            let max = top + Vec3::splat(16.0) + pad;
+            let inside = exempt || frustum.contains(min, max);
             if !inside && !frustum.intersects(min, max) {
                 continue;
             }
@@ -296,7 +324,7 @@ impl<T> Resident<T> {
             if inside {
                 for &(y, slot) in &column.sections {
                     let key = (column.x, y, column.z);
-                    if near && !reachable(key) {
+                    if near && !exempt && !reachable(key) {
                         continue;
                     }
                     let oy = f64::from(self.min_y + y * 16) - camera.y;
@@ -388,8 +416,9 @@ mod tests {
                     .filter_map(|(slot, &(k, _))| {
                         let near = in_view_distance(camera_column(camera), radius, k.0, k.2);
                         if near {
+                            let exempt = is_exempt_near_column(camera_column(camera), k.0, k.2);
                             in_view_with_bounds(k, camera, radius, &frustum, r.bounds[slot])
-                                .filter(|_| reachable(k))
+                                .filter(|_| exempt || reachable(k))
                         } else if beyond(k.0, k.2) {
                             in_frustum(
                                 k,
@@ -571,14 +600,16 @@ mod tests {
     #[test]
     fn tight_mesh_bounds_culls_section_outside_frustum() {
         let mut r = Resident::default();
-        let key = (0, 0, 0);
+        // Place test section at Chebyshev distance 2 so it is not inside the
+        // always-visible 3x3 player safety ring.
+        let key = (0, 0, 2);
         // Section geometry only occupies local Y in [0.0, 2.0]
         let tight = Some([Vec3::new(0.0, 0.0, 0.0), Vec3::new(16.0, 2.0, 16.0)]);
         r.insert_with_bounds(key, (), tight);
 
-        let camera = DVec3::new(8.0, f64::from(crate::chunk::MIN_Y + 15), -2.0);
+        let camera = DVec3::new(8.0, f64::from(crate::chunk::MIN_Y + 2), -2.0);
         let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
-        let view = crate::camera::view_matrix(0.0, -60.0);
+        let view = crate::camera::view_matrix(0.0, -45.0);
         let frustum = Frustum {
             planes: super::super::frustum(projection * view),
         };
@@ -600,6 +631,28 @@ mod tests {
             1,
             "full 16x16x16 bounds intersect frustum and are accepted"
         );
+    }
+
+    #[test]
+    fn near_player_column_is_never_culled_even_at_steep_pitch() {
+        let mut r = Resident::default();
+        // Below and above the camera's own column and immediate neighbors.
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                r.insert((dx, 0, dz), ());
+                r.insert((dx, 6, dz), ());
+            }
+        }
+        let camera = DVec3::new(8.0, f64::from(crate::chunk::MIN_Y + 3 * 16 + 10), 8.0);
+        let projection = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
+        // Looking straight up: ground sections below are completely behind the camera.
+        let frustum = Frustum {
+            planes: super::super::frustum(projection * crate::camera::view_matrix(0.0, -89.0)),
+        };
+        let mut out = Vec::new();
+        // Even with occlusion returning false, the 3x3 ring stays visible.
+        r.visible(camera, 4, &frustum, |_| false, |_, _| false, &mut out);
+        assert_eq!(out.len(), 18, "all 3x3 near sections stay visible");
     }
 
     #[test]
