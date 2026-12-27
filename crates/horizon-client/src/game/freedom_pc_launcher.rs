@@ -164,6 +164,16 @@ pub(super) fn should_show_launcher(options: &Options) -> bool {
 
 pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Result<bool> {
     if !should_show_launcher(options) {
+        if std::env::var("FREEDOM_SKIP_LAUNCHER").as_deref() == Ok("1")
+            && options.execution_role.is_client()
+            && let Ok(home) = std::env::current_dir()
+        {
+            let cfg = PcConfig::load(&home);
+            cfg.write_native_shader_options(&home.join("shaderpacks"));
+            cfg.apply_to_settings(settings);
+            cfg.seed_freedom_bridge();
+            horizon_client::memory_governor::set_pipeline_cache_override(cfg.pipeline_cache);
+        }
         return Ok(true);
     }
     let home = std::env::current_dir()?;
@@ -249,7 +259,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
 
     horizon_client::hud::GUI_SCALE.store(1, Ordering::Relaxed);
     EventLoop::new()?.run_app(&mut app)?;
-    if let Some(err) = app.error {
+    if let Some(err) = app.error.take() {
         return Err(err);
     }
 
@@ -261,23 +271,69 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
     horizon_client::memory_governor::set_pipeline_cache_override(app.cfg.pipeline_cache);
     settings.save(&home.join("options.txt"));
 
-    match app.outcome {
+    let outcome = std::mem::replace(&mut app.outcome, LaunchOutcome::Quit);
+    let username = app.cfg.username.trim().to_owned();
+    let server_addr = app.cfg.server_address();
+    let fullscreen = app.fullscreen;
+    // Release the launcher's winit window, Vulkan device, and audio handles before spawning/execing.
+    drop(app);
+
+    match outcome {
         LaunchOutcome::Quit => Ok(false),
         LaunchOutcome::Launch {
             join_smp,
             resources,
         } => {
-            options.resources = resources;
-            if !app.cfg.username.trim().is_empty() {
-                options.player_name = Some(app.cfg.username.trim().to_owned());
+            // winit forbids creating a second EventLoop in the same process, so hand off to a fresh
+            // game process with FREEDOM_SKIP_LAUNCHER=1 instead of returning into game.rs's loop.
+            let exe = std::env::current_exe()?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.current_dir(&home);
+            cmd.env("FREEDOM_SKIP_LAUNCHER", "1");
+
+            let mut skip_next = false;
+            for arg in std::env::args_os().skip(1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if let Some(s) = arg.to_str() {
+                    match s {
+                        "--resources" | "--game-dir" | "--gameDir" | "--name" | "--server"
+                        | "--quickPlayMultiplayer" => {
+                            skip_next = true;
+                            continue;
+                        }
+                        "--fullscreen" => continue,
+                        _ => {}
+                    }
+                }
+                cmd.arg(arg);
             }
-            if join_smp {
-                options.server = Some(app.cfg.server_address());
+            cmd.arg("--game-dir").arg(&home);
+            cmd.arg("--resources").arg(&resources);
+            if !username.is_empty() {
+                cmd.arg("--name").arg(&username);
             }
-            if app.fullscreen {
-                options.fullscreen = true;
+            if join_smp && !server_addr.is_empty() {
+                cmd.arg("--server").arg(&server_addr);
             }
-            Ok(true)
+            if fullscreen {
+                cmd.arg("--fullscreen");
+            }
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = cmd.exec();
+                Err(format!("failed to exec game process: {err}").into())
+            }
+            #[cfg(not(unix))]
+            {
+                cmd.spawn()
+                    .map_err(|err| format!("failed to launch game process: {err}"))?;
+                Ok(false)
+            }
         }
     }
 }

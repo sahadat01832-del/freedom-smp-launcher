@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.5.1";
-pub const LAUNCHER_VERSION_CODE: u32 = 42;
+pub const LAUNCHER_VERSION: &str = "2.5.2";
+pub const LAUNCHER_VERSION_CODE: u32 = 43;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
