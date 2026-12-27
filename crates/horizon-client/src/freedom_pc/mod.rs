@@ -213,7 +213,12 @@ impl PcConfig {
     }
 
     pub fn present_mode_enum(&self) -> PresentMode {
-        PresentMode::parse(&self.present_mode)
+        match self.present_mode.trim().to_ascii_lowercase().as_str() {
+            "fifo" => PresentMode::Fifo,
+            "mailbox" => PresentMode::Mailbox,
+            "immediate" => PresentMode::Immediate,
+            _ => PresentMode::Auto,
+        }
     }
 
     pub fn apply_to_settings(&self, settings: &mut crate::settings::Settings) {

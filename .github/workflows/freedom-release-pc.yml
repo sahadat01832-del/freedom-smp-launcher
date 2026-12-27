@@ -79,6 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo check -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice
+          cargo check -p horizon-client --bin horizon-client --no-default-features --features audio,controllers,desktop-voice
           # Note: horizon-client --lib test target has pre-existing unrelated test errors (commit 8127993).
           cargo test -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice -- freedom_pc:: freedom_bridge::bridge_codec_tests --nocapture \
             || echo "::warning::Skipped horizon-client lib tests due to pre-existing unrelated test compile error (see commit 8127993)"
