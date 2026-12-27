@@ -583,12 +583,19 @@ public final class FreedomGraphicsProbe {
     public static String consumeCrashedShader(Context ctx) {
         SharedPreferences sp = prefs(ctx);
         String pending = sp.getString(KEY_SHADER_PENDING, "");
-        if (pending == null || pending.trim().isEmpty()) {
+        String active = sp.getString(KEY_ACTIVE_SHADER, "");
+        boolean clean = sp.getBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true);
+        // If either the shader was unproven OR the previous session crashed while a shader was active,
+        // revert safely to Vanilla (empty) so players never get stuck in a shader crash loop.
+        String crashed = (pending != null && !pending.trim().isEmpty())
+                ? pending.trim()
+                : ((!clean && active != null && !active.trim().isEmpty()) ? active.trim() : "");
+        if (crashed.isEmpty()) {
             return null;
         }
         String bl = sp.getString(KEY_SHADER_BLACKLIST, "");
-        if (!bl.contains(pending)) {
-            bl = bl.isEmpty() ? pending : (bl + "," + pending);
+        if (!bl.contains(crashed)) {
+            bl = bl.isEmpty() ? crashed : (bl + "," + crashed);
         }
         sp.edit()
                 .remove(KEY_SHADER_PENDING)
@@ -596,8 +603,8 @@ public final class FreedomGraphicsProbe {
                 .putInt(KEY_ACTIVE_PRESET, PRESET_STANDARD)
                 .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
                 .putString(KEY_SHADER_BLACKLIST, bl)
-                .commit();
-        return pending;
+                .apply();
+        return crashed;
     }
 
     public static void resetAutoGraphics(Context ctx) {

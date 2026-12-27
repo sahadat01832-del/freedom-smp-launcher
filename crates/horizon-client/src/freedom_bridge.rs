@@ -1709,14 +1709,14 @@ pub fn take_open_skin_wardrobe() -> bool {
 }
 
 pub fn queue_controller_preset(preset_id: i32) {
-    if (0..=11).contains(&preset_id) {
+    if (0..=12).contains(&preset_id) {
         PENDING_CTRL_PRESET.store(preset_id, Ordering::Release);
     }
 }
 
 pub fn take_controller_preset() -> Option<i32> {
     let v = PENDING_CTRL_PRESET.swap(-1, Ordering::AcqRel);
-    (0..=11).contains(&v).then_some(v)
+    (0..=12).contains(&v).then_some(v)
 }
 
 pub fn queue_controller_config(json: &str) {

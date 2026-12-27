@@ -8184,8 +8184,44 @@ impl Game<'_> {
                 let draws = hud_layout::crosshair(wi, hi, attack, full);
                 hud_layout::paint(&mut batch, &self.gui.atlas, &draws);
             }
+            #[cfg(target_os = "android")]
+            let dual_compact_bottom = self.pad.touch.settings.preset_id == "freedom_preset_12"
+                && self.pad.touch.settings.dual_hotbar_mode == 1
+                && !self.pad.touch.settings.dual_show_full_bottom;
+            #[cfg(not(target_os = "android"))]
+            let dual_compact_bottom = false;
             if spectator {
                 self.draw_spectator_hotbar(&mut batch);
+            } else if dual_compact_bottom {
+                // Real Hotbar mode: compact centered bottom 3-slot strip (slots 7, 8, 9).
+                let center = wi / 2;
+                let slot_sz = 20;
+                let total_w = slot_sz * 3 + 2;
+                let start_x = center - total_w / 2;
+                let y = hi - 22;
+                let bar_bg = horizon_client::hud::rgba(14, 18, 26, 175);
+                batch.fill(&self.gui.atlas, start_x as f32, y as f32, total_w as f32, 22.0, bar_bg);
+                for (col, slot_idx) in [6usize, 7, 8].into_iter().enumerate() {
+                    let sx = start_x + 1 + col as i32 * slot_sz;
+                    let sy = y + 1;
+                    let sel = self.selected == slot_idx;
+                    let cell_bg = if sel {
+                        horizon_client::hud::rgba(56, 189, 248, 85)
+                    } else {
+                        horizon_client::hud::rgba(30, 38, 52, 130)
+                    };
+                    batch.fill(&self.gui.atlas, sx as f32, sy as f32, 18.0, 20.0, cell_bg);
+                    if sel {
+                        let rim = horizon_client::hud::rgba(56, 189, 248, 245);
+                        batch.fill(&self.gui.atlas, sx as f32, sy as f32, 18.0, 1.5, rim);
+                        batch.fill(&self.gui.atlas, sx as f32, (sy + 18) as f32, 18.0, 1.5, rim);
+                        batch.fill(&self.gui.atlas, sx as f32, sy as f32, 1.5, 20.0, rim);
+                        batch.fill(&self.gui.atlas, (sx + 17) as f32, sy as f32, 1.5, 20.0, rim);
+                    }
+                    if let Some(stack) = self.inventory.get(slot_idx).and_then(Option::as_ref) {
+                        self.draw_item(&mut batch, stack, (sx + 1) as f32, (sy + 2) as f32);
+                    }
+                }
             } else {
                 let partial = self.clock.fraction() as f32;
                 let inputs = hud_layout::HotbarInputs {
@@ -15180,7 +15216,40 @@ impl Game<'_> {
                 self.pad.touch.shield_available = self.touch_shield_available();
                 self.pad.touch.sneaking = self.keys.contains(&KeyCode::ShiftLeft);
                 self.pad.touch.break_progress = self.touch_mining_progress();
+                self.pad.touch.selected_slot = (self.selected.min(8)) as u8;
                 self.pad.touch.draw(&mut hud, &self.gui.atlas);
+                // Real Hotbar mode for Preset #13: draw actual live Minecraft item icons,
+                // stack counts & durability bars right inside Left 1-3 & Right 4-6 buttons!
+                if !hud_in_menu
+                    && !self.ui.hide_gui
+                    && self.pad.touch.settings.preset_id == "freedom_preset_12"
+                    && self.pad.touch.settings.dual_hotbar_mode == 1
+                {
+                    let aspect = (hud.width / hud.height.max(1.0)).max(0.5);
+                    let m = self.pad.touch.settings.mode.index();
+                    for cb in &self.pad.touch.settings.custom_buttons {
+                        if let Some(slot_num) = cb
+                            .key
+                            .strip_prefix("action:key.hotbar.")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            && (1..=9).contains(&slot_num)
+                        {
+                            let slot_idx = slot_num - 1;
+                            if let Some(stack) =
+                                self.inventory.get(slot_idx).and_then(Option::as_ref)
+                            {
+                                let [nx, ny, nw, nh] = cb.layouts[m].rect(aspect);
+                                let rx = nx * hud.width;
+                                let ry = ny * hud.height;
+                                let rw = nw * hud.width;
+                                let rh = nh * hud.height;
+                                let ix = rx + (rw - 16.0) * 0.5;
+                                let iy = ry + (rh - 16.0) * 0.5;
+                                self.draw_item(&mut hud, stack, ix, iy);
+                            }
+                        }
+                    }
+                }
             }
             if !self.settings.keypad.enabled && (in_menu || !self.ui.hide_gui) {
                 horizon_client::touch_ui::draw_goy_hud(
@@ -16841,14 +16910,36 @@ impl Game<'_> {
                         touch.location.x as f32 / batch.scale,
                         touch.location.y as f32 / batch.scale,
                     ];
-                    if let Some(slot) =
+                    let compact_bottom_slot = if self.pad.touch.settings.preset_id == "freedom_preset_12"
+                        && self.pad.touch.settings.dual_hotbar_mode == 1
+                        && !self.pad.touch.settings.dual_show_full_bottom
+                    {
+                        let cx = batch.width / 2.0;
+                        let start_x = cx - 31.0;
+                        let y = batch.height - 22.0;
+                        if point[1] >= y && point[1] <= batch.height && point[0] >= start_x && point[0] <= start_x + 62.0 {
+                            let col = ((point[0] - start_x) / 20.0).floor() as usize;
+                            Some(6 + col.min(2))
+                        } else {
+                            None
+                        }
+                    } else {
                         horizon_client::touch::hotbar_slot(batch.width, batch.height, point)
+                    };
+                    if let Some(slot) = compact_bottom_slot
                         && !self.pad.touch.control_at_point([
                             touch.location.x as f32 / size.width.max(1) as f32,
                             touch.location.y as f32 / size.height.max(1) as f32,
                         ])
                     {
                         self.selected = slot;
+                        // Respect 1-click Switch + Attack / Switch + Use on bottom compact slots too!
+                        let act = self.pad.touch.settings.hotbar_tap_actions[slot.min(8)];
+                        if act == 1 {
+                            self.android_custom_token_tap("action:key.attack");
+                        } else if act == 2 {
+                            self.android_custom_token_tap("action:key.use");
+                        }
                         self.pad.touch.ignore(touch.id);
                         return;
                     }

@@ -229,6 +229,8 @@ pub struct TouchControls {
     pub holding_use: bool,
     pub holding: bool,
     pub break_progress: f32,
+    /// Currently selected hotbar slot (0..=8) synced from game state for Dual-Side Hotbar highlights.
+    pub selected_slot: u8,
     last_marker: Option<([f32; 2], Instant)>,
     last_sneak_tap: Option<Instant>,
     sprint_latched: bool,
@@ -277,6 +279,7 @@ impl Default for TouchControls {
             holding_use: false,
             holding: false,
             break_progress: 0.0,
+            selected_slot: 0,
             last_marker: None,
             last_sneak_tap: None,
             sprint_latched: false,

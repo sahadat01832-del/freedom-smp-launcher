@@ -125,8 +125,8 @@ public final class FreedomLauncherActivity extends Activity {
                         if (isFinishing() || isDestroyed()) return;
                         if (crashedShader != null) {
                             Toast.makeText(FreedomLauncherActivity.this,
-                                    "Switched to Universal GPU Mode for smooth graphics",
-                                    Toast.LENGTH_SHORT).show();
+                                    "Shader reset to Vanilla OFF after crash (" + crashedShader + ")",
+                                    Toast.LENGTH_LONG).show();
                         }
                         currentProbe = resolved;
                         if (currentProbe.tier == FreedomGraphicsProbe.TIER_5_UNSUPPORTED) {

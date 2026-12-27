@@ -516,8 +516,23 @@ pub struct Settings {
     /// Optional custom display names for the 14 built-in controls (empty = default Control::name()).
     #[serde(default)]
     pub control_labels: [String; 14],
+    /// Preset #13 Dual-Side Hotbar mode: 0 = Switcher (default), 1 = Real Hotbar (live item icons).
+    #[serde(default)]
+    pub dual_hotbar_mode: u8,
+    /// Show crisp ATK / USE corner badges on hotbar buttons with direct actions.
+    #[serde(default = "default_true")]
+    pub dual_show_badges: bool,
+    /// Keep full 1-9 bottom hotbar even in Real Hotbar mode (default false = compact 7-9 strip).
+    #[serde(default)]
+    pub dual_show_full_bottom: bool,
+    /// Per-slot direct action for hotbar buttons 1..9: 0=Switch Only, 1=Switch+Attack, 2=Switch+Use.
+    #[serde(default)]
+    pub hotbar_tap_actions: [u8; 9],
     #[serde(deserialize_with = "deserialize_layouts")]
     pub layouts: [[Placement; 14]; 3],
+}
+fn default_true() -> bool {
+    true
 }
 fn default_profile_name() -> String {
     "default".into()
@@ -647,6 +662,10 @@ impl Default for Settings {
             floating_menu_pos: default_floating_pos(),
             snap_to_grid: false,
             control_labels: std::array::from_fn(|_| String::new()),
+            dual_hotbar_mode: 0,
+            dual_show_badges: true,
+            dual_show_full_bottom: false,
+            hotbar_tap_actions: [0; 9],
             layouts,
         }
     }
@@ -2375,9 +2394,43 @@ impl Settings {
                     self.custom_buttons.push(mk_custom(hk, &(i + 1).to_string(), hx, 0.81, 0.072));
                 }
             }
+            12 => {
+                // 13. Dual-Side Hotbar Pro — Left Joystick + 3 Hotbar up, Right 3 Hotbar + Mid Place,
+                // 2 Hotbar Modes (Switcher / Real Hotbar) & 1-click Direct Attack (Switch + Attack).
+                self.mode = Mode::Crosshair;
+                self.split_controls = true;
+                self.dynamic_joystick = true;
+                self.sprint_with_joystick = true;
+                self.sprint_button = true;
+                self.offhand_button = true;
+                self.shield_button = false;
+                self.button_visibility[Control::Attack as usize] = 1;
+                self.button_visibility[Control::Use as usize] = 1;
+                self.preset_name = "Dual-Side Hotbar Pro".into();
+                self.dual_show_badges = true;
+                // Default all slots on Preset #13 to 1-click Switch + Attack (user-changeable anytime).
+                self.hotbar_tap_actions = [1; 9];
+
+                // Left side: Smooth Joystick + compact Sprint + 3 Hotbar buttons directly ABOVE joystick
+                set_all_modes(self, Control::Move, 0.12, 0.76, 0.30);
+                set_all_modes(self, Control::Sprint, 0.25, 0.86, 0.088);
+                self.custom_buttons.push(mk_custom("action:key.hotbar.1", "1", 0.06, 0.44, 0.098));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.2", "2", 0.135, 0.44, 0.098));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.3", "3", 0.21, 0.44, 0.098));
+
+                // Right side: Symmetrical 3 Hotbar buttons (4-6) + dedicated Right-Middle Place/Use (RMB)
+                self.custom_buttons.push(mk_custom("action:key.hotbar.4", "4", 0.79, 0.44, 0.098));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.5", "5", 0.865, 0.44, 0.098));
+                self.custom_buttons.push(mk_custom("action:key.hotbar.6", "6", 0.94, 0.44, 0.098));
+                set_all_modes(self, Control::Use, 0.87, 0.59, 0.135);
+                set_all_modes(self, Control::Attack, 0.77, 0.69, 0.12);
+                set_all_modes(self, Control::Jump, 0.90, 0.77, 0.135);
+                set_all_modes(self, Control::Sneak, 0.77, 0.84, 0.10);
+                set_all_modes(self, Control::Offhand, 0.69, 0.59, 0.095);
+            }
             _ => {}
         }
-        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 11));
+        self.preset_id = format!("freedom_preset_{}", preset_id.clamp(0, 12));
         self.sanitize();
         let _ = self.save();
     }
@@ -2422,6 +2475,64 @@ impl Settings {
                 self.mode = Mode::Tap;
             }
         }
+        if let Some(dmode) = v.get("dual_hotbar_mode").and_then(|x| x.as_u64()) {
+            self.dual_hotbar_mode = (dmode as u8).min(1);
+        }
+        if let Some(badges) = v.get("dual_show_badges").and_then(|x| x.as_bool()) {
+            self.dual_show_badges = badges;
+        }
+        if let Some(full_b) = v.get("dual_show_full_bottom").and_then(|x| x.as_bool()) {
+            self.dual_show_full_bottom = full_b;
+        }
+        if let Some(arr) = v.get("hotbar_tap_actions").and_then(|x| x.as_array()) {
+            for (i, item) in arr.iter().take(9).enumerate() {
+                if let Some(act) = item.as_u64() {
+                    self.hotbar_tap_actions[i] = (act as u8).min(2);
+                }
+            }
+        }
+        if let Some(auto_j) = v.get("auto_jump").and_then(|x| x.as_bool()) {
+            self.auto_jump = auto_j;
+        }
+        if let Some(dyn_j) = v.get("dynamic_joystick").and_then(|x| x.as_bool()) {
+            self.dynamic_joystick = dyn_j;
+        }
+        if let Some(snap) = v.get("snap_to_grid").and_then(|x| x.as_bool()) {
+            self.snap_to_grid = snap;
+        }
+        // Per-button size & opacity overrides (Universal Drag-and-Drop Editor)
+        if let Some(sizes) = v.get("button_sizes").and_then(|x| x.as_object()) {
+            for (k, sv) in sizes {
+                if let Some(sz) = sv.as_f64() {
+                    let s = (sz as f32).clamp(0.045, 0.45);
+                    if let Some(idx) = k.strip_prefix("c_").and_then(|s| s.parse::<usize>().ok()) {
+                        if idx < 14 {
+                            self.layouts[m][idx].size = s;
+                        }
+                    } else if let Some(ci) = k.strip_prefix("x_").and_then(|s| s.parse::<usize>().ok()) {
+                        if let Some(cb) = self.custom_buttons.get_mut(ci) {
+                            cb.layouts[m].size = s;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ops) = v.get("button_opacities").and_then(|x| x.as_object()) {
+            for (k, ov) in ops {
+                if let Some(opv) = ov.as_f64() {
+                    let op = (opv as f32).clamp(0.15, 1.0);
+                    if let Some(idx) = k.strip_prefix("c_").and_then(|s| s.parse::<usize>().ok()) {
+                        if idx < 14 {
+                            self.layouts[m][idx].opacity = op;
+                        }
+                    } else if let Some(ci) = k.strip_prefix("x_").and_then(|s| s.parse::<usize>().ok()) {
+                        if let Some(cb) = self.custom_buttons.get_mut(ci) {
+                            cb.layouts[m].opacity = op;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(positions) = v.get("positions").and_then(|x| x.as_object()) {
             for (k, coords) in positions {
                 if let Some(arr) = coords.as_array()
@@ -2446,7 +2557,7 @@ impl Settings {
         let _ = self.save();
     }
 
-    /// Compact JSON snapshot of currently visible button centers for the live editor.
+    /// Compact JSON snapshot of ALL visible button centers, sizes, opacities & hotbar actions.
     pub fn export_freedom_layout_json(&self) -> String {
         let m = self.mode.index();
         let mut items = Vec::new();
@@ -2461,16 +2572,25 @@ impl Settings {
                 "x": p.center[0],
                 "y": p.center[1],
                 "size": p.size,
+                "opacity": p.opacity,
+                "hotbar_slot": -1,
             }));
         }
         for (i, cb) in self.custom_buttons.iter().enumerate() {
             let p = cb.layouts[m];
+            let hb_slot = cb.key
+                .strip_prefix("action:key.hotbar.")
+                .and_then(|s| s.parse::<i32>().ok())
+                .map(|n| n - 1)
+                .unwrap_or(-1);
             items.push(serde_json::json!({
                 "id": format!("x_{i}"),
                 "label": cb.label(),
                 "x": p.center[0],
                 "y": p.center[1],
                 "size": p.size,
+                "opacity": p.opacity,
+                "hotbar_slot": hb_slot,
             }));
         }
         serde_json::json!({
@@ -2479,6 +2599,13 @@ impl Settings {
             "mode": self.mode.index(),
             "split_touch": self.crosshair(),
             "toggle_sneak": self.layouts[m][Control::Sneak as usize].toggleable,
+            "auto_jump": self.auto_jump,
+            "dynamic_joystick": self.dynamic_joystick,
+            "snap_to_grid": self.snap_to_grid,
+            "dual_hotbar_mode": self.dual_hotbar_mode,
+            "dual_show_badges": self.dual_show_badges,
+            "dual_show_full_bottom": self.dual_show_full_bottom,
+            "hotbar_tap_actions": self.hotbar_tap_actions,
             "size_pct": (self.button_scale * 100.0).round() as i32,
             "opacity_pct": (self.layouts[m][Control::Jump as usize].opacity * 100.0).round() as i32,
             "sensitivity_pct": (self.sensitivity * 100.0).round() as i32,

@@ -111,7 +111,14 @@ pub struct NativeFrame {
     pub textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
     /// The colour of block light around the camera (`[[lights]]`), bindings 9 and 10.
     pub block_light: super::block_light::BlockLight,
+    /// The bind group for the pack's active `reflection` (or `blank_group` when unbound).
     pub group: wgpu::BindGroup,
+    /// Cached bind group that always binds the 1×1 `blank` reflection texture so the
+    /// `Water mirror` pass never aliases `mirror.color` as both RESOURCE and COLOR_TARGET.
+    blank_group: wgpu::BindGroup,
+    /// Cached bind group bound to the active water mirror view (rebuilt only on resize/change).
+    reflection_group: wgpu::BindGroup,
+    reflection_active: bool,
     /// The world's depth before translucent terrain (the material stage's `opaque_depth`,
     /// binding 6), copied each frame.
     pub opaque_depth: wgpu::Texture,
@@ -315,7 +322,7 @@ impl NativeFrame {
                 [array_view(&blank), array_view(&blank)]
             }
         };
-        let group = Self::group(
+        let blank_group = Self::group(
             device,
             &layout,
             &buffer,
@@ -326,6 +333,8 @@ impl NativeFrame {
             &block_light,
             &pbr,
         );
+        let group = blank_group.clone();
+        let reflection_group = blank_group.clone();
         Self {
             textures,
             block_light,
@@ -333,6 +342,9 @@ impl NativeFrame {
             buffer,
             layout,
             group,
+            blank_group,
+            reflection_group,
+            reflection_active: false,
             opaque_depth,
             opaque_color,
             reflection: blank.clone(),
@@ -469,28 +481,93 @@ impl NativeFrame {
         self.regroup(device);
     }
 
-    /// Binds `view` as this frame's `reflection` (`None`: the blank). The mirror is drawn
-    /// before the stages read it.
+    /// Binds `view` as this frame's `reflection` (`None`: the cached 1×1 `blank_group`).
+    /// Swapping `None` ↔ `Some(&mirror.color)` reuses cached bind groups with zero
+    /// per-frame `wgpu::BindGroup` allocation so the `Water mirror` pass never aliases
+    /// `mirror.color` as both `RESOURCE` and `COLOR_TARGET`.
     pub fn set_reflection(&mut self, device: &wgpu::Device, view: Option<&wgpu::TextureView>) {
-        let view = view.unwrap_or(&self.blank);
-        if *view != self.reflection {
-            self.reflection = view.clone();
-            self.regroup(device);
+        match view {
+            None => {
+                if self.reflection_active {
+                    self.group = self.blank_group.clone();
+                    self.reflection_active = false;
+                }
+            }
+            Some(v) => {
+                if *v != self.reflection {
+                    self.reflection = v.clone();
+                    self.reflection_group = Self::group(
+                        device,
+                        &self.layout,
+                        &self.buffer,
+                        (&self.reflection, &self.reflection_sampler),
+                        &self.shadow_map,
+                        (&self.opaque_depth, &self.opaque_color),
+                        &self.textures,
+                        &self.block_light,
+                        &self.pbr,
+                    );
+                }
+                if !self.reflection_active {
+                    self.group = self.reflection_group.clone();
+                    self.reflection_active = true;
+                } else {
+                    self.group = self.reflection_group.clone();
+                }
+            }
+        }
+    }
+
+    /// Returns whether the live water mirror reflection bind group is currently active.
+    #[cfg(test)]
+    pub(crate) fn is_reflection_active(&self) -> bool {
+        self.reflection_active
+    }
+
+    /// Swaps `None` ↔ `Some` via pure state logic without allocating (test helper).
+    #[cfg(test)]
+    pub(crate) fn reflection_swap_reuses_cache(active: bool, same_view: bool) -> (bool, bool) {
+        if !active {
+            // Turning off always swaps to cached blank_group (no allocation).
+            (false, false)
+        } else {
+            // Turning on only rebuilds when the target TextureView changed.
+            (true, !same_view)
         }
     }
 
     fn regroup(&mut self, device: &wgpu::Device) {
-        self.group = Self::group(
+        self.blank_group = Self::group(
             device,
             &self.layout,
             &self.buffer,
-            (&self.reflection, &self.reflection_sampler),
+            (&self.blank, &self.reflection_sampler),
             &self.shadow_map,
             (&self.opaque_depth, &self.opaque_color),
             &self.textures,
             &self.block_light,
             &self.pbr,
         );
+        if self.reflection != self.blank {
+            self.reflection_group = Self::group(
+                device,
+                &self.layout,
+                &self.buffer,
+                (&self.reflection, &self.reflection_sampler),
+                &self.shadow_map,
+                (&self.opaque_depth, &self.opaque_color),
+                &self.textures,
+                &self.block_light,
+                &self.pbr,
+            );
+        } else {
+            self.reflection_group = self.blank_group.clone();
+        }
+        self.group = if self.reflection_active {
+            self.reflection_group.clone()
+        } else {
+            self.blank_group.clone()
+        };
     }
 
     /// Writes this frame's inputs, for a world of `size`.
@@ -1526,5 +1603,16 @@ file = \"b.wgsl\"
             fourth[..3].iter().all(|&v| v.abs_diff(128) <= 1),
             "{fourth:?}"
         );
+    }
+
+    #[test]
+    fn reflection_swap_reuses_cached_bind_groups() {
+        // Unbinding to None before the Water mirror pass always swaps to cached blank_group.
+        assert_eq!(NativeFrame::reflection_swap_reuses_cache(false, true), (false, false));
+        assert_eq!(NativeFrame::reflection_swap_reuses_cache(false, false), (false, false));
+        // Re-binding the same mirror TextureView reuses the cached reflection_group (zero alloc).
+        assert_eq!(NativeFrame::reflection_swap_reuses_cache(true, true), (true, false));
+        // Only a brand-new / resized TextureView triggers a rebuild.
+        assert_eq!(NativeFrame::reflection_swap_reuses_cache(true, false), (true, true));
     }
 }

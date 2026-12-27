@@ -351,7 +351,7 @@ public final class FreedomFloatingMenu {
     private FrameLayout panelScrim;
     private LinearLayout panelCard;
     private LinearLayout contentContainer;
-    private TextView tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, mapToggleBtn, masterHudBtn;
+    private TextView tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn, mapToggleBtn, masterHudBtn;
     private TextView headerStatusView;
     private TextView footerStatusView;
     private TextView footerMicBtn;
@@ -1660,16 +1660,18 @@ public final class FreedomFloatingMenu {
         navBar.setPadding(dp(3), dp(3), dp(3), dp(3));
         navBar.setBackground(FreedomGlassKit.segmentContainerBg(activity));
 
-        tabPlayBtn = makeTabButton("Home", 0);
+        tabPlayBtn = makeTabButton("Play", 0);
         tabShopBtn = makeTabButton("Shop", 1);
         tabVoiceBtn = makeTabButton("Voice", 2);
         tabSkinsBtn = makeTabButton("Map", 3);
-        tabGfxBtn = makeTabButton("Settings", 4);
-        navBar.addView(tabPlayBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        navBar.addView(tabShopBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        navBar.addView(tabVoiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        navBar.addView(tabSkinsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        navBar.addView(tabGfxBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        tabGfxBtn = makeTabButton("Gfx", 4);
+        tabCtrlBtn = makeTabButton("Controls", 5);
+        navBar.addView(tabPlayBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        navBar.addView(tabShopBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        navBar.addView(tabVoiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
+        navBar.addView(tabSkinsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
+        navBar.addView(tabGfxBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+        navBar.addView(tabCtrlBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         navWrap.addView(navBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panelCard.addView(navWrap, new LinearLayout.LayoutParams(
@@ -1763,7 +1765,7 @@ public final class FreedomFloatingMenu {
     }
 
     private void styleTabs() {
-        TextView[] arr = {tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn};
+        TextView[] arr = {tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn};
         for (int i = 0; i < arr.length; i++) {
             if (arr[i] == null) continue;
             boolean sel = (i == activeTab);
@@ -1777,7 +1779,7 @@ public final class FreedomFloatingMenu {
 
     public void openTabDirectly(int idx) {
         closeMiniDock();
-        activeTab = Math.max(0, Math.min(4, idx));
+        activeTab = Math.max(0, Math.min(5, idx));
         lastTabRenderSig = "";
         styleTabs();
         if (!panelOpen) openPanelAnimated();
@@ -1838,11 +1840,11 @@ public final class FreedomFloatingMenu {
             dock.addView(makeDockIconBtn(StarkHudKit.Icon.TPA, StarkHudKit.COL_GOLD_BRIGHT, new View.OnClickListener() {
                 @Override public void onClick(View v) { openTabDirectly(0); }
             }), fullLp(3));
-            // 4. Controller Preset Quick-Switch (10 presets)
+            // 4. Controller Preset Quick-Switch (opens unified Controller tab directly)
             dock.addView(makeDockIconBtn(StarkHudKit.Icon.CONTROLS, StarkHudKit.COL_GOLD, new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     closeMiniDock();
-                    FreedomControlsManager.showManagerModal(activity, callbacks.getControlsCallbacks());
+                    openTabDirectly(5);
                 }
             }), fullLp(3));
             // 5. Open Full 5-Tab Command Hub
@@ -2073,6 +2075,8 @@ public final class FreedomFloatingMenu {
             return sb.toString();
         } else if (tab == 3) {
             return "3:" + FreedomSkinsTab.getSelectedSkinId(activity) + ":" + FreedomSkinsTab.getSelectedModel(activity) + ":" + nameplateHudEnabled + ":" + (mapOverlay != null && mapOverlay.isVisible());
+        } else if (tab == 5) {
+            return "5:" + FreedomControlsManager.getActivePresetId(activity) + ":" + FreedomControlsManager.getUiStateSignature(activity);
         }
         return "4:" + activePreset + ":" + autoFpsTunerEnabled + ":" + perfBoostEnabled + ":" + perfBoostFlags + ":" + visualPolishFlags + ":" + fpsEnabled;
     }
@@ -2167,24 +2171,31 @@ public final class FreedomFloatingMenu {
                         }
                     }), weightLp(1f));
             contentContainer.addView(toolRow, fullLp(6));
-            FreedomControlsManager.renderCompactCard(activity, contentContainer, callbacks.getControlsCallbacks(), new Runnable() {
-                @Override public void run() {
-                    lastTabRenderSig = "";
-                    refreshActiveTab(lastState);
-                }
-            }, new Runnable() {
-                @Override public void run() {
-                    closePanelImmediate();
-                }
-            });
         } else if (activeTab == 1) {
             renderShopAndTradeHub();
         } else if (activeTab == 2) {
             renderVoiceAndTeamHub(safeSt);
         } else if (activeTab == 3) {
             renderMapAndSkinsHub();
-        } else {
+        } else if (activeTab == 4) {
             renderGraphicsTab();
+        } else {
+            contentContainer.removeAllViews();
+            FreedomControlsManager.renderUnifiedControllerTab(
+                    activity,
+                    contentContainer,
+                    callbacks.getControlsCallbacks(),
+                    new Runnable() {
+                        @Override public void run() {
+                            lastTabRenderSig = "";
+                            refreshActiveTab(lastState);
+                        }
+                    },
+                    new Runnable() {
+                        @Override public void run() {
+                            closePanelImmediate();
+                        }
+                    });
         }
     }
 

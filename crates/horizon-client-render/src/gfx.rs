@@ -8186,6 +8186,12 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             pass.set_bind_group(0, &self.group, &[]);
             sky.draw(&mut pass, &native.frame);
         }
+        // Unbind any prior frame's `mirror.color` before opening the `Water mirror` pass
+        // (zero-allocation swap to cached `blank_group`) so `sky.draw()` can never alias
+        // `mirror.color` as both `RESOURCE` and `COLOR_TARGET` on Vulkan/Mali.
+        if let Some(native) = &mut self.native {
+            native.frame.set_reflection(&self.device, None);
+        }
         // The water mirror, for one of Horizon's own packs that reads it: the world as a
         // camera mirrored about the water plane sees it, into a half-resolution target the
         // material stage samples as `reflection`.

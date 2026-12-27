@@ -874,8 +874,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 if (!isFinishing() && !isDestroyed()) {
-                    org.freedomsmp.client.FreedomControlsManager.showManagerModal(
-                            HorizonActivity.this, controlsCallbacks);
+                    if (freedomMenu != null) {
+                        freedomMenu.openTabDirectly(5);
+                    } else {
+                        org.freedomsmp.client.FreedomControlsManager.showManagerModal(
+                                HorizonActivity.this, controlsCallbacks);
+                    }
                 }
             }
         });

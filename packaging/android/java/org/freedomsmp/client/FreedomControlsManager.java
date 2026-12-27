@@ -61,8 +61,10 @@ public final class FreedomControlsManager {
         new PresetDef(9, "Elytra", "Elytra & Parkour", "Firework Boost (Use), free-look, snap Jump, sprint-lock", "TRAVEL"),
         new PresetDef(10, "Old Default", "Old Default (Classic)", "Exact original classic MCPE look & D-Pad layout", "CLASSIC"),
         new PresetDef(11, "Anik PE", "Playz Anik PE", "Friend's PE Claw/PvP: W/A/S/D, Hotbar 1-9, Eat/Ely/Rocket/Spear/Mace", "CUSTOM"),
+        new PresetDef(12, "Dual Hotbar", "Dual-Side Hotbar Pro", "Left joystick + 3 hotbar up, Right 3 hotbar + Mid Place, 1-click Switch+Attack", "PRO"),
     };
     public static final int REQ_IMPORT_LAYOUT = 4402;
+    private static int activeCtrlSubTab = 0; // 0=Presets, 1=Hotbar Actions, 2=Gamepad & Input
 
     public interface Callbacks {
         void onApplyPreset(int presetId);
@@ -97,6 +99,17 @@ public final class FreedomControlsManager {
             def.put("sensitivity_pct", 100);
             def.put("toggle_sneak", presetId == 7); // Safe-crouch default ON for Speed Builder
             def.put("split_touch", presetId != 1 && presetId != 2 && presetId != 8 && presetId != 10);
+            def.put("dual_hotbar_mode", 0); // 0=Switcher (default), 1=Real Hotbar
+            def.put("dual_show_badges", true);
+            def.put("dual_show_full_bottom", false);
+            def.put("auto_jump", presetId == 8);
+            def.put("dynamic_joystick", presetId != 2 && presetId != 10 && presetId != 11);
+            def.put("snap_to_grid", false);
+            org.json.JSONArray acts = new org.json.JSONArray();
+            for (int i = 0; i < 9; i++) {
+                acts.put(presetId == 12 ? 1 : 0); // Preset #13 defaults to 1-click Switch + Attack
+            }
+            def.put("hotbar_tap_actions", acts);
             def.put("positions", new JSONObject());
         } catch (Throwable ignored) {}
         return def;
@@ -139,9 +152,430 @@ public final class FreedomControlsManager {
         return next;
     }
 
+    public static String getUiStateSignature(Context ctx) {
+        int id = getActivePresetId(ctx);
+        JSONObject cfg = loadPresetConfig(ctx, id);
+        return id + ":" + activeCtrlSubTab + ":" + cfg.optInt("dual_hotbar_mode", 0)
+                + ":" + cfg.optBoolean("dual_show_badges", true)
+                + ":" + cfg.optBoolean("dual_show_full_bottom", false)
+                + ":" + cfg.optString("hotbar_tap_actions", "");
+    }
+
+    public static int getHotbarTapAction(JSONObject cfg, int slotIdx) {
+        if (slotIdx < 0 || slotIdx > 8) return 0;
+        org.json.JSONArray arr = cfg.optJSONArray("hotbar_tap_actions");
+        if (arr != null && slotIdx < arr.length()) {
+            return Math.max(0, Math.min(2, arr.optInt(slotIdx, 0)));
+        }
+        return 0;
+    }
+
+    public static void setHotbarTapAction(JSONObject cfg, int slotIdx, int action) {
+        if (slotIdx < 0 || slotIdx > 8) return;
+        try {
+            org.json.JSONArray arr = cfg.optJSONArray("hotbar_tap_actions");
+            if (arr == null) {
+                arr = new org.json.JSONArray();
+                for (int i = 0; i < 9; i++) arr.put(0);
+            }
+            while (arr.length() < 9) arr.put(0);
+            arr.put(slotIdx, Math.max(0, Math.min(2, action)));
+            cfg.put("hotbar_tap_actions", arr);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void setAllHotbarTapActions(JSONObject cfg, int action) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            int clamped = Math.max(0, Math.min(2, action));
+            for (int i = 0; i < 9; i++) arr.put(clamped);
+            cfg.put("hotbar_tap_actions", arr);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void saveAndPush(Context ctx, int presetId, JSONObject cfg, Callbacks cb) {
+        savePresetConfig(ctx, presetId, cfg);
+        if (cb != null) cb.onApplyConfigJson(cfg.toString());
+    }
+
     /**
-     * Renders the compact 10-preset selector card embedded inside Tab 1 (Play & TPA)
-     * and the standalone Controller Manager modal.
+     * Brand-new unified Controller section inside the Floating Command Hub (v2.3.3).
+     * 3 clean sub-tabs: Touch Presets (13) | Hotbar Actions | Gamepad / BT & Input.
+     */
+    public static void renderUnifiedControllerTab(
+            final Activity activity,
+            final LinearLayout container,
+            final Callbacks cb,
+            final Runnable onChanged,
+            final Runnable onBeforeOpenEditor) {
+        container.removeAllViews();
+        final int activeId = getActivePresetId(activity);
+        final JSONObject cfg = loadPresetConfig(activity, activeId);
+
+        LinearLayout subSeg = FreedomGlassKit.makeSegmentedBar(
+                activity,
+                new String[]{"Touch Presets (13)", "Hotbar Actions", "Gamepad & Input"},
+                activeCtrlSubTab,
+                new FreedomGlassKit.SegmentCallback() {
+                    @Override public void onSelect(int index) {
+                        activeCtrlSubTab = index;
+                        renderUnifiedControllerTab(activity, container, cb, onChanged, onBeforeOpenEditor);
+                    }
+                });
+        container.addView(subSeg);
+
+        final Runnable refreshSelf = () ->
+                renderUnifiedControllerTab(activity, container, cb, onChanged, onBeforeOpenEditor);
+
+        if (activeCtrlSubTab == 0) {
+            // Inline toggles for Active Preset #13 (Dual-Side Hotbar Pro)
+            if (activeId == 12) {
+                LinearLayout proCard = FreedomGlassKit.makeCard(activity, true);
+                TextView pLbl = new TextView(activity);
+                pLbl.setText("Dual-Side Hotbar Pro — Quick Controls");
+                pLbl.setTextColor(FreedomGlassKit.GOLD_BRIGHT);
+                pLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+                pLbl.setTypeface(Typeface.DEFAULT_BOLD);
+                proCard.addView(pLbl);
+
+                int dMode = cfg.optInt("dual_hotbar_mode", 0);
+                LinearLayout modeRow = FreedomGlassKit.makeSegmentedBar(
+                        activity,
+                        new String[]{"Switcher Mode", "Real Hotbar (Icons)"},
+                        dMode == 1 ? 1 : 0,
+                        idx -> {
+                            try { cfg.put("dual_hotbar_mode", idx); } catch (Throwable ignored) {}
+                            saveAndPush(activity, activeId, cfg, cb);
+                            FreedomGlassKit.showToast(activity,
+                                    idx == 1 ? "Real Hotbar: Live Items" : "Switcher Mode",
+                                    FreedomGlassKit.ICE);
+                            refreshSelf.run();
+                        });
+                LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mLp.topMargin = FreedomGlassKit.dp(activity, 6);
+                proCard.addView(modeRow, mLp);
+
+                int firstAct = getHotbarTapAction(cfg, 0);
+                LinearLayout actRow = FreedomGlassKit.makeSegmentedBar(
+                        activity,
+                        new String[]{"Switch Only", "Switch + Attack", "Switch + Use"},
+                        firstAct,
+                        idx -> {
+                            setAllHotbarTapActions(cfg, idx);
+                            saveAndPush(activity, activeId, cfg, cb);
+                            String[] names = {"Switch Only", "1-Click Switch + Attack", "1-Click Switch + Use"};
+                            FreedomGlassKit.showToast(activity, names[idx], FreedomGlassKit.EMERALD);
+                            refreshSelf.run();
+                        });
+                LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                aLp.topMargin = FreedomGlassKit.dp(activity, 5);
+                proCard.addView(actRow, aLp);
+
+                LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pcLp.topMargin = FreedomGlassKit.dp(activity, 7);
+                container.addView(proCard, pcLp);
+            }
+
+            // Compact 2-column preset grid for ALL 13 presets (0..12)
+            for (int i = 0; i < PRESETS.length; i += 2) {
+                LinearLayout row = new LinearLayout(activity);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.topMargin = FreedomGlassKit.dp(activity, 6);
+                for (int col = 0; col < 2; col++) {
+                    int idx = i + col;
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    if (col == 0) clp.rightMargin = FreedomGlassKit.dp(activity, 6);
+                    if (idx < PRESETS.length) {
+                        final PresetDef pd = PRESETS[idx];
+                        final boolean sel = pd.id == activeId;
+                        LinearLayout card = FreedomGlassKit.makeCard(activity, sel);
+                        TextView nm = new TextView(activity);
+                        nm.setText((pd.id + 1) + ". " + pd.name + (sel ? "  ✓" : ""));
+                        nm.setTextColor(sel ? FreedomGlassKit.GOLD_BRIGHT : FreedomGlassKit.TEXT);
+                        nm.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+                        nm.setTypeface(Typeface.DEFAULT_BOLD);
+                        nm.setSingleLine(true);
+                        TextView ds = new TextView(activity);
+                        ds.setText(pd.desc);
+                        ds.setTextColor(FreedomGlassKit.TEXT_SEC);
+                        ds.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f);
+                        ds.setMaxLines(2);
+                        card.addView(nm);
+                        card.addView(ds);
+                        card.setOnClickListener(v -> {
+                            applyPreset(activity, pd.id, cb);
+                            FreedomGlassKit.showToast(activity, "Active: " + pd.name, FreedomGlassKit.GOLD);
+                            refreshSelf.run();
+                        });
+                        row.addView(card, clp);
+                    } else {
+                        row.addView(new android.view.View(activity), clp);
+                    }
+                }
+                container.addView(row, rlp);
+            }
+
+            // Bottom action bar: Edit All Buttons (Drag) | Import .JSON/.ZIP | Reset Preset
+            LinearLayout foot = new LinearLayout(activity);
+            foot.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            flp.topMargin = FreedomGlassKit.dp(activity, 9);
+            Button editBtn = FreedomGlassKit.makeButton(activity, "Edit All Buttons (Drag)", FreedomGlassKit.ICE, v -> {
+                if (onBeforeOpenEditor != null) onBeforeOpenEditor.run();
+                FreedomControlsEditorOverlay.show(activity, getActivePresetId(activity), cb, onChanged);
+            });
+            Button impBtn = FreedomGlassKit.makeButton(activity, "Import .JSON/.ZIP", FreedomGlassKit.GOLD, v ->
+                    launchLayoutImportPicker(activity));
+            Button rstBtn = FreedomGlassKit.makeButton(activity, "Reset", FreedomGlassKit.CORAL, v -> {
+                int cur = getActivePresetId(activity);
+                resetPresetConfig(activity, cur, cb);
+                FreedomGlassKit.showToast(activity, "Reset: " + PRESETS[cur].name, FreedomGlassKit.GOLD);
+                refreshSelf.run();
+            });
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.35f);
+            lp1.rightMargin = FreedomGlassKit.dp(activity, 5);
+            LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+            lp2.rightMargin = FreedomGlassKit.dp(activity, 5);
+            foot.addView(editBtn, lp1);
+            foot.addView(impBtn, lp2);
+            foot.addView(rstBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.7f));
+            container.addView(foot, flp);
+
+        } else if (activeCtrlSubTab == 1) {
+            // Sub-Tab 2: Hotbar Actions (Global + Per-Slot Overrides + Dual Mode Options)
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "GLOBAL HOTBAR TAP DEFAULT (ALL 9 SLOTS)"));
+            int gAct = getHotbarTapAction(cfg, 0);
+            container.addView(FreedomGlassKit.makeSegmentedBar(
+                    activity,
+                    new String[]{"Switch Only", "Switch + Attack", "Switch + Use"},
+                    gAct,
+                    idx -> {
+                        setAllHotbarTapActions(cfg, idx);
+                        saveAndPush(activity, activeId, cfg, cb);
+                        refreshSelf.run();
+                    }));
+
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "DUAL-SIDE HOTBAR DISPLAY"));
+            LinearLayout optRow = new LinearLayout(activity);
+            optRow.setOrientation(LinearLayout.HORIZONTAL);
+            int dMode = cfg.optInt("dual_hotbar_mode", 0);
+            boolean showBadges = cfg.optBoolean("dual_show_badges", true);
+            boolean showFullBottom = cfg.optBoolean("dual_show_full_bottom", false);
+            Button modeBtn = FreedomGlassKit.makeSmallButton(
+                    activity, dMode == 1 ? "Mode: Real Hotbar" : "Mode: Switcher",
+                    dMode == 1 ? FreedomGlassKit.ICE : 0,
+                    v -> {
+                        try { cfg.put("dual_hotbar_mode", dMode == 1 ? 0 : 1); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                        refreshSelf.run();
+                    });
+            Button badgeBtn = FreedomGlassKit.makeSmallButton(
+                    activity, showBadges ? "Badges: ON" : "Badges: OFF",
+                    showBadges ? FreedomGlassKit.EMERALD : 0,
+                    v -> {
+                        try { cfg.put("dual_show_badges", !showBadges); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                        refreshSelf.run();
+                    });
+            Button fullBtn = FreedomGlassKit.makeSmallButton(
+                    activity, showFullBottom ? "Bottom 1-9: ON" : "Bottom: 7-9",
+                    showFullBottom ? FreedomGlassKit.GOLD : 0,
+                    v -> {
+                        try { cfg.put("dual_show_full_bottom", !showFullBottom); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                        refreshSelf.run();
+                    });
+            LinearLayout.LayoutParams oLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            oLp.rightMargin = FreedomGlassKit.dp(activity, 5);
+            optRow.addView(modeBtn, oLp);
+            optRow.addView(badgeBtn, oLp);
+            optRow.addView(fullBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            container.addView(optRow);
+
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "PER-SLOT OVERRIDES (SLOTS 1–9)"));
+            for (int s = 0; s < 9; s++) {
+                final int slot = s;
+                final int curAct = getHotbarTapAction(cfg, slot);
+                LinearLayout sRow = new LinearLayout(activity);
+                sRow.setOrientation(LinearLayout.HORIZONTAL);
+                sRow.setGravity(Gravity.CENTER_VERTICAL);
+                sRow.setPadding(FreedomGlassKit.dp(activity, 10), FreedomGlassKit.dp(activity, 5),
+                        FreedomGlassKit.dp(activity, 8), FreedomGlassKit.dp(activity, 5));
+                sRow.setBackground(FreedomGlassKit.cardBg(activity, false));
+                TextView sl = new TextView(activity);
+                sl.setText("Slot " + (slot + 1) + (slot < 3 ? "  (Left)" : (slot < 6 ? "  (Right)" : "  (Bottom)")));
+                sl.setTextColor(FreedomGlassKit.TEXT);
+                sl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+                sl.setTypeface(Typeface.DEFAULT_BOLD);
+                sRow.addView(sl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                String[] labels = {"Switch", "ATK", "USE"};
+                int[] cols = {FreedomGlassKit.GOLD, FreedomGlassKit.CORAL, FreedomGlassKit.ICE};
+                for (int a = 0; a < 3; a++) {
+                    final int actIdx = a;
+                    boolean sel = curAct == a;
+                    Button ab = FreedomGlassKit.makeSmallButton(activity, labels[a], sel ? cols[a] : 0, v -> {
+                        setHotbarTapAction(cfg, slot, actIdx);
+                        saveAndPush(activity, activeId, cfg, cb);
+                        refreshSelf.run();
+                    });
+                    LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    if (a < 2) abLp.rightMargin = FreedomGlassKit.dp(activity, 4);
+                    sRow.addView(ab, abLp);
+                }
+                LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                srLp.topMargin = FreedomGlassKit.dp(activity, 4);
+                container.addView(sRow, srLp);
+            }
+
+        } else {
+            // Sub-Tab 3: Gamepad / BT & All Input Settings
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "TOUCH & CAMERA TUNING"));
+            addSliderCard(activity, container, "Global Button Size", "%", 50, 150,
+                    cfg.optInt("size_pct", 100), FreedomGlassKit.GOLD, val -> {
+                        try { cfg.put("size_pct", val); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                    });
+            addSliderCard(activity, container, "Global Button Opacity", "%", 20, 100,
+                    cfg.optInt("opacity_pct", 72), FreedomGlassKit.ICE, val -> {
+                        try { cfg.put("opacity_pct", val); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                    });
+            addSliderCard(activity, container, "Camera Sensitivity", "%", 25, 250,
+                    cfg.optInt("sensitivity_pct", 100), FreedomGlassKit.EMERALD, val -> {
+                        try { cfg.put("sensitivity_pct", val); } catch (Throwable ignored) {}
+                        saveAndPush(activity, activeId, cfg, cb);
+                    });
+
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "MOVEMENT & AIM TOGGLES"));
+            LinearLayout tRow1 = new LinearLayout(activity);
+            tRow1.setOrientation(LinearLayout.HORIZONTAL);
+            boolean togSneak = cfg.optBoolean("toggle_sneak", false);
+            boolean autoJump = cfg.optBoolean("auto_jump", false);
+            boolean splitTouch = cfg.optBoolean("split_touch", true);
+            boolean dynJoy = cfg.optBoolean("dynamic_joystick", true);
+
+            tRow1.addView(makeToggleChip(activity, "Toggle Sneak", togSneak, v -> {
+                try { cfg.put("toggle_sneak", !togSneak); } catch (Throwable ignored) {}
+                saveAndPush(activity, activeId, cfg, cb);
+                refreshSelf.run();
+            }), chipLp(activity, true));
+            tRow1.addView(makeToggleChip(activity, "Auto-Jump", autoJump, v -> {
+                try { cfg.put("auto_jump", !autoJump); } catch (Throwable ignored) {}
+                saveAndPush(activity, activeId, cfg, cb);
+                refreshSelf.run();
+            }), chipLp(activity, false));
+            container.addView(tRow1);
+
+            LinearLayout tRow2 = new LinearLayout(activity);
+            tRow2.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams t2Lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            t2Lp.topMargin = FreedomGlassKit.dp(activity, 5);
+            tRow2.addView(makeToggleChip(activity, splitTouch ? "Aim: Crosshair" : "Aim: Tap", splitTouch, v -> {
+                try { cfg.put("split_touch", !splitTouch); } catch (Throwable ignored) {}
+                saveAndPush(activity, activeId, cfg, cb);
+                refreshSelf.run();
+            }), chipLp(activity, true));
+            tRow2.addView(makeToggleChip(activity, dynJoy ? "Joystick: Follow" : "Joystick: Fixed", dynJoy, v -> {
+                try { cfg.put("dynamic_joystick", !dynJoy); } catch (Throwable ignored) {}
+                saveAndPush(activity, activeId, cfg, cb);
+                refreshSelf.run();
+            }), chipLp(activity, false));
+            container.addView(tRow2, t2Lp);
+
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "PHYSICAL BLUETOOTH / USB GAMEPAD"));
+            SharedPreferences sp = prefs(activity);
+            addSliderCard(activity, container, "Gamepad Stick Deadzone", "%", 5, 35,
+                    sp.getInt("gamepad_deadzone_pct", 15), FreedomGlassKit.GOLD, val ->
+                            sp.edit().putInt("gamepad_deadzone_pct", val).apply());
+            addSliderCard(activity, container, "Gamepad Look Sensitivity", "%", 25, 250,
+                    sp.getInt("gamepad_sens_pct", 100), FreedomGlassKit.ICE, val ->
+                            sp.edit().putInt("gamepad_sens_pct", val).apply());
+
+            container.addView(FreedomGlassKit.makeSectionLabel(activity, "CUSTOM LAYOUT IMPORT (POJAV / ZALITH)"));
+            LinearLayout impCard = FreedomGlassKit.makeCard(activity, false);
+            TextView impInfo = new TextView(activity);
+            impInfo.setText("Import any Pojav / Zalith .json or .zip control layout directly into Preset #12 without rebuilding.");
+            impInfo.setTextColor(FreedomGlassKit.TEXT_SEC);
+            impInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f);
+            impCard.addView(impInfo);
+            Button impBtn2 = FreedomGlassKit.makeButton(activity, "Import Layout (.json / .zip)", FreedomGlassKit.GOLD, v ->
+                    launchLayoutImportPicker(activity));
+            LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ibLp.topMargin = FreedomGlassKit.dp(activity, 6);
+            impCard.addView(impBtn2, ibLp);
+            container.addView(impCard);
+        }
+    }
+
+    private interface IntCb { void onVal(int val); }
+
+    private static void addSliderCard(
+            Activity activity, LinearLayout parent, String title, String unit,
+            int min, int max, int cur, int accent, final IntCb cb) {
+        LinearLayout card = FreedomGlassKit.makeCard(activity, false);
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        TextView tTv = new TextView(activity);
+        tTv.setText(title);
+        tTv.setTextColor(FreedomGlassKit.TEXT);
+        tTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+        tTv.setTypeface(Typeface.DEFAULT_BOLD);
+        final TextView vTv = new TextView(activity);
+        vTv.setText(cur + unit);
+        vTv.setTextColor(accent);
+        vTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+        vTv.setTypeface(Typeface.DEFAULT_BOLD);
+        hdr.addView(tTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(vTv);
+        card.addView(hdr);
+
+        android.widget.SeekBar sb = new android.widget.SeekBar(activity);
+        FreedomGlassKit.styleSeekBar(sb, accent);
+        sb.setMax(max - min);
+        sb.setProgress(Math.max(0, Math.min(max - min, cur - min)));
+        sb.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar s, int p, boolean fromUser) {
+                vTv.setText((min + p) + unit);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar s) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar s) {
+                if (cb != null) cb.onVal(min + s.getProgress());
+            }
+        });
+        card.addView(sb);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = FreedomGlassKit.dp(activity, 5);
+        parent.addView(card, cLp);
+    }
+
+    private static Button makeToggleChip(Activity activity, String label, boolean on, android.view.View.OnClickListener click) {
+        return FreedomGlassKit.makeSmallButton(
+                activity, label + (on ? " • ON" : " • OFF"),
+                on ? FreedomGlassKit.EMERALD : 0, click);
+    }
+
+    private static LinearLayout.LayoutParams chipLp(Activity activity, boolean addRight) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (addRight) lp.rightMargin = FreedomGlassKit.dp(activity, 6);
+        return lp;
+    }
+
+    /**
+     * Renders the compact preset selector card (kept for compatibility).
      */
     public static void renderCompactCard(
             final Activity activity,
@@ -244,7 +678,7 @@ public final class FreedomControlsManager {
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
-        title.setText("Controls  •  12 Presets");
+        title.setText("Controls  •  13 Presets");
         title.setTextColor(StarkHudKit.COL_GOLD_BRIGHT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         title.setTypeface(Typeface.DEFAULT_BOLD);

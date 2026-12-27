@@ -390,10 +390,23 @@ impl TouchControls {
         let Some(btn) = self.settings.custom_buttons.get(index) else {
             return false;
         };
-        let active = btn.active_tokens();
+        let mut active = btn.active_tokens();
         let Some(key) = active.first().cloned() else {
             return false;
         };
+        // 1-Click Direct Action (Switch + Attack / Switch + Use) for any hotbar button (1..=9).
+        if active.len() == 1
+            && let Some(slot_num) = key
+                .strip_prefix("action:key.hotbar.")
+                .and_then(|s| s.parse::<usize>().ok())
+            && (1..=9).contains(&slot_num)
+        {
+            match self.settings.hotbar_tap_actions[slot_num - 1] {
+                1 => active.push("action:key.attack".to_owned()),
+                2 => active.push("action:key.use".to_owned()),
+                _ => {}
+            }
+        }
         let placement = self.custom_placement(index);
         self.clicked = true;
         self.custom_swipe_btn.insert(id, index);
@@ -631,7 +644,54 @@ impl TouchControls {
                     true,
                 );
             } else {
-                draw_modern_custom_pill(b, a, rect, &button.label(), pressed, opacity);
+                let slot_opt = button
+                    .key
+                    .strip_prefix("action:key.hotbar.")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| (1..=9).contains(&n))
+                    .map(|n| n - 1);
+                let is_dual_real = self.settings.preset_id == "freedom_preset_12"
+                    && self.settings.dual_hotbar_mode == 1
+                    && slot_opt.is_some();
+                let is_selected = slot_opt.is_some_and(|s| s == self.selected_slot as usize);
+                // In Real Hotbar mode, keep label empty so the live item icon draws cleanly inside!
+                let label_txt = if is_dual_real { "" } else { &button.label() };
+                draw_modern_custom_pill(
+                    b,
+                    a,
+                    rect,
+                    label_txt,
+                    pressed,
+                    if is_selected { opacity.max(0.88) } else { opacity },
+                );
+                if is_selected {
+                    // Crisp cyan active-slot rim highlight.
+                    let [rx, ry, rw, rh] = rect;
+                    let rim = rgba(56, 189, 248, 240);
+                    let th = 1.8_f32;
+                    draw_seg(b, a, [rx + 3.0, ry + 1.0], [rx + rw - 3.0, ry + 1.0], th, rim);
+                    draw_seg(b, a, [rx + 3.0, ry + rh - 1.0], [rx + rw - 3.0, ry + rh - 1.0], th, rim);
+                    draw_seg(b, a, [rx + 1.0, ry + 3.0], [rx + 1.0, ry + rh - 3.0], th, rim);
+                    draw_seg(b, a, [rx + rw - 1.0, ry + 3.0], [rx + rw - 1.0, ry + rh - 3.0], th, rim);
+                }
+                if self.settings.dual_show_badges
+                    && let Some(s) = slot_opt
+                {
+                    let act = self.settings.hotbar_tap_actions[s];
+                    if act == 1 || act == 2 {
+                        let [rx, ry, rw, _rh] = rect;
+                        let badge = if act == 1 { "ATK" } else { "USE" };
+                        let bcol = if act == 1 {
+                            rgba(248, 113, 113, 245)
+                        } else {
+                            rgba(56, 189, 248, 245)
+                        };
+                        let bw = HudBatch::text_width(a, badge);
+                        let start = b.vertices.len();
+                        b.text(a, badge, rx + rw - bw - 2.0, ry + 1.0, bcol, false);
+                        b.scale_since(start, rx + rw - 2.0, ry + 1.0, 0.62, 0.62);
+                    }
+                }
             }
         }
     }
