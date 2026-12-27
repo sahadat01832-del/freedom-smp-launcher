@@ -14,6 +14,7 @@ use horizon_client::freedom_pc::{
     voice,
 };
 use horizon_client::ui_theme::{Face, Ui, color};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use winit::event::MouseButton;
 use winit::keyboard::Key;
@@ -204,14 +205,11 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         page: NavPage::Home,
         window: None,
         renderer: None,
-        gui: UiResources {
-            atlas: HudAtlas::build(&options.resources).unwrap_or_else(|_| HudAtlas::boot()),
-            panorama: Arc::new(horizon_client::gfx::panorama::Faces {
-                size: 1,
-                pixels: [0u8; 4].repeat(6),
-            }),
-            sounds: None,
-        },
+        gui_atlas: Some(HudAtlas::build(&options.resources).unwrap_or_else(|_| HudAtlas::boot())),
+        panorama: Arc::new(horizon_client::gfx::panorama::Faces {
+            size: 1,
+            pixels: [0u8; 4].repeat(6),
+        }),
         pointer: (0.0, 0.0),
         scroll: 0.0,
         hits: Vec::new(),
@@ -327,7 +325,8 @@ struct PcLauncherApp {
     page: NavPage,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    gui: UiResources,
+    gui_atlas: Option<HudAtlas>,
+    panorama: Arc<horizon_client::gfx::panorama::Faces>,
     pointer: (f64, f64),
     scroll: f32,
     hits: Vec<([f32; 4], ClickAct)>,
@@ -1277,9 +1276,12 @@ impl PcLauncherApp {
             self.pointer.0 as f32 / batch.scale,
             self.pointer.1 as f32 / batch.scale,
         );
-        let mut ui = Ui::new(&self.gui.atlas, &mut batch, cursor);
-        self.draw_ui(&mut ui);
-        ui.finish();
+        if let Some(atlas) = self.gui_atlas.take() {
+            let mut ui = Ui::new(&atlas, &mut batch, cursor);
+            self.draw_ui(&mut ui);
+            ui.finish();
+            self.gui_atlas = Some(atlas);
+        }
         let Some(renderer) = &mut self.renderer else {
             return;
         };
@@ -1331,8 +1333,8 @@ impl ApplicationHandler for PcLauncherApp {
             let r = loading_renderer(
                 w.clone(),
                 false,
-                Some(&self.gui.atlas),
-                Some(self.gui.panorama.as_ref()),
+                self.gui_atlas.as_ref(),
+                Some(self.panorama.as_ref()),
                 None,
                 self.cfg.graphics_api_enum(),
             )?;

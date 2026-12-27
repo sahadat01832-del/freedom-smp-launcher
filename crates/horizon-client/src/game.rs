@@ -22804,6 +22804,7 @@ impl Game<'_> {
             .as_ref()
             .is_some_and(|t| matches!(t.mode, horizon_client::title::Mode::Main));
         horizon_client::freedom_bridge::set_on_title_screen(on_main_title);
+        #[cfg(target_os = "android")]
         if let Some(ctrl_preset) = horizon_client::freedom_bridge::take_controller_preset() {
             self.pad.touch.settings.apply_freedom_preset(ctrl_preset);
             self.settings.touch = self.pad.touch.settings.clone();
@@ -22812,6 +22813,7 @@ impl Game<'_> {
             );
             log::info!("[FreedomControls] applied controller preset {ctrl_preset}");
         }
+        #[cfg(target_os = "android")]
         if let Some(ctrl_json) = horizon_client::freedom_bridge::take_controller_config() {
             self.pad.touch.settings.apply_freedom_config_json(&ctrl_json);
             self.settings.touch = self.pad.touch.settings.clone();
