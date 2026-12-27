@@ -1086,6 +1086,8 @@ impl Game<'_> {
         }
         horizon_client::freedom_bridge::push_playtime_leave();
         horizon_client::freedom_bridge::clear_active_server();
+        #[cfg(not(target_os = "android"))]
+        self.freedom_pc.on_server_leave();
         super::lan::forget_sync_data();
         self.gui.atlas.object_skins.clear();
         self.server_packs_disconnect();

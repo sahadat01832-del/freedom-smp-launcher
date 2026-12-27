@@ -225,6 +225,10 @@ mod native_panel_recipes;
 mod native_recipes;
 mod native_server;
 mod native_shaders;
+#[cfg(not(target_os = "android"))]
+mod freedom_pc_launcher;
+#[cfg(not(target_os = "android"))]
+mod freedom_pc_overlay;
 mod native_visuals;
 mod native_world_read;
 mod natural_spawning;
@@ -2677,6 +2681,8 @@ struct Game<'a> {
     panel: native_panel::Panel,
     /// Horizon's own shader pack, while one is picked (`game/native_shaders.rs`).
     native_shaders: native_shaders::NativeShaders,
+    #[cfg(not(target_os = "android"))]
+    freedom_pc: freedom_pc_overlay::FreedomPcState,
     /// The native lifecycle bookkeeping.
     native_lifecycle: native_lifecycle::NativeLifecycle,
     /// Native mods' messages waiting (`game/native_net.rs`).
@@ -8525,6 +8531,8 @@ impl Game<'_> {
         }
         #[cfg(target_os = "android")]
         crate::documents::draw(&mut batch, &self.gui.atlas);
+        #[cfg(not(target_os = "android"))]
+        self.draw_freedom_pc_overlay(&mut batch);
         batch
     }
     /// `native_screen_render_post` (`ScreenEvent.Render.Post`) for the open
@@ -15457,6 +15465,8 @@ impl Game<'_> {
             self.gather_dynamic_lights(camera, alpha);
         }
         self.apply_freedom_bridge_updates();
+        #[cfg(not(target_os = "android"))]
+        self.freedom_pc_tick();
         let pack_inputs = if title {
             Default::default()
         } else {
@@ -17148,6 +17158,8 @@ impl Game<'_> {
             }
             self.physical_keys.clear();
             self.physical_buttons.clear();
+            #[cfg(not(target_os = "android"))]
+            self.freedom_pc.voice.set_ptt_held(false);
         }
         if let WindowEvent::ModifiersChanged(m) = &event {
             self.modifiers = m.state();
@@ -17219,6 +17231,18 @@ impl Game<'_> {
         // in game, before the screen takes the key.
         if let WindowEvent::KeyboardInput { event, .. } = &event {
             self.narrator_hotkey(event);
+        }
+        #[cfg(not(target_os = "android"))]
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && let PhysicalKey::Code(key) = event.physical_key
+            && self.freedom_pc_key(
+                key,
+                event.state == ElementState::Pressed,
+                event.repeat,
+                &event.logical_key,
+            )
+        {
+            return;
         }
         if matches!(
             event,
@@ -17689,6 +17713,14 @@ impl Game<'_> {
                     }
                     if self.screen == Screen::Advancements {
                         self.advancements_scroll(scaled(raw_x) as f32, d);
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                WindowEvent::MouseInput { state, button, .. }
+                    if self.freedom_pc.overlay_open() =>
+                {
+                    if state == ElementState::Pressed && button == MouseButton::Left {
+                        self.freedom_pc_click();
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } if self.link_prompt.is_some() => {
@@ -18552,6 +18584,8 @@ impl Game<'_> {
         horizon_client::freedom_bridge::push_playtime_leave();
         #[cfg(target_os = "android")]
         crate::android::freedom_tick_callbacks();
+        #[cfg(not(target_os = "android"))]
+        self.freedom_pc.on_server_leave();
         self.pad_close_output();
         if let Err(e) = self.save_for_exit() {
             log::warn!("Horizon: failed to save the world on exit: {e}");
@@ -19073,6 +19107,8 @@ impl<'a> Game<'a> {
             recipe_tables: Default::default(),
             panel: Default::default(),
             native_shaders: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            freedom_pc: Default::default(),
             native_lifecycle: Default::default(),
             native_net: Default::default(),
             #[cfg(target_os = "android")]
@@ -21481,6 +21517,14 @@ pub fn run() -> Result<()> {
     }
     let started = Instant::now();
     horizon_client::spans::enable(options.spikes.is_some());
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut early_pc_settings =
+            Settings::load(&std::env::current_dir()?.join("options.txt"));
+        if !freedom_pc_launcher::maybe_show(&mut options, &mut early_pc_settings)? {
+            return Ok(());
+        }
+    }
     let vanilla_root = options.resources.clone();
     if let Some(error) = missing_resources(&vanilla_root) {
         // The game build started by hand (the release's zip), not by the

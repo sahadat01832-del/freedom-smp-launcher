@@ -7,7 +7,22 @@
 //! pipeline cache default off until their own tasks pass verification.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
+
+static PIPELINE_CACHE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
+
+/// Allows the desktop launcher Graphics page to toggle Vulkan pipeline caching live.
+pub fn set_pipeline_cache_override(enabled: bool) {
+    PIPELINE_CACHE_OVERRIDE.store(i8::from(enabled), Ordering::Release);
+}
+
+pub fn pipeline_cache_enabled() -> bool {
+    match PIPELINE_CACHE_OVERRIDE.load(Ordering::Acquire) {
+        0 => false,
+        1 => true,
+        _ => flags().pipeline_cache,
+    }
+}
 
 pub const FLAG_UI_ZERO_BLOCK: &str = "FREEDOM_UI_ZERO_BLOCK";
 pub const FLAG_TARGET_BUDGET_V2: &str = "FREEDOM_TARGET_BUDGET_V2";

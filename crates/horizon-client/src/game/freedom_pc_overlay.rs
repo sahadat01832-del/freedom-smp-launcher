@@ -1,0 +1,1413 @@
+//! Freedom SMP Native Rust In-Game Overlays for PC Edition (`#[cfg(not(target_os = "android"))]`).
+//!
+//! Full parity with Android v2.5.0:
+//! - `Freedom Hub` (`Right Shift` or `F8`, mouse cursor auto-unlocked while open):
+//!   Smart Shop (categories, live search, Balance, `Sell Hand`, qty popup `1x/16x/32x/64x/Max`),
+//!   Fair Trade, Pay, Teams, Skins Wardrobe, Voice controls, Quick Commands, & Admin Panel.
+//! - Per-server auto-isolation & Obsidian Lock Modal (`🔒`) with 1-tap plugin link copy.
+//! - Cross-server isolated 3D/Team Voice (`V` PTT/Open-Mic, `M` Mute).
+//! - Fullscreen 2D/2.5D World Map (`N`) + Waypoints + Privacy toggle + `XYZ` HUD & Minimap.
+
+use super::{Dim, Game, Screen};
+use horizon_client::freedom_bridge;
+use horizon_client::freedom_pc::{
+    self, FREEDOM_BRIDGE_URL, PcConfig,
+    net_api::{self, EconomyApiResult, OnlinePlayer, ShopCatalogItem},
+    session::{self, BridgeEvent, ServerSession, SessionMode},
+    skins::{self, FaceCache},
+    voice::{self, VoiceEngine},
+    world_map::WorldMapState,
+};
+use horizon_client::hud::HudBatch;
+use horizon_client::ui_theme::{Face, Ui, color};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+use winit::keyboard::{Key, KeyCode};
+
+const BG_BACKDROP: u32 = color::hex(0x05080F, 185);
+const BG_SHEET: u32 = color::hex(0x0E131D, 246);
+const BG_CARD: u32 = color::hex(0x161D2B, 255);
+const BG_CARD_SEL: u32 = color::hex(0x1F293D, 255);
+const BG_INPUT: u32 = color::hex(0x090D14, 255);
+const BG_BTN: u32 = color::hex(0x222C40, 255);
+const BORDER: u32 = color::hex(0x2A364F, 255);
+const ACCENT: u32 = color::hex(0xF59E0B, 255);
+const ON_ACCENT: u32 = color::hex(0x0B1120, 255);
+const EMERALD: u32 = color::hex(0x10B981, 255);
+const SKY: u32 = color::hex(0x38BDF8, 255);
+const CORAL: u32 = color::hex(0xEF4444, 255);
+const TEXT: u32 = color::hex(0xF8FAFC, 255);
+const TEXT_SEC: u32 = color::hex(0x94A3B8, 255);
+
+const SHOP_CATEGORIES: [&str; 8] = [
+    "All",
+    "Blocks",
+    "Ores",
+    "PvP & Gear",
+    "Food",
+    "Farming",
+    "Redstone",
+    "Nether & End",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HubTab {
+    Shop,
+    Trade,
+    Pay,
+    Teams,
+    Skins,
+    Voice,
+    Commands,
+    Admin,
+}
+
+impl HubTab {
+    fn label(self) -> &'static str {
+        match self {
+            HubTab::Shop => "Shop",
+            HubTab::Trade => "Trade",
+            HubTab::Pay => "Pay",
+            HubTab::Teams => "Teams",
+            HubTab::Skins => "Skins",
+            HubTab::Voice => "Voice",
+            HubTab::Commands => "Commands",
+            HubTab::Admin => "Admin",
+        }
+    }
+    fn feature_key(self) -> Option<&'static str> {
+        match self {
+            HubTab::Shop => Some("shop"),
+            HubTab::Trade => Some("fair_trade"),
+            HubTab::Pay => Some("pay"),
+            HubTab::Teams => Some("teams"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputBox {
+    None,
+    ShopSearch,
+    PayTarget,
+    PayAmount,
+    TradeBuyer,
+    TradePrice,
+    TeamInput,
+    WpName,
+    CmdArg,
+    AdminShopName,
+    AdminShopCat,
+    AdminShopBuy,
+    AdminShopSell,
+}
+
+#[derive(Clone, Debug)]
+struct ShopCard {
+    is_bridge: bool,
+    native_id: u16,
+    bridge_id: String,
+    key: String,
+    name: String,
+    category: String,
+    unit_buy: f64,
+    unit_sell: f64,
+    max_stack: u32,
+}
+
+#[derive(Clone, Debug)]
+struct LockModal {
+    feature: String,
+    owner_disabled: bool,
+}
+
+enum BgUpdate {
+    Catalog(Vec<ShopCatalogItem>),
+    Balance(i64),
+    Online(Vec<OnlinePlayer>),
+    ApiAction(EconomyApiResult),
+    SkinStatus(String),
+}
+
+#[derive(Clone, Debug)]
+enum HitAct {
+    CloseOverlay,
+    Tab(HubTab),
+    Focus(InputBox),
+    ShopCat(usize),
+    SellHand,
+    OpenQty(ShopCard),
+    CloseQty,
+    SetQty(u32),
+    StepQty(i32),
+    QtyBuy,
+    QtySell,
+    SendPay,
+    SelectTradeItem(String),
+    SendTrade,
+    TradeResp(String, String),
+    TeamJoin,
+    TeamLeave,
+    SelectSkin(String),
+    ToggleSkinModel,
+    ToggleMute,
+    ToggleOpenMic,
+    CycleMic,
+    SetVoiceMode(u8),
+    StepMicGain(i8),
+    StepNoiseGate(i8),
+    StepSpeakerVol(i8),
+    QuickCmd(String),
+    AdminReload,
+    AdminAddHand,
+    AdminToggle(&'static str, String, bool),
+    CloseLock,
+    CopyPluginLink,
+    ToggleMap3d,
+    MapZoom(f32),
+    ToggleMapPrivacy,
+    AddWaypoint,
+    DeleteWaypoint(u64),
+    TpWaypoint(i32, i32, i32),
+}
+
+pub(super) struct FreedomPcState {
+    pub home: PathBuf,
+    pub cfg: PcConfig,
+    pub session: ServerSession,
+    pub voice: VoiceEngine,
+    pub map: WorldMapState,
+    pub hub_open: bool,
+    pub map_open: bool,
+    tab: HubTab,
+    focus: InputBox,
+    lock: Option<LockModal>,
+    qty_card: Option<(ShopCard, u32)>,
+    shop_cat_idx: usize,
+    shop_search: String,
+    pay_target: String,
+    pay_amount: String,
+    trade_buyer: String,
+    trade_price: String,
+    trade_selected_key: String,
+    team_input: String,
+    wp_name: String,
+    cmd_arg: String,
+    admin_shop_name: String,
+    admin_shop_cat: String,
+    admin_shop_buy: String,
+    admin_shop_sell: String,
+    native_catalog: Vec<ShopCatalogItem>,
+    native_balance: i64,
+    native_online: Vec<OnlinePlayer>,
+    mic_devices: Vec<String>,
+    faces: FaceCache,
+    hits: Vec<([f32; 4], HitAct)>,
+    bg_rx: Receiver<BgUpdate>,
+    bg_tx: Sender<BgUpdate>,
+    last_refresh: Instant,
+    toast: Option<(String, u32, Instant)>,
+    active_addr: String,
+}
+
+impl Default for FreedomPcState {
+    fn default() -> Self {
+        let home = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cfg = PcConfig::load(&home);
+        let mut map = WorldMapState::new();
+        map.iso_3d = cfg.map_3d_mode;
+        map.load_waypoints(&home);
+        let mut voice = VoiceEngine::new();
+        voice.apply_settings(
+            cfg.voice_muted,
+            cfg.voice_open_mic,
+            cfg.voice_mic_gain,
+            cfg.voice_noise_gate,
+            cfg.voice_speaker_vol,
+            cfg.voice_range_mode,
+        );
+        let (bg_tx, bg_rx) = mpsc::channel();
+        Self {
+            home,
+            cfg,
+            session: ServerSession::default(),
+            voice,
+            map,
+            hub_open: false,
+            map_open: false,
+            tab: HubTab::Shop,
+            focus: InputBox::None,
+            lock: None,
+            qty_card: None,
+            shop_cat_idx: 0,
+            shop_search: String::new(),
+            pay_target: String::new(),
+            pay_amount: String::new(),
+            trade_buyer: String::new(),
+            trade_price: String::new(),
+            trade_selected_key: String::new(),
+            team_input: String::new(),
+            wp_name: String::new(),
+            cmd_arg: String::new(),
+            admin_shop_name: String::new(),
+            admin_shop_cat: "Blocks".to_owned(),
+            admin_shop_buy: "10".to_owned(),
+            admin_shop_sell: "4".to_owned(),
+            native_catalog: Vec::new(),
+            native_balance: 0,
+            native_online: Vec::new(),
+            mic_devices: Vec::new(),
+            faces: FaceCache::default(),
+            hits: Vec::new(),
+            bg_rx,
+            bg_tx,
+            last_refresh: Instant::now() - Duration::from_secs(60),
+            toast: None,
+            active_addr: String::new(),
+        }
+    }
+}
+
+impl FreedomPcState {
+    pub fn overlay_open(&self) -> bool {
+        self.hub_open || self.map_open
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, col: u32) {
+        self.toast = Some((msg.into(), col, Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn on_server_enter(&mut self, addr: &str, username: &str) {
+        if self.active_addr == addr && self.session.joined {
+            return;
+        }
+        self.voice.disconnect();
+        self.native_catalog.clear();
+        self.native_balance = 0;
+        self.native_online.clear();
+        self.lock = None;
+        self.qty_card = None;
+        self.active_addr = addr.to_owned();
+        self.session.enter_server(addr, addr);
+        self.map.switch_server(&self.home, &self.session.server_id);
+        if self.session.mode != SessionMode::FreedomSmp {
+            self.voice.connect_external(
+                &self.cfg.voice_host,
+                self.cfg.voice_port,
+                &self.session.server_id,
+                username,
+                &self.cfg.mic_device,
+            );
+        } else {
+            self.spawn_native_refresh(username);
+        }
+        freedom_bridge::set_freedom_minimap_active(self.cfg.show_corner_minimap || self.map_open);
+    }
+
+    pub fn on_server_leave(&mut self) {
+        self.voice.disconnect();
+        self.session.leave_server();
+        self.active_addr.clear();
+        self.native_catalog.clear();
+        self.native_balance = 0;
+        self.native_online.clear();
+        self.lock = None;
+        self.qty_card = None;
+        self.hub_open = false;
+        self.map_open = false;
+        freedom_bridge::set_freedom_minimap_active(false);
+    }
+
+    fn spawn_native_refresh(&mut self, username: &str) {
+        let host = self.cfg.security_udp_host.clone();
+        let port = self.cfg.security_udp_port;
+        let user = username.to_owned();
+        let tx = self.bg_tx.clone();
+        self.last_refresh = Instant::now();
+        let _ = std::thread::Builder::new()
+            .name("freedom-pc-eco-sync".into())
+            .spawn(move || {
+                let cat = net_api::fetch_shop_catalog(&host, port);
+                if !cat.is_empty() {
+                    let _ = tx.send(BgUpdate::Catalog(cat));
+                }
+                if let Some(bal) = net_api::fetch_balance(&host, port, &user) {
+                    let _ = tx.send(BgUpdate::Balance(bal));
+                }
+                let online = net_api::fetch_online_players(&host, port);
+                if !online.is_empty() {
+                    let _ = tx.send(BgUpdate::Online(online));
+                }
+            });
+    }
+
+    fn spawn_api_post(&self, path: &'static str, body: Value, username: &str) {
+        let host = self.cfg.security_udp_host.clone();
+        let port = self.cfg.security_udp_port;
+        let user = username.to_owned();
+        let tx = self.bg_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("freedom-pc-eco-tx".into())
+            .spawn(move || {
+                let res = net_api::economy_post(&host, port, path, body, &user);
+                let _ = tx.send(BgUpdate::ApiAction(res));
+            });
+    }
+
+    fn current_shop_cards(&self) -> Vec<ShopCard> {
+        let cat_filter = SHOP_CATEGORIES[self.shop_cat_idx];
+        let q = self.shop_search.trim().to_ascii_lowercase();
+        let raw: Vec<ShopCard> = if self.session.mode == SessionMode::BridgePlugin {
+            self.session
+                .shop_items
+                .iter()
+                .map(|it| ShopCard {
+                    is_bridge: true,
+                    native_id: 0,
+                    bridge_id: it.id.clone(),
+                    key: it.key.clone(),
+                    name: it.name.clone(),
+                    category: it.category.clone(),
+                    unit_buy: it.buy,
+                    unit_sell: it.sell,
+                    max_stack: it.max_stack,
+                })
+                .collect()
+        } else {
+            self.native_catalog
+                .iter()
+                .map(|it| ShopCard {
+                    is_bridge: false,
+                    native_id: it.id,
+                    bridge_id: String::new(),
+                    key: it.item_key.clone(),
+                    name: it.name.clone(),
+                    category: it.category.clone(),
+                    unit_buy: it.unit_buy as f64,
+                    unit_sell: it.unit_sell as f64,
+                    max_stack: 64,
+                })
+                .collect()
+        };
+        raw.into_iter()
+            .filter(|c| {
+                let cat_ok = cat_filter == "All"
+                    || c.category.to_ascii_lowercase().contains(&cat_filter.to_ascii_lowercase().replace(" & ", " ").split_whitespace().next().unwrap_or(""));
+                let q_ok = q.is_empty()
+                    || c.name.to_ascii_lowercase().contains(&q)
+                    || c.key.to_ascii_lowercase().contains(&q);
+                cat_ok && q_ok
+            })
+            .collect()
+    }
+}
+
+impl Game<'_> {
+    pub(super) fn freedom_pc_tick(&mut self) {
+        if let Some(r) = &self.remote {
+            let addr = r.session.address.clone();
+            let user = r.profile_name.clone();
+            if r.joined && !addr.is_empty() {
+                self.freedom_pc.on_server_enter(&addr, &user);
+            }
+        } else if !self.freedom_pc.active_addr.is_empty() {
+            self.freedom_pc.on_server_leave();
+        }
+
+        // Poll `freedom:bridge` plugin messages.
+        for ev in self.freedom_pc.session.poll_incoming() {
+            match ev {
+                BridgeEvent::Handshake => {
+                    let sid = self.freedom_pc.session.server_id.clone();
+                    let name = self.freedom_pc.session.server_name.clone();
+                    self.freedom_pc.map.switch_server(&self.freedom_pc.home, &sid);
+                    self.freedom_pc.show_toast(
+                        format!("FreedomBridge unlocked: {name}"),
+                        EMERALD,
+                    );
+                    if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                        let user = self.options.player_name();
+                        self.freedom_pc.voice.connect_external(
+                            &self.freedom_pc.cfg.voice_host,
+                            self.freedom_pc.cfg.voice_port,
+                            &sid,
+                            &user,
+                            &self.freedom_pc.cfg.mic_device,
+                        );
+                    }
+                }
+                BridgeEvent::Result { ok, message, .. } => {
+                    self.freedom_pc.show_toast(message, if ok { EMERALD } else { CORAL });
+                }
+                BridgeEvent::MapPrivacy { show_location, message } => {
+                    self.freedom_pc.cfg.map_show_location = show_location;
+                    self.freedom_pc.show_toast(message, SKY);
+                }
+                _ => {}
+            }
+        }
+
+        // Drain async background updates.
+        while let Ok(up) = self.freedom_pc.bg_rx.try_recv() {
+            match up {
+                BgUpdate::Catalog(cat) => self.freedom_pc.native_catalog = cat,
+                BgUpdate::Balance(bal) => self.freedom_pc.native_balance = bal,
+                BgUpdate::Online(list) => self.freedom_pc.native_online = list,
+                BgUpdate::ApiAction(res) => {
+                    if let Some(bal) = res.balance {
+                        self.freedom_pc.native_balance = bal;
+                    }
+                    self.freedom_pc.show_toast(
+                        if res.message.is_empty() {
+                            if res.ok { "Done!".to_owned() } else { "Request failed".to_owned() }
+                        } else {
+                            res.message
+                        },
+                        if res.ok { EMERALD } else { CORAL },
+                    );
+                }
+                BgUpdate::SkinStatus(msg) => self.freedom_pc.show_toast(msg, EMERALD),
+            }
+        }
+
+        // Handle auto-pairing from `freedomsmp:voice_auth` plugin channel or chat.
+        if let Some(auth) = freedom_bridge::take_voice_auth() {
+            let user = if auth.username.is_empty() {
+                self.options.player_name()
+            } else {
+                auth.username
+            };
+            self.freedom_pc.voice.connect_freedom_paired(
+                &auth.host,
+                auth.port,
+                &auth.code,
+                &user,
+                &self.freedom_pc.cfg.mic_device,
+            );
+            self.freedom_pc.show_toast("Voice pairing connected!", EMERALD);
+        }
+
+        // Periodic position update for 3D voice & live map snapshot.
+        let want_map = (self.freedom_pc.cfg.show_corner_minimap || self.freedom_pc.map_open)
+            && self.title.is_none()
+            && self.player.is_some();
+        freedom_bridge::set_freedom_minimap_active(want_map);
+        if want_map {
+            self.freedom_pc.map.poll_snapshot();
+        }
+        if let Some(p) = &self.player {
+            let dim_code = match self.dim {
+                Dim::Overworld => 0,
+                Dim::Nether => 1,
+                Dim::End => 2,
+            };
+            self.freedom_pc
+                .voice
+                .tick_position(dim_code, p.position.x, p.position.y, p.position.z);
+        }
+        // Refresh native economy periodically while Hub is open.
+        if self.freedom_pc.hub_open
+            && self.freedom_pc.session.mode == SessionMode::FreedomSmp
+            && self.freedom_pc.last_refresh.elapsed() >= Duration::from_secs(15)
+        {
+            let user = self.options.player_name();
+            self.freedom_pc.spawn_native_refresh(&user);
+        }
+    }
+
+    /// Handles PC Freedom hotkeys (`Right Shift`, `F8`, `N`, `V`, `M`, `Esc`) and text entry.
+    /// Returns `true` if the event was consumed by an overlay or hotkey.
+    pub(super) fn freedom_pc_key(&mut self, key: KeyCode, pressed: bool, repeat: bool, logical: &Key) -> bool {
+        if self.title.is_some() {
+            return false;
+        }
+        // Hold-to-talk key `V` release must always fire even outside press path.
+        if key == KeyCode::KeyV && !self.freedom_pc.cfg.voice_open_mic && self.screen == Screen::Playing && !self.freedom_pc.overlay_open() {
+            self.freedom_pc.voice.set_ptt_held(pressed);
+            return pressed;
+        }
+        if !pressed {
+            return false;
+        }
+        // Typing inside an overlay text box captures keys.
+        if self.freedom_pc.overlay_open() && self.freedom_pc.focus != InputBox::None {
+            if key == KeyCode::Escape {
+                self.freedom_pc.focus = InputBox::None;
+                return true;
+            }
+            if let Some(target) = active_input_mut(&mut self.freedom_pc) {
+                if key == KeyCode::Backspace {
+                    target.pop();
+                } else if key == KeyCode::Enter {
+                    self.freedom_pc.focus = InputBox::None;
+                } else if let Key::Character(ch) = logical {
+                    for c in ch.chars().filter(|c| !c.is_control()) {
+                        if target.len() < 48 {
+                            target.push(c);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        if repeat {
+            return self.freedom_pc.overlay_open();
+        }
+        match key {
+            KeyCode::ShiftRight | KeyCode::F8 if self.screen == Screen::Playing => {
+                self.freedom_pc.hub_open = !self.freedom_pc.hub_open;
+                self.freedom_pc.map_open = false;
+                self.freedom_pc.focus = InputBox::None;
+                self.freedom_pc.lock = None;
+                self.freedom_pc.qty_card = None;
+                self.capture(!self.freedom_pc.overlay_open());
+                if self.freedom_pc.hub_open {
+                    if self.freedom_pc.session.mode == SessionMode::FreedomSmp {
+                        let user = self.options.player_name();
+                        self.freedom_pc.spawn_native_refresh(&user);
+                    } else if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                        session::request_badges_players();
+                        session::send_trade_inbox();
+                    }
+                }
+                return true;
+            }
+            KeyCode::KeyN if self.screen == Screen::Playing && !self.freedom_pc.hub_open => {
+                self.freedom_pc.map_open = !self.freedom_pc.map_open;
+                self.freedom_pc.focus = InputBox::None;
+                self.capture(!self.freedom_pc.overlay_open());
+                if self.freedom_pc.map_open && self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::request_map_players();
+                }
+                return true;
+            }
+            KeyCode::KeyM if self.screen == Screen::Playing && !self.freedom_pc.overlay_open() => {
+                self.freedom_pc.cfg.voice_muted = !self.freedom_pc.cfg.voice_muted;
+                self.freedom_pc.voice.apply_settings(
+                    self.freedom_pc.cfg.voice_muted,
+                    self.freedom_pc.cfg.voice_open_mic,
+                    self.freedom_pc.cfg.voice_mic_gain,
+                    self.freedom_pc.cfg.voice_noise_gate,
+                    self.freedom_pc.cfg.voice_speaker_vol,
+                    self.freedom_pc.cfg.voice_range_mode,
+                );
+                let msg = if self.freedom_pc.cfg.voice_muted { "Voice Muted" } else { "Voice Unmuted" };
+                self.freedom_pc.show_toast(msg, if self.freedom_pc.cfg.voice_muted { CORAL } else { EMERALD });
+                return true;
+            }
+            KeyCode::Escape if self.freedom_pc.overlay_open() => {
+                if self.freedom_pc.lock.take().is_some() || self.freedom_pc.qty_card.take().is_some() {
+                    return true;
+                }
+                self.freedom_pc.hub_open = false;
+                self.freedom_pc.map_open = false;
+                self.freedom_pc.focus = InputBox::None;
+                self.capture(true);
+                return true;
+            }
+            _ => self.freedom_pc.overlay_open(),
+        }
+    }
+
+    pub(super) fn freedom_pc_click(&mut self) -> bool {
+        if !self.freedom_pc.overlay_open() {
+            return false;
+        }
+        let cursor = self.cursor;
+        let hit = self
+            .freedom_pc
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| hit_rect(cursor, *r))
+            .map(|(_, a)| a.clone());
+        if let Some(act) = hit {
+            self.freedom_pc_action(act);
+        } else {
+            self.freedom_pc.focus = InputBox::None;
+        }
+        true
+    }
+
+    fn freedom_pc_action(&mut self, act: HitAct) {
+        let username = self.options.player_name();
+        match act {
+            HitAct::CloseOverlay => {
+                self.freedom_pc.hub_open = false;
+                self.freedom_pc.map_open = false;
+                self.freedom_pc.focus = InputBox::None;
+                self.freedom_pc.lock = None;
+                self.freedom_pc.qty_card = None;
+                self.capture(true);
+            }
+            HitAct::Tab(t) => {
+                if t == HubTab::Admin && !self.freedom_pc.session.has_admin_access() {
+                    self.freedom_pc.lock = Some(LockModal {
+                        feature: "In-Game Admin Panel".to_owned(),
+                        owner_disabled: false,
+                    });
+                    return;
+                }
+                if let Some(fk) = t.feature_key()
+                    && !self.freedom_pc.session.is_feature_unlocked(fk)
+                {
+                    self.freedom_pc.lock = Some(LockModal {
+                        feature: t.label().to_owned(),
+                        owner_disabled: self.freedom_pc.session.owner_disabled_feature(fk),
+                    });
+                    return;
+                }
+                self.freedom_pc.tab = t;
+                self.freedom_pc.focus = InputBox::None;
+                self.freedom_pc.qty_card = None;
+            }
+            HitAct::Focus(b) => self.freedom_pc.focus = b,
+            HitAct::ShopCat(i) => self.freedom_pc.shop_cat_idx = i.min(SHOP_CATEGORIES.len() - 1),
+            HitAct::SellHand => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_sell_hand();
+                } else {
+                    self.freedom_pc.spawn_api_post("/api/economy/sell-hand", json!({}), &username);
+                }
+            }
+            HitAct::OpenQty(card) => self.freedom_pc.qty_card = Some((card, 1)),
+            HitAct::CloseQty => self.freedom_pc.qty_card = None,
+            HitAct::SetQty(q) => {
+                if let Some((card, qty)) = &mut self.freedom_pc.qty_card {
+                    *qty = q.clamp(1, card.max_stack.max(64));
+                }
+            }
+            HitAct::StepQty(d) => {
+                if let Some((card, qty)) = &mut self.freedom_pc.qty_card {
+                    let next = (*qty as i32 + d).clamp(1, card.max_stack.max(64) as i32);
+                    *qty = next as u32;
+                }
+            }
+            HitAct::QtyBuy => {
+                if let Some((card, qty)) = self.freedom_pc.qty_card.clone() {
+                    if card.is_bridge {
+                        session::send_shop_buy(&card.bridge_id, qty);
+                    } else {
+                        self.freedom_pc.spawn_api_post(
+                            "/api/economy/buy",
+                            json!({ "item_id": card.native_id, "qty": qty }),
+                            &username,
+                        );
+                    }
+                    self.freedom_pc.qty_card = None;
+                }
+            }
+            HitAct::QtySell => {
+                if let Some((card, qty)) = self.freedom_pc.qty_card.clone() {
+                    if card.is_bridge {
+                        session::send_shop_sell(&card.bridge_id, qty);
+                    } else {
+                        self.freedom_pc.spawn_api_post(
+                            "/api/economy/sell",
+                            json!({ "item_id": card.native_id, "qty": qty }),
+                            &username,
+                        );
+                    }
+                    self.freedom_pc.qty_card = None;
+                }
+            }
+            HitAct::SendPay => {
+                let amt = self.freedom_pc.pay_amount.trim().parse::<f64>().unwrap_or(0.0);
+                let to = self.freedom_pc.pay_target.trim().to_owned();
+                if !to.is_empty() && amt > 0.0 {
+                    if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                        session::send_pay(&to, amt);
+                    } else {
+                        self.freedom_pc.spawn_api_post(
+                            "/api/economy/pay",
+                            json!({ "to": to, "amount": amt.round() as i64 }),
+                            &username,
+                        );
+                    }
+                }
+            }
+            HitAct::SelectTradeItem(k) => self.freedom_pc.trade_selected_key = k,
+            HitAct::SendTrade => {
+                let buyer = self.freedom_pc.trade_buyer.trim().to_owned();
+                let key = self.freedom_pc.trade_selected_key.clone();
+                let price = self.freedom_pc.trade_price.trim().parse::<f64>().unwrap_or(0.0);
+                if !buyer.is_empty() && !key.is_empty() && price >= 0.0 {
+                    if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                        session::send_trade_send(&buyer, &key, 1, price);
+                    } else {
+                        self.freedom_pc.spawn_api_post(
+                            "/api/economy/trade/send",
+                            json!({ "buyer": buyer, "item_key": key, "qty": 1, "price": price.round() as i64 }),
+                            &username,
+                        );
+                    }
+                }
+            }
+            HitAct::TradeResp(id, action) => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_trade_respond(&id, &action);
+                } else {
+                    self.freedom_pc.spawn_api_post(
+                        "/api/economy/trade/respond",
+                        json!({ "trade_id": id, "action": action }),
+                        &username,
+                    );
+                }
+            }
+            HitAct::TeamJoin => {
+                let t = self.freedom_pc.team_input.trim().to_owned();
+                if !t.is_empty() {
+                    if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                        session::send_team_join(&t);
+                    }
+                    self.freedom_pc.cfg.voice_team_name = t.clone();
+                    self.freedom_pc.voice.set_team(self.freedom_pc.cfg.voice_team_mode, &t);
+                }
+            }
+            HitAct::TeamLeave => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_team_leave();
+                }
+                self.freedom_pc.cfg.voice_team_name.clear();
+                self.freedom_pc.voice.set_team(0, "");
+            }
+            HitAct::SelectSkin(id) => {
+                self.freedom_pc.cfg.skin_id = id.clone();
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                let model = self.freedom_pc.cfg.skin_model.clone();
+                if let Ok(bytes) = skins::apply_active_skin(&self.freedom_pc.home, &username, &id, &model) {
+                    let host = self.freedom_pc.cfg.security_udp_host.clone();
+                    let port = self.freedom_pc.cfg.security_udp_port;
+                    let tx = self.freedom_pc.bg_tx.clone();
+                    let _ = std::thread::spawn(move || {
+                        let ok = net_api::upload_skin_sync(&host, port, &username, &bytes, &model);
+                        let _ = tx.send(BgUpdate::SkinStatus(if ok {
+                            "Skin synced (Android + PC)!".to_owned()
+                        } else {
+                            "Skin applied locally!".to_owned()
+                        }));
+                    });
+                }
+            }
+            HitAct::ToggleSkinModel => {
+                self.freedom_pc.cfg.skin_model = if self.freedom_pc.cfg.skin_model == "slim" {
+                    "classic".to_owned()
+                } else {
+                    "slim".to_owned()
+                };
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleMute => {
+                self.freedom_pc.cfg.voice_muted = !self.freedom_pc.cfg.voice_muted;
+                self.sync_voice_settings();
+            }
+            HitAct::ToggleOpenMic => {
+                self.freedom_pc.cfg.voice_open_mic = !self.freedom_pc.cfg.voice_open_mic;
+                self.sync_voice_settings();
+            }
+            HitAct::CycleMic => {
+                if self.freedom_pc.mic_devices.is_empty() {
+                    self.freedom_pc.mic_devices = voice::list_input_devices();
+                }
+                if !self.freedom_pc.mic_devices.is_empty() {
+                    let cur = self
+                        .freedom_pc
+                        .mic_devices
+                        .iter()
+                        .position(|d| d == &self.freedom_pc.cfg.mic_device);
+                    let next = match cur {
+                        None => Some(self.freedom_pc.mic_devices[0].clone()),
+                        Some(i) if i + 1 < self.freedom_pc.mic_devices.len() => {
+                            Some(self.freedom_pc.mic_devices[i + 1].clone())
+                        }
+                        Some(_) => None,
+                    };
+                    self.freedom_pc.cfg.mic_device = next.unwrap_or_default();
+                    self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                }
+            }
+            HitAct::SetVoiceMode(m) => {
+                self.freedom_pc.cfg.voice_team_mode = m;
+                self.freedom_pc.voice.set_team(m, &self.freedom_pc.cfg.voice_team_name);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::StepMicGain(d) => {
+                self.freedom_pc.cfg.voice_mic_gain =
+                    (self.freedom_pc.cfg.voice_mic_gain + d as f32 * 0.1).clamp(0.0, 2.0);
+                self.sync_voice_settings();
+            }
+            HitAct::StepNoiseGate(d) => {
+                self.freedom_pc.cfg.voice_noise_gate =
+                    (self.freedom_pc.cfg.voice_noise_gate + d as f32 * 0.005).clamp(0.0, 0.25);
+                self.sync_voice_settings();
+            }
+            HitAct::StepSpeakerVol(d) => {
+                self.freedom_pc.cfg.voice_speaker_vol =
+                    (self.freedom_pc.cfg.voice_speaker_vol + d as f32 * 0.1).clamp(0.0, 2.0);
+                self.sync_voice_settings();
+            }
+            HitAct::QuickCmd(cmd) => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    let arg = self.freedom_pc.cmd_arg.trim();
+                    session::send_quick_cmd(&cmd, (!arg.is_empty()).then_some(arg));
+                } else if self.freedom_pc.session.mode == SessionMode::FreedomSmp {
+                    let arg = self.freedom_pc.cmd_arg.trim();
+                    let full = if arg.is_empty() { cmd } else { format!("{cmd} {arg}") };
+                    self.send_unattended_command(&full);
+                } else {
+                    self.freedom_pc.lock = Some(LockModal {
+                        feature: format!("Quick Command /{cmd}"),
+                        owner_disabled: false,
+                    });
+                }
+            }
+            HitAct::AdminReload => session::send_admin_reload(),
+            HitAct::AdminAddHand => {
+                let buy = self.freedom_pc.admin_shop_buy.parse::<f64>().unwrap_or(10.0);
+                let sell = self.freedom_pc.admin_shop_sell.parse::<f64>().unwrap_or(4.0);
+                session::send_admin_shop_add_hand(
+                    self.freedom_pc.admin_shop_name.trim(),
+                    self.freedom_pc.admin_shop_cat.trim(),
+                    buy,
+                    sell,
+                );
+            }
+            HitAct::AdminToggle(kind, key, val) => session::send_admin_toggle(kind, &key, val),
+            HitAct::CloseLock => self.freedom_pc.lock = None,
+            HitAct::CopyPluginLink => {
+                if freedom_pc::copy_to_clipboard(FREEDOM_BRIDGE_URL) {
+                    self.freedom_pc.show_toast("FreedomBridge download link copied!", EMERALD);
+                }
+                self.freedom_pc.lock = None;
+            }
+            HitAct::ToggleMap3d => {
+                self.freedom_pc.map.iso_3d = !self.freedom_pc.map.iso_3d;
+                self.freedom_pc.cfg.map_3d_mode = self.freedom_pc.map.iso_3d;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::MapZoom(delta) => {
+                self.freedom_pc.map.zoom = (self.freedom_pc.map.zoom + delta).clamp(0.75, 4.0);
+            }
+            HitAct::ToggleMapPrivacy => {
+                let next = !self.freedom_pc.cfg.map_show_location;
+                self.freedom_pc.cfg.map_show_location = next;
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_map_privacy(next);
+                }
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.freedom_pc.show_toast(
+                    if next { "My Location: ON" } else { "My Location: HIDDEN" },
+                    SKY,
+                );
+            }
+            HitAct::AddWaypoint => {
+                if let Some(p) = &self.player {
+                    let dim_code = match self.dim {
+                        Dim::Overworld => 0,
+                        Dim::Nether => 1,
+                        Dim::End => 2,
+                    };
+                    let nm = if self.freedom_pc.wp_name.trim().is_empty() {
+                        format!("WP {}", self.freedom_pc.map.waypoints.len() + 1)
+                    } else {
+                        self.freedom_pc.wp_name.trim().to_owned()
+                    };
+                    self.freedom_pc.map.add_waypoint(
+                        &self.freedom_pc.home,
+                        &nm,
+                        p.position.x.floor() as i32,
+                        p.position.y.floor() as i32,
+                        p.position.z.floor() as i32,
+                        dim_code,
+                    );
+                    self.freedom_pc.wp_name.clear();
+                    self.freedom_pc.show_toast(format!("Saved waypoint: {nm}"), EMERALD);
+                }
+            }
+            HitAct::DeleteWaypoint(id) => {
+                self.freedom_pc.map.delete_waypoint(&self.freedom_pc.home, id);
+            }
+            HitAct::TpWaypoint(x, y, z) => {
+                if self.remote.is_some() {
+                    self.send_unattended_command(&format!("tp @s {x} {y} {z}"));
+                }
+                self.freedom_pc.map_open = false;
+                self.capture(true);
+            }
+        }
+    }
+
+    fn sync_voice_settings(&mut self) {
+        self.freedom_pc.voice.apply_settings(
+            self.freedom_pc.cfg.voice_muted,
+            self.freedom_pc.cfg.voice_open_mic,
+            self.freedom_pc.cfg.voice_mic_gain,
+            self.freedom_pc.cfg.voice_noise_gate,
+            self.freedom_pc.cfg.voice_speaker_vol,
+            self.freedom_pc.cfg.voice_range_mode,
+        );
+        self.freedom_pc.cfg.save(&self.freedom_pc.home);
+    }
+
+    /// Draws the sleek always-on HUD pills (`XYZ`, facing, FPS, voice status, corner minimap)
+    /// plus `Freedom Hub` / Fullscreen Map / Lock modal when open.
+    pub(super) fn draw_freedom_pc_overlay(&mut self, batch: &mut HudBatch) {
+        if self.title.is_some() || self.player.is_none() {
+            return;
+        }
+        let cursor = self.cursor;
+        let atlas = &self.gui.atlas;
+        let fps = self.fps;
+        let yaw = self.yaw;
+        let pos = self.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]).unwrap_or([0.0; 3]);
+        let mut ui = Ui::new(atlas, batch, cursor);
+        self.freedom_pc.hits.clear();
+
+        // Top-left sleek XYZ + Facing + FPS pill + Voice indicator (when F1 HUD visible)
+        if !self.ui.hide_gui && self.freedom_pc.cfg.show_xyz_hud && !self.debug {
+            let facing = WorldMapState::facing_cardinal(yaw);
+            let txt = if self.freedom_pc.cfg.show_fps_pill {
+                format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS", pos[0], pos[1], pos[2], fps)
+            } else {
+                format!("XYZ {:.0} {:.0} {:.0} ({facing})", pos[0], pos[1], pos[2])
+            };
+            let pw = ui.measure(Face::Mono, 10.5, &txt) + 18.0;
+            ui.rounded(8.0, 8.0, pw, 22.0, 6.0, color::hex(0x0E131D, 210));
+            ui.border(8.0, 8.0, pw, 22.0, 6.0, BORDER);
+            ui.text(Face::Mono, 10.5, 17.0, 12.0, TEXT, &txt);
+
+            let vs = self.freedom_pc.voice.snapshot();
+            let v_col = if vs.muted { CORAL } else if vs.speaking { EMERALD } else if vs.connected { SKY } else { TEXT_SEC };
+            let v_lbl = if vs.muted { "MUTED (M)" } else if vs.speaking { "SPEAKING" } else if vs.open_mic { "OPEN MIC" } else { "PTT (V)" };
+            let vw = ui.measure(Face::Mono, 9.5, v_lbl) + 22.0;
+            ui.rounded(8.0, 34.0, vw, 19.0, 5.0, color::hex(0x0E131D, 200));
+            ui.rounded(14.0, 40.5, 6.0, 6.0, 3.0, v_col);
+            ui.text(Face::Mono, 9.5, 24.0, 37.5, TEXT_SEC, v_lbl);
+        }
+
+        // Crisp corner minimap (when open world + not fullscreen map)
+        if !self.ui.hide_gui
+            && self.freedom_pc.cfg.show_corner_minimap
+            && !self.freedom_pc.map_open
+            && !self.freedom_pc.hub_open
+        {
+            let ms = 96.0f32;
+            let mx = ui.w - ms - 10.0;
+            let my = 10.0;
+            self.freedom_pc.map.draw_map_surface(&mut ui, [mx, my, ms, ms], 4, false);
+            ui.border(mx, my, ms, ms, 8.0, BORDER);
+            ui.rounded(mx + ms * 0.5 - 2.5, my + ms * 0.5 - 2.5, 5.0, 5.0, 2.5, ACCENT);
+        }
+
+        // Fullscreen 2D/2.5D Map (`N`)
+        if self.freedom_pc.map_open {
+            draw_fullscreen_map(&mut ui, &mut self.freedom_pc, pos);
+        }
+
+        // Freedom Hub (`Right Shift` / `F8`)
+        if self.freedom_pc.hub_open {
+            draw_freedom_hub(&mut ui, &mut self.freedom_pc);
+        }
+
+        // Lock Modal (`🔒`)
+        if let Some(lock) = self.freedom_pc.lock.clone() {
+            draw_lock_modal(&mut ui, &mut self.freedom_pc, &lock);
+        }
+
+        // Quantity Sheet Popup
+        if let Some((card, qty)) = self.freedom_pc.qty_card.clone() {
+            draw_qty_popup(&mut ui, &mut self.freedom_pc, &card, qty);
+        }
+
+        // Toast
+        if let Some((msg, col, until)) = &self.freedom_pc.toast {
+            if Instant::now() < *until {
+                let tw = (ui.measure(Face::Medium, 11.0, msg) + 28.0).min(ui.w - 32.0);
+                let tx = (ui.w - tw) * 0.5;
+                ui.rounded(tx, ui.h - 48.0, tw, 28.0, 14.0, color::hex(0x0B1120, 240));
+                ui.border(tx, ui.h - 48.0, tw, 28.0, 14.0, *col);
+                let fit = ui.fit_text(Face::Medium, 11.0, msg, tw - 16.0);
+                ui.text_centered(Face::Medium, 11.0, ui.w * 0.5, ui.h - 40.5, TEXT, &fit);
+            } else {
+                self.freedom_pc.toast = None;
+            }
+        }
+        ui.finish();
+    }
+}
+
+fn active_input_mut(st: &mut FreedomPcState) -> Option<&mut String> {
+    match st.focus {
+        InputBox::None => None,
+        InputBox::ShopSearch => Some(&mut st.shop_search),
+        InputBox::PayTarget => Some(&mut st.pay_target),
+        InputBox::PayAmount => Some(&mut st.pay_amount),
+        InputBox::TradeBuyer => Some(&mut st.trade_buyer),
+        InputBox::TradePrice => Some(&mut st.trade_price),
+        InputBox::TeamInput => Some(&mut st.team_input),
+        InputBox::WpName => Some(&mut st.wp_name),
+        InputBox::CmdArg => Some(&mut st.cmd_arg),
+        InputBox::AdminShopName => Some(&mut st.admin_shop_name),
+        InputBox::AdminShopCat => Some(&mut st.admin_shop_cat),
+        InputBox::AdminShopBuy => Some(&mut st.admin_shop_buy),
+        InputBox::AdminShopSell => Some(&mut st.admin_shop_sell),
+    }
+}
+
+fn hit_rect((cx, cy): (f32, f32), [x, y, w, h]: [f32; 4]) -> bool {
+    cx >= x && cx < x + w && cy >= y && cy < y + h
+}
+
+fn draw_btn(ui: &mut Ui, st: &mut FreedomPcState, r: [f32; 4], label: &str, fill: u32, ink: u32, act: HitAct) {
+    ui.rounded(r[0], r[1], r[2], r[3], 6.0, fill);
+    let fit = ui.fit_text(Face::Medium, 10.5, label, r[2] - 8.0);
+    let tw = ui.measure(Face::Medium, 10.5, &fit);
+    ui.text(Face::Medium, 10.5, r[0] + (r[2] - tw) * 0.5, r[1] + (r[3] - 14.0) * 0.5, ink, &fit);
+    st.hits.push((r, act));
+}
+
+fn draw_input(ui: &mut Ui, st: &mut FreedomPcState, r: [f32; 4], val: &str, placeholder: &str, box_id: InputBox) {
+    let active = st.focus == box_id;
+    ui.rounded(r[0], r[1], r[2], r[3], 6.0, BG_INPUT);
+    ui.border(r[0], r[1], r[2], r[3], 6.0, if active { ACCENT } else { BORDER });
+    let shown = if val.is_empty() && !active {
+        placeholder.to_owned()
+    } else if active {
+        format!("{val}|")
+    } else {
+        val.to_owned()
+    };
+    let fit = ui.fit_text(Face::Regular, 10.5, &shown, r[2] - 12.0);
+    ui.text(
+        Face::Regular,
+        10.5,
+        r[0] + 7.0,
+        r[1] + (r[3] - 14.0) * 0.5,
+        if val.is_empty() && !active { TEXT_SEC } else { TEXT },
+        &fit,
+    );
+    st.hits.push((r, HitAct::Focus(box_id)));
+}
+
+fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
+    ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
+    let sw = (ui.w - 48.0).clamp(520.0, 860.0);
+    let sh = (ui.h - 48.0).clamp(340.0, 540.0);
+    let sx = (ui.w - sw) * 0.5;
+    let sy = (ui.h - sh) * 0.5;
+    ui.rounded(sx, sy, sw, sh, 14.0, BG_SHEET);
+    ui.border(sx, sy, sw, sh, 14.0, BORDER);
+
+    // Header
+    ui.text(Face::SemiBold, 14.5, sx + 18.0, sy + 12.0, TEXT, "FREEDOM HUB");
+    ui.text(Face::Mono, 10.0, sx + 132.0, sy + 15.0, EMERALD, st.session.mode_label());
+    let bal_str = if st.session.mode == SessionMode::BridgePlugin {
+        format!("{}{:.0}", st.session.economy_symbol, st.session.balance)
+    } else {
+        format!("{}c", st.native_balance)
+    };
+    ui.rounded(sx + sw - 180.0, sy + 10.0, 96.0, 24.0, 12.0, BG_CARD);
+    ui.text_centered(Face::Mono, 10.5, sx + sw - 132.0, sy + 15.0, ACCENT, &bal_str);
+    draw_btn(ui, st, [sx + sw - 74.0, sy + 10.0, 60.0, 24.0], "Close", BG_BTN, TEXT, HitAct::CloseOverlay);
+
+    // Tab bar
+    let mut tabs = vec![
+        HubTab::Shop, HubTab::Trade, HubTab::Pay, HubTab::Teams,
+        HubTab::Skins, HubTab::Voice, HubTab::Commands,
+    ];
+    if st.session.has_admin_access() {
+        tabs.push(HubTab::Admin);
+    }
+    let mut tx = sx + 14.0;
+    let ty = sy + 42.0;
+    for t in tabs {
+        let locked = t.feature_key().is_some_and(|fk| !st.session.is_feature_unlocked(fk));
+        let lbl = if locked { format!("🔒 {}", t.label()) } else { t.label().to_owned() };
+        let tw = (ui.measure(Face::Medium, 10.5, &lbl) + 20.0).max(58.0);
+        let active = st.tab == t;
+        draw_btn(
+            ui,
+            st,
+            [tx, ty, tw, 26.0],
+            &lbl,
+            if active { ACCENT } else { BG_CARD },
+            if active { ON_ACCENT } else if locked { TEXT_SEC } else { TEXT },
+            HitAct::Tab(t),
+        );
+        tx += tw + 6.0;
+    }
+
+    let cx = sx + 16.0;
+    let cy = ty + 38.0;
+    let cw = sw - 32.0;
+    let ch = sh - 92.0;
+
+    match st.tab {
+        HubTab::Shop => {
+            let search = st.shop_search.clone();
+            draw_input(ui, st, [cx, cy, cw - 122.0, 26.0], &search, "Search items...", InputBox::ShopSearch);
+            draw_btn(ui, st, [cx + cw - 112.0, cy, 112.0, 26.0], "Sell Hand", EMERALD, ON_ACCENT, HitAct::SellHand);
+
+            let mut catx = cx;
+            for (i, cat) in SHOP_CATEGORIES.iter().enumerate() {
+                let w = (ui.measure(Face::Medium, 9.5, cat) + 16.0).max(46.0);
+                if catx + w > cx + cw {
+                    break;
+                }
+                let sel = st.shop_cat_idx == i;
+                draw_btn(ui, st, [catx, cy + 32.0, w, 22.0], cat, if sel { SKY } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT_SEC }, HitAct::ShopCat(i));
+                catx += w + 5.0;
+            }
+
+            let cards = st.current_shop_cards();
+            if cards.is_empty() {
+                ui.text_centered(Face::Regular, 11.5, cx + cw * 0.5, cy + 120.0, TEXT_SEC, "No shop items loaded yet (connecting to server economy...)");
+            } else {
+                let cols = 4usize;
+                let card_w = (cw - 30.0) / cols as f32;
+                let mut gy = cy + 62.0;
+                for row in cards.chunks(cols) {
+                    if gy + 58.0 > cy + ch {
+                        break;
+                    }
+                    for (i, card) in row.iter().enumerate() {
+                        let rx = cx + i as f32 * (card_w + 10.0);
+                        ui.rounded(rx, gy, card_w, 54.0, 8.0, BG_CARD);
+                        ui.border(rx, gy, card_w, 54.0, 8.0, BORDER);
+                        let nm = ui.fit_text(Face::Medium, 10.5, &card.name, card_w - 14.0);
+                        ui.text(Face::Medium, 10.5, rx + 8.0, gy + 8.0, TEXT, &nm);
+                        let pr = format!("Buy {:.0} | Sell {:.0}", card.unit_buy, card.unit_sell);
+                        ui.text(Face::Mono, 9.0, rx + 8.0, gy + 28.0, ACCENT, &pr);
+                        st.hits.push(([rx, gy, card_w, 54.0], HitAct::OpenQty(card.clone())));
+                    }
+                    gy += 62.0;
+                }
+            }
+        }
+        HubTab::Trade => {
+            let buyer = st.trade_buyer.clone();
+            let price = st.trade_price.clone();
+            draw_input(ui, st, [cx, cy, 180.0, 26.0], &buyer, "Buyer username", InputBox::TradeBuyer);
+            draw_input(ui, st, [cx + 190.0, cy, 120.0, 26.0], &price, "Price", InputBox::TradePrice);
+            draw_btn(ui, st, [cx + 320.0, cy, 110.0, 26.0], "Send Trade", ACCENT, ON_ACCENT, HitAct::SendTrade);
+            let inv_raw = freedom_bridge::inventory_json();
+            let inv_arr = serde_json::from_str::<Value>(&inv_raw).ok();
+            let mut iy = cy + 38.0;
+            if let Some(Value::Array(items)) = inv_arr {
+                let mut col = 0usize;
+                for it in items.iter().take(16) {
+                    let key = it.get("key").and_then(Value::as_str).unwrap_or("");
+                    let name = it.get("name").and_then(Value::as_str).unwrap_or(key);
+                    let cnt = it.get("count").and_then(Value::as_u64).unwrap_or(0);
+                    if key.is_empty() || cnt == 0 {
+                        continue;
+                    }
+                    let bw = (cw - 30.0) / 4.0;
+                    let bx = cx + col as f32 * (bw + 10.0);
+                    let sel = st.trade_selected_key == key;
+                    draw_btn(ui, st, [bx, iy, bw, 28.0], &format!("{name} x{cnt}"), if sel { BG_CARD_SEL } else { BG_CARD }, if sel { ACCENT } else { TEXT }, HitAct::SelectTradeItem(key.to_owned()));
+                    col += 1;
+                    if col >= 4 {
+                        col = 0;
+                        iy += 34.0;
+                    }
+                }
+            }
+            for tr in st.session.incoming_trades.clone().iter().take(4) {
+                iy += 36.0;
+                if iy + 30.0 > cy + ch {
+                    break;
+                }
+                ui.rounded(cx, iy, cw, 28.0, 6.0, BG_CARD);
+                ui.text(Face::Regular, 10.0, cx + 10.0, iy + 7.0, TEXT, &format!("From {} • {:.0}", tr.seller, tr.price));
+                draw_btn(ui, st, [cx + cw - 134.0, iy + 3.0, 60.0, 22.0], "Accept", EMERALD, ON_ACCENT, HitAct::TradeResp(tr.id.clone(), "accept".to_owned()));
+                draw_btn(ui, st, [cx + cw - 68.0, iy + 3.0, 60.0, 22.0], "Deny", CORAL, TEXT, HitAct::TradeResp(tr.id.clone(), "deny".to_owned()));
+            }
+        }
+        HubTab::Pay => {
+            let to = st.pay_target.clone();
+            let amt = st.pay_amount.clone();
+            draw_input(ui, st, [cx, cy, 220.0, 28.0], &to, "Recipient username", InputBox::PayTarget);
+            draw_input(ui, st, [cx + 230.0, cy, 140.0, 28.0], &amt, "Amount", InputBox::PayAmount);
+            draw_btn(ui, st, [cx + 380.0, cy, 110.0, 28.0], "Send Pay", EMERALD, ON_ACCENT, HitAct::SendPay);
+        }
+        HubTab::Teams => {
+            let t = st.team_input.clone();
+            draw_input(ui, st, [cx, cy, 220.0, 28.0], &t, "Team name", InputBox::TeamInput);
+            draw_btn(ui, st, [cx + 230.0, cy, 100.0, 28.0], "Create / Join", ACCENT, ON_ACCENT, HitAct::TeamJoin);
+            draw_btn(ui, st, [cx + 340.0, cy, 90.0, 28.0], "Leave Team", CORAL, TEXT, HitAct::TeamLeave);
+            ui.text(Face::Medium, 11.0, cx, cy + 44.0, TEXT_SEC, &format!("Current Team: {}", if st.cfg.voice_team_name.is_empty() { "None" } else { &st.cfg.voice_team_name }));
+        }
+        HubTab::Skins => {
+            let model_lbl = if st.cfg.skin_model == "slim" { "Model: Slim" } else { "Model: Classic" };
+            draw_btn(ui, st, [cx, cy, 130.0, 26.0], model_lbl, BG_BTN, TEXT, HitAct::ToggleSkinModel);
+            let list = skins::list_skins(&st.home, "All");
+            let cols = 6usize;
+            let bw = (cw - (cols - 1) as f32 * 8.0) / cols as f32;
+            let mut ky = cy + 36.0;
+            for row in list.chunks(cols) {
+                if ky + 66.0 > cy + ch {
+                    break;
+                }
+                for (i, sk) in row.iter().enumerate() {
+                    let rx = cx + i as f32 * (bw + 8.0);
+                    let sel = st.cfg.skin_id == sk.id;
+                    ui.rounded(rx, ky, bw, 62.0, 7.0, if sel { BG_CARD_SEL } else { BG_CARD });
+                    ui.border(rx, ky, bw, 62.0, 7.0, if sel { ACCENT } else { BORDER });
+                    if let Some(head) = st.faces.get(&st.home, &sk.id) {
+                        skins::draw_head(ui, rx + (bw - 28.0) * 0.5, ky + 8.0, 28.0, &head);
+                    }
+                    let nm = ui.fit_text(Face::Medium, 9.0, &sk.label, bw - 8.0);
+                    ui.text_centered(Face::Medium, 9.0, rx + bw * 0.5, ky + 41.0, TEXT, &nm);
+                    st.hits.push(([rx, ky, bw, 62.0], HitAct::SelectSkin(sk.id.clone())));
+                }
+                ky += 70.0;
+            }
+        }
+        HubTab::Voice => {
+            let vs = st.voice.snapshot();
+            ui.text(Face::Mono, 11.0, cx, cy, if vs.connected { EMERALD } else { TEXT_SEC }, &vs.status_text);
+            draw_btn(ui, st, [cx, cy + 26.0, 120.0, 28.0], if vs.muted { "Unmute (M)" } else { "Mute (M)" }, if vs.muted { CORAL } else { BG_BTN }, TEXT, HitAct::ToggleMute);
+            draw_btn(ui, st, [cx + 130.0, cy + 26.0, 150.0, 28.0], if vs.open_mic { "Open-Mic ON" } else { "Push-to-Talk (V)" }, if vs.open_mic { EMERALD } else { BG_BTN }, if vs.open_mic { ON_ACCENT } else { TEXT }, HitAct::ToggleOpenMic);
+            draw_btn(ui, st, [cx + 290.0, cy + 26.0, 140.0, 28.0], "Switch Mic Device", BG_BTN, TEXT, HitAct::CycleMic);
+            for (i, lbl) in [(0, "Proximity 3D"), (1, "Team Only"), (2, "Hybrid")] {
+                let sel = st.cfg.voice_team_mode == i;
+                draw_btn(ui, st, [cx + i as f32 * 124.0, cy + 64.0, 116.0, 26.0], lbl, if sel { SKY } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetVoiceMode(i));
+            }
+            for (row, (lbl, act_m, act_p)) in [
+                (format!("Mic Gain: {:.0}%", st.cfg.voice_mic_gain * 100.0), HitAct::StepMicGain(-1), HitAct::StepMicGain(1)),
+                (format!("Noise Gate: {:.1}%", st.cfg.voice_noise_gate * 100.0), HitAct::StepNoiseGate(-1), HitAct::StepNoiseGate(1)),
+                (format!("Speaker Vol: {:.0}%", st.cfg.voice_speaker_vol * 100.0), HitAct::StepSpeakerVol(-1), HitAct::StepSpeakerVol(1)),
+            ].into_iter().enumerate() {
+                let ry = cy + 104.0 + row as f32 * 34.0;
+                ui.text(Face::Medium, 11.0, cx, ry + 6.0, TEXT, &lbl);
+                draw_btn(ui, st, [cx + 180.0, ry, 40.0, 24.0], "-", BG_BTN, TEXT, act_m);
+                draw_btn(ui, st, [cx + 228.0, ry, 40.0, 24.0], "+", BG_BTN, TEXT, act_p);
+            }
+        }
+        HubTab::Commands => {
+            let arg = st.cmd_arg.clone();
+            draw_input(ui, st, [cx, cy, 240.0, 28.0], &arg, "Optional player / warp name", InputBox::CmdArg);
+            let cmds = ["tpa", "home", "sethome", "spawn", "back", "warp"];
+            for (i, cmd) in cmds.iter().enumerate() {
+                let bx = cx + (i % 3) as f32 * 150.0;
+                let by = cy + 44.0 + (i / 3) as f32 * 40.0;
+                draw_btn(ui, st, [bx, by, 140.0, 32.0], &format!("/{cmd}"), BG_CARD, TEXT, HitAct::QuickCmd((*cmd).to_owned()));
+            }
+        }
+        HubTab::Admin => {
+            draw_btn(ui, st, [cx, cy, 140.0, 28.0], "↻ Reload Plugin", EMERALD, ON_ACCENT, HitAct::AdminReload);
+            let n = st.admin_shop_name.clone();
+            let c = st.admin_shop_cat.clone();
+            let b = st.admin_shop_buy.clone();
+            let s = st.admin_shop_sell.clone();
+            draw_input(ui, st, [cx, cy + 40.0, 180.0, 26.0], &n, "Item display name", InputBox::AdminShopName);
+            draw_input(ui, st, [cx + 190.0, cy + 40.0, 110.0, 26.0], &c, "Category", InputBox::AdminShopCat);
+            draw_input(ui, st, [cx + 310.0, cy + 40.0, 70.0, 26.0], &b, "Buy", InputBox::AdminShopBuy);
+            draw_input(ui, st, [cx + 390.0, cy + 40.0, 70.0, 26.0], &s, "Sell", InputBox::AdminShopSell);
+            draw_btn(ui, st, [cx + 470.0, cy + 40.0, 120.0, 26.0], "+ Add Held", SKY, ON_ACCENT, HitAct::AdminAddHand);
+            let mut ty_row = cy + 80.0;
+            for (i, feat) in session::ALL_FEATURES.iter().enumerate() {
+                let on = st.session.is_feature_unlocked(feat);
+                let bx = cx + (i % 4) as f32 * ((cw - 24.0) / 4.0 + 8.0);
+                let bw = (cw - 24.0) / 4.0;
+                draw_btn(ui, st, [bx, ty_row, bw, 24.0], &format!("{feat}: {}", if on { "ON" } else { "OFF" }), if on { EMERALD } else { BG_CARD }, if on { ON_ACCENT } else { TEXT_SEC }, HitAct::AdminToggle("feature", (*feat).to_owned(), !on));
+                if i % 4 == 3 {
+                    ty_row += 30.0;
+                }
+            }
+        }
+    }
+}
+
+fn draw_fullscreen_map(ui: &mut Ui, st: &mut FreedomPcState, pos: [f64; 3]) {
+    ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
+    let mx = 24.0;
+    let my = 24.0;
+    let mw = ui.w - 250.0;
+    let mh = ui.h - 48.0;
+    st.map.draw_map_surface(ui, [mx, my, mw, mh], 2, st.map.iso_3d);
+    ui.border(mx, my, mw, mh, 10.0, BORDER);
+    ui.rounded(mx + mw * 0.5 - 3.0, my + mh * 0.5 - 3.0, 6.0, 6.0, 3.0, ACCENT);
+
+    // Side Waypoints & Privacy panel
+    let px = mx + mw + 14.0;
+    let pw = 200.0;
+    ui.rounded(px, my, pw, mh, 10.0, BG_SHEET);
+    ui.border(px, my, pw, mh, 10.0, BORDER);
+    ui.text(Face::SemiBold, 13.0, px + 12.0, my + 12.0, TEXT, "World Map (N)");
+    ui.text(Face::Mono, 10.0, px + 12.0, my + 32.0, TEXT_SEC, &format!("{:.0}, {:.0}, {:.0}", pos[0], pos[1], pos[2]));
+    draw_btn(ui, st, [px + 12.0, my + 54.0, 84.0, 26.0], if st.map.iso_3d { "2.5D Iso" } else { "2D Flat" }, SKY, ON_ACCENT, HitAct::ToggleMap3d);
+    draw_btn(ui, st, [px + 102.0, my + 54.0, 40.0, 26.0], "-", BG_BTN, TEXT, HitAct::MapZoom(-0.25));
+    draw_btn(ui, st, [px + 148.0, my + 54.0, 40.0, 26.0], "+", BG_BTN, TEXT, HitAct::MapZoom(0.25));
+    let priv_lbl = if st.cfg.map_show_location { "My Location: ON" } else { "My Location: HIDDEN" };
+    draw_btn(ui, st, [px + 12.0, my + 88.0, pw - 24.0, 26.0], priv_lbl, if st.cfg.map_show_location { EMERALD } else { CORAL }, ON_ACCENT, HitAct::ToggleMapPrivacy);
+
+    let wp_n = st.wp_name.clone();
+    draw_input(ui, st, [px + 12.0, my + 124.0, pw - 68.0, 26.0], &wp_n, "Waypoint...", InputBox::WpName);
+    draw_btn(ui, st, [px + pw - 50.0, my + 124.0, 38.0, 26.0], "+", ACCENT, ON_ACCENT, HitAct::AddWaypoint);
+
+    let mut wy = my + 160.0;
+    for wp in st.map.waypoints.clone() {
+        if wy + 34.0 > my + mh - 42.0 {
+            break;
+        }
+        ui.rounded(px + 10.0, wy, pw - 20.0, 30.0, 6.0, BG_CARD);
+        let wp_lbl = ui.fit_text(Face::Medium, 10.0, &wp.name, 96.0);
+        ui.text(Face::Medium, 10.0, px + 18.0, wy + 8.0, TEXT, &wp_lbl);
+        draw_btn(ui, st, [px + pw - 74.0, wy + 4.0, 34.0, 22.0], "TP", BG_BTN, SKY, HitAct::TpWaypoint(wp.x, wp.y, wp.z));
+        draw_btn(ui, st, [px + pw - 36.0, wy + 4.0, 22.0, 22.0], "x", BG_BTN, CORAL, HitAct::DeleteWaypoint(wp.id));
+        wy += 35.0;
+    }
+    draw_btn(ui, st, [px + 12.0, my + mh - 36.0, pw - 24.0, 26.0], "Close Map (Esc)", BG_BTN, TEXT, HitAct::CloseOverlay);
+}
+
+fn draw_lock_modal(ui: &mut Ui, st: &mut FreedomPcState, lock: &LockModal) {
+    ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
+    let mw = 420.0;
+    let mh = 180.0;
+    let mx = (ui.w - mw) * 0.5;
+    let my = (ui.h - mh) * 0.5;
+    ui.rounded(mx, my, mw, mh, 14.0, BG_SHEET);
+    ui.border(mx, my, mw, mh, 14.0, BORDER);
+    ui.text(Face::SemiBold, 15.0, mx + 20.0, my + 16.0, TEXT, &format!("🔒 {}", lock.feature));
+    let body = if lock.owner_disabled {
+        "The server owner turned off this feature in FreedomBridge config.yml."
+    } else {
+        "Install FreedomBridge-v1.0.0.jar on this Paper/Spigot/Purpur server (zero extra ports) to unlock Shop, Trade, Pay, Live Map & Admin."
+    };
+    let line = ui.fit_text(Face::Regular, 11.0, body, mw - 40.0);
+    ui.text(Face::Regular, 11.0, mx + 20.0, my + 48.0, TEXT_SEC, &line);
+    ui.text(Face::Regular, 10.0, mx + 20.0, my + 78.0, EMERALD, "Active now: Shaders, Mods, XYZ HUD, Personal Map, Skins & Voice");
+    draw_btn(ui, st, [mx + mw - 100.0, my + mh - 42.0, 80.0, 28.0], "Close", BG_BTN, TEXT, HitAct::CloseLock);
+    if !lock.owner_disabled {
+        draw_btn(ui, st, [mx + mw - 252.0, my + mh - 42.0, 142.0, 28.0], "Copy Plugin Link", EMERALD, ON_ACCENT, HitAct::CopyPluginLink);
+    }
+}
+
+fn draw_qty_popup(ui: &mut Ui, st: &mut FreedomPcState, card: &ShopCard, qty: u32) {
+    ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
+    let mw = 360.0;
+    let mh = 186.0;
+    let mx = (ui.w - mw) * 0.5;
+    let my = (ui.h - mh) * 0.5;
+    ui.rounded(mx, my, mw, mh, 14.0, BG_SHEET);
+    ui.border(mx, my, mw, mh, 14.0, ACCENT);
+    ui.text(Face::SemiBold, 14.5, mx + 18.0, my + 14.0, TEXT, &card.name);
+    ui.text(Face::Mono, 11.0, mx + 18.0, my + 38.0, ACCENT, &format!("Qty: {qty}x  •  Buy {:.0} | Sell {:.0}", card.unit_buy * f64::from(qty), card.unit_sell * f64::from(qty)));
+    let mut qx = mx + 18.0;
+    for (i, q) in [1u32, 16, 32, 64, card.max_stack.max(64)].into_iter().enumerate() {
+        let lbl = if i == 4 { "Max".to_owned() } else { format!("{q}x") };
+        draw_btn(ui, st, [qx, my + 66.0, 56.0, 26.0], &lbl, if qty == q { ACCENT } else { BG_CARD }, if qty == q { ON_ACCENT } else { TEXT }, HitAct::SetQty(q));
+        qx += 64.0;
+    }
+    draw_btn(ui, st, [mx + 18.0, my + 100.0, 60.0, 26.0], "-1", BG_BTN, TEXT, HitAct::StepQty(-1));
+    draw_btn(ui, st, [mx + 86.0, my + 100.0, 60.0, 26.0], "+1", BG_BTN, TEXT, HitAct::StepQty(1));
+    draw_btn(ui, st, [mx + mw - 78.0, my + 100.0, 60.0, 26.0], "Cancel", BG_BTN, TEXT, HitAct::CloseQty);
+    draw_btn(ui, st, [mx + 18.0, my + mh - 42.0, 156.0, 30.0], "BUY", EMERALD, ON_ACCENT, HitAct::QtyBuy);
+    draw_btn(ui, st, [mx + 186.0, my + mh - 42.0, 156.0, 30.0], "SELL", ACCENT, ON_ACCENT, HitAct::QtySell);
+}

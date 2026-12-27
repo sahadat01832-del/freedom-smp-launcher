@@ -183,7 +183,7 @@ impl PipelineCacheStore {
     /// backend is Vulkan and the device has `PIPELINE_CACHE` enabled.
     #[allow(unsafe_code)]
     pub fn create(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> Self {
-        if !crate::memory_governor::flags().pipeline_cache
+        if !crate::memory_governor::pipeline_cache_enabled()
             || info.backend != wgpu::Backend::Vulkan
             || !device.features().contains(wgpu::Features::PIPELINE_CACHE)
         {

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Freedom SMP Launcher
+GenericName=Game Launcher
+Comment=Native Rust PC Client for Freedom SMP (Minecraft 26.3, Vulkan/OpenGL, Shaders, 3D Voice)
+Exec=Freedom-SMP-Launcher
+Icon=freedom-smp
+Terminal=false
+Categories=Game;
+StartupWMClass=horizon

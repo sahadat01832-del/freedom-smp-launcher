@@ -1,0 +1,495 @@
+//! Freedom SMP Launcher — PC Edition (`Windows x64` + `Linux x64`).
+//!
+//! All desktop-specific config, server-isolation session state, FSMP UDP API proxy,
+//! cross-server isolated 3D/Team Voice (`PV01` + `cpal`), 30+ Skin Wardrobe sync,
+//! and per-server persistent 2D/2.5D world map live under this module, cleanly gated
+//! out on Android via `#[cfg(not(target_os = "android"))]`.
+
+pub mod net_api;
+pub mod session;
+pub mod skins;
+pub mod voice;
+pub mod world_map;
+
+use crate::graphics::{GraphicsApi, PresentMode};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const LAUNCHER_VERSION: &str = "2.5.1";
+pub const LAUNCHER_VERSION_CODE: u32 = 42;
+pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
+pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
+pub const DEFAULT_SERVER_PORT: u16 = 39519;
+pub const DEFAULT_VOICE_HOST: &str = "stalling-malaria.tun.ply.gg";
+pub const DEFAULT_VOICE_PORT: u16 = 47740;
+pub const DEFAULT_SECURITY_UDP_HOST: &str = "lotion-withstand.tun.ply.gg";
+pub const DEFAULT_SECURITY_UDP_PORT: u16 = 55722;
+pub const DEFAULT_HANDSHAKE_SECRET: &str = "fsmp-v1-handshake-key-2026-official";
+pub const CONFIG_JSON_URL: &str =
+    "https://raw.githubusercontent.com/sahadat01832-del/freedom-smp-config/main/config.json";
+pub const FREEDOM_BRIDGE_URL: &str =
+    "https://github.com/sahadat01832-del/freedom-smp-config/releases/download/freedombridge-v1.0.0/FreedomBridge-v1.0.0.jar";
+pub const RELEASES_PAGE_URL: &str =
+    "https://sahadat01832-del.github.io/freedom-smp-config/";
+pub const CONFIG_FILE_NAME: &str = "freedom-pc.json";
+
+pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
+    ("fps-overlay", "FPS Overlay", "Live FPS, min, and 1% low counter"),
+    ("keystrokes", "Keystrokes", "WASD, mouse buttons & CPS display"),
+    ("zoom", "Zoom", "Hold key + scroll wheel zoom"),
+    ("minimap", "Minimap", "Corner terrain minimap widget"),
+    ("far-view", "Far View", "Distant LOD terrain past render distance"),
+    ("recipes", "Recipes", "Item & crafting recipe viewer beside inventory"),
+];
+
+pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
+pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
+
+pub const PC_CHANGELOG: [&str; 6] = [
+    "v2.5.1 PC Edition — First official native Rust Windows x64 & Linux x64 release.",
+    "Flat-dark Obsidian pre-game launcher with live status, Shaders, Mods, Skins, Voice & Auto-Updater.",
+    "Freedom Native Shader defaults to Balanced (512px shadows) on desktop; Ultra adds 1024px + planar water mirror.",
+    "In-game Freedom Hub (Right Shift / F8): Smart Shop, Fair Trade, Pay, Teams, Skins, Commands & Admin.",
+    "Per-server auto-isolation (Freedom SMP / FreedomBridge / External) with Lock modal & clipboard link.",
+    "Cross-server isolated 3D/Team Voice (V PTT/Open-Mic, M Mute) + 2D/2.5D Map (N) & XYZ HUD.",
+];
+
+/// Persistent desktop configuration saved to `<game_home>/freedom-pc.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PcConfig {
+    pub username: String,
+    pub auto_join_smp: bool,
+    pub server_host: String,
+    pub server_port: u16,
+    pub skin_id: String,
+    pub skin_model: String, // "classic" | "slim"
+    pub shader_pack: String, // "freedom_native.hshader" | "" (OFF) | custom
+    pub shader_tier: u8,     // 0=Fast, 1=Balanced (desktop default), 2=Ultra
+    pub shader_style: u8,    // 0=Reimagined, 1=Unbound, 2=Spooky
+    pub waving_world: bool,
+    pub bloom: bool,
+    pub fog_density: f32,
+    pub graphics_api: String, // "auto" | "vulkan" | "dx12" | "opengl"
+    pub present_mode: String, // "fifo" | "mailbox" | "immediate"
+    pub render_scale: u32,    // 75..=100
+    pub max_fps: u32,         // 0 = uncapped, or 60/90/120/144/165/240
+    pub render_distance: i32, // 4..=16
+    pub pipeline_cache: bool,
+    pub show_xyz_hud: bool,
+    pub show_fps_pill: bool,
+    pub show_corner_minimap: bool,
+    pub map_3d_mode: bool,
+    pub map_show_location: bool,
+    pub voice_host: String,
+    pub voice_port: u16,
+    pub security_udp_host: String,
+    pub security_udp_port: u16,
+    pub mic_device: String,
+    pub voice_open_mic: bool,
+    pub voice_muted: bool,
+    pub voice_mic_gain: f32,     // 0.0..=2.0
+    pub voice_noise_gate: f32,   // 0.0..=0.2
+    pub voice_speaker_vol: f32,  // 0.0..=2.0
+    pub voice_range_mode: u8,    // 0=whisper, 1=normal, 2=megaphone
+    pub voice_team_mode: u8,     // 0=off, 1=team_only, 2=hybrid
+    pub voice_team_name: String,
+    pub enabled_mods: Vec<String>,
+    pub custom_resources_path: String,
+}
+
+impl Default for PcConfig {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            auto_join_smp: false,
+            server_host: DEFAULT_SERVER_HOST.to_owned(),
+            server_port: DEFAULT_SERVER_PORT,
+            skin_id: "freedom_knight.png".to_owned(),
+            skin_model: "classic".to_owned(),
+            shader_pack: "freedom_native.hshader".to_owned(),
+            // Desktop iGPU sweet spot (Ryzen 5 3400G / Vega 11, 8 GB RAM): Balanced 512px shadows.
+            shader_tier: 1,
+            shader_style: 0,
+            waving_world: true,
+            bloom: true,
+            fog_density: 1.0,
+            graphics_api: "auto".to_owned(),
+            present_mode: "fifo".to_owned(),
+            render_scale: 100,
+            max_fps: 120,
+            render_distance: 8,
+            pipeline_cache: true,
+            show_xyz_hud: true,
+            show_fps_pill: true,
+            show_corner_minimap: true,
+            map_3d_mode: false,
+            map_show_location: true,
+            voice_host: DEFAULT_VOICE_HOST.to_owned(),
+            voice_port: DEFAULT_VOICE_PORT,
+            security_udp_host: DEFAULT_SECURITY_UDP_HOST.to_owned(),
+            security_udp_port: DEFAULT_SECURITY_UDP_PORT,
+            mic_device: String::new(),
+            voice_open_mic: false,
+            voice_muted: false,
+            voice_mic_gain: 1.0,
+            voice_noise_gate: 0.02,
+            voice_speaker_vol: 1.0,
+            voice_range_mode: 1,
+            voice_team_mode: 0,
+            voice_team_name: String::new(),
+            enabled_mods: vec!["fps-overlay".to_owned(), "zoom".to_owned(), "recipes".to_owned()],
+            custom_resources_path: String::new(),
+        }
+    }
+}
+
+impl PcConfig {
+    pub fn load(home: &Path) -> Self {
+        let path = home.join(CONFIG_FILE_NAME);
+        let mut cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<PcConfig>(&t).ok())
+            .unwrap_or_default();
+        cfg.sanitize();
+        cfg
+    }
+
+    pub fn save(&self, home: &Path) {
+        let _ = std::fs::create_dir_all(home);
+        let path = home.join(CONFIG_FILE_NAME);
+        let tmp = home.join(format!("{CONFIG_FILE_NAME}.tmp"));
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.shader_tier = self.shader_tier.min(2);
+        self.shader_style = self.shader_style.min(2);
+        self.render_scale = self.render_scale.clamp(75, 100);
+        self.render_distance = self.render_distance.clamp(4, 16);
+        self.fog_density = self.fog_density.clamp(0.4, 2.0);
+        self.voice_mic_gain = self.voice_mic_gain.clamp(0.0, 2.0);
+        self.voice_noise_gate = self.voice_noise_gate.clamp(0.0, 0.25);
+        self.voice_speaker_vol = self.voice_speaker_vol.clamp(0.0, 2.0);
+        self.voice_range_mode = self.voice_range_mode.min(2);
+        self.voice_team_mode = self.voice_team_mode.min(2);
+        if self.skin_model != "slim" {
+            self.skin_model = "classic".to_owned();
+        }
+        if self.server_host.trim().is_empty() {
+            self.server_host = DEFAULT_SERVER_HOST.to_owned();
+        }
+        if self.server_port == 0 {
+            self.server_port = DEFAULT_SERVER_PORT;
+        }
+        if self.voice_host.trim().is_empty() {
+            self.voice_host = DEFAULT_VOICE_HOST.to_owned();
+        }
+        if self.voice_port == 0 {
+            self.voice_port = DEFAULT_VOICE_PORT;
+        }
+        if self.security_udp_host.trim().is_empty() {
+            self.security_udp_host = DEFAULT_SECURITY_UDP_HOST.to_owned();
+        }
+        if self.security_udp_port == 0 {
+            self.security_udp_port = DEFAULT_SECURITY_UDP_PORT;
+        }
+    }
+
+    pub fn server_address(&self) -> String {
+        if self.server_port == 25565 {
+            self.server_host.clone()
+        } else {
+            format!("{}:{}", self.server_host, self.server_port)
+        }
+    }
+
+    pub fn graphics_api_enum(&self) -> GraphicsApi {
+        GraphicsApi::from_name(&self.graphics_api).unwrap_or(GraphicsApi::Auto)
+    }
+
+    pub fn present_mode_enum(&self) -> PresentMode {
+        PresentMode::parse(&self.present_mode)
+    }
+
+    pub fn apply_to_settings(&self, settings: &mut crate::settings::Settings) {
+        settings.horizon.api = self.graphics_api_enum();
+        settings.horizon.present_mode = self.present_mode_enum();
+        settings.vsync = self.present_mode_enum() == PresentMode::Fifo;
+        settings.horizon.resolution_scale = self.render_scale;
+        settings.max_fps = if self.max_fps == 0 { 260 } else { self.max_fps.clamp(30, 260) };
+        settings.render_distance = self.render_distance.clamp(4, 16);
+        settings.horizon.shader_pack = self.shader_pack.clone();
+        settings.mods.enabled = self.enabled_mods.iter().cloned().collect();
+        settings.mods.disabled = OFFICIAL_MODS
+            .iter()
+            .filter(|(id, _, _)| !self.enabled_mods.iter().any(|e| e == id))
+            .map(|(id, _, _)| (*id).to_owned())
+            .collect();
+    }
+
+    /// Writes `freedom_native.hshader.txt` beside the shader pack so tier, style, shadows,
+    /// and planar water mirror stay strictly synchronized.
+    pub fn write_native_shader_options(&self, shaderpacks_dir: &Path) {
+        let pack_path = shaderpacks_dir.join("freedom_native.hshader");
+        if !pack_path.exists() {
+            return;
+        }
+        let (shadow_mode, shadow_res, shadow_dist, water_mirror) = match self.shader_tier {
+            0 => (0, 0, 0, 0), // Fast: shadowless
+            1 => (1, 0, 0, 0), // Balanced: 512px shadows, 56m
+            _ => (1, 1, 1, 1), // Ultra: 1024px shadows, 96m + planar water mirror
+        };
+        let text = format!(
+            "perf_tier={}\nvisual_style={}\nwaving_world={}\nbloom={}\nfog_density={:.1}\nshadow_mode={shadow_mode}\nshadow_res={shadow_res}\nshadow_dist={shadow_dist}\nwater_mirror={water_mirror}\n",
+            self.shader_tier,
+            self.shader_style,
+            u8::from(self.waving_world),
+            u8::from(self.bloom),
+            self.fog_density,
+        );
+        let _ = std::fs::write(crate::shader_pack_list::values_path(&pack_path), text);
+    }
+
+    /// Seeds runtime freedom_bridge atomics before renderer and game initialization.
+    pub fn seed_freedom_bridge(&self) {
+        if !self.username.trim().is_empty() {
+            crate::freedom_bridge::set_current_username(&self.username);
+        }
+        crate::freedom_bridge::set_show_coordinates(self.show_xyz_hud);
+        crate::freedom_bridge::queue_fps_overlay(self.show_fps_pill);
+        crate::freedom_bridge::queue_render_scale(self.render_scale as i32);
+        crate::freedom_bridge::queue_render_distance(self.render_distance);
+        if !self.shader_pack.trim().is_empty() {
+            crate::freedom_bridge::queue_shader_pack(self.shader_pack.clone());
+        } else {
+            crate::freedom_bridge::queue_shader_pack("off".to_owned());
+        }
+    }
+}
+
+/// Directory containing the executable, used to find bundled `assets/` and `shaderpacks/`.
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+}
+
+/// Locate bundled read-only data directories shipped in the release archive or source checkout.
+pub fn find_bundled_file(rel: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join(rel));
+        candidates.push(dir.join("assets").join(rel));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(rel));
+        candidates.push(cwd.join(".local/android/gradle-assets").join(rel));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Ensure `freedom_native.hshader` and `catalog.json` exist in `<game_home>/shaderpacks/`
+/// and apply desktop defaults on first install without touching any existing Android config.
+pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
+    let sp_dir = home.join("shaderpacks");
+    let _ = std::fs::create_dir_all(&sp_dir);
+    let target = sp_dir.join("freedom_native.hshader");
+    let mut installed = target.is_file();
+    if !installed {
+        if let Some(src) = find_bundled_file("shaderpacks/freedom_native.hshader") {
+            if std::fs::copy(&src, &target).is_ok() {
+                installed = true;
+            }
+        }
+    }
+    if let Some(cat_src) = find_bundled_file("shaderpacks/catalog.json") {
+        let cat_dst = sp_dir.join("catalog.json");
+        if !cat_dst.is_file() {
+            let _ = std::fs::copy(&cat_src, &cat_dst);
+        }
+    }
+    if installed {
+        let opts_path = crate::shader_pack_list::values_path(&target);
+        if !opts_path.is_file() {
+            cfg.write_native_shader_options(&sp_dir);
+        }
+    }
+    installed
+}
+
+/// Checks whether a directory holds valid prepared Horizon 26.3 resources.
+pub fn is_valid_resources_dir(dir: &Path) -> bool {
+    dir.join("horizon-resources.json").is_file()
+}
+
+/// Discovers prepared Minecraft 26.3 resources automatically without crashing if absent.
+pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        candidates.push(PathBuf::from(trimmed));
+    }
+    candidates.push(preferred.to_path_buf());
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("resources"));
+        candidates.push(dir.join("resources/26.3"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("resources"));
+        candidates.push(cwd.join(".local/horizon-client/26.3"));
+    }
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+    {
+        candidates.push(data_home.join("horizon/resources/26.3"));
+        candidates.push(data_home.join("horizon-launcher/resources/26.3"));
+        if let Ok(entries) = std::fs::read_dir(data_home.join("horizon-launcher/versions")) {
+            for e in entries.flatten() {
+                candidates.push(e.path().join("resources"));
+                candidates.push(e.path().join("resources/26.3"));
+            }
+        }
+    }
+    candidates.into_iter().find(|p| is_valid_resources_dir(p))
+}
+
+/// Copy text to system clipboard using `arboard`.
+pub fn copy_to_clipboard(text: &str) -> bool {
+    let Ok(mut cb) = arboard::Clipboard::new() else {
+        return false;
+    };
+    cb.set_text(text.to_owned()).is_ok()
+}
+
+/// Open a local directory in the OS file manager.
+pub fn open_folder(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
+}
+
+/// Open a URL in the default browser.
+pub fn open_uri(uri: &str) {
+    #[cfg(windows)]
+    {
+        let _ = open::that_detached(uri);
+    }
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(program).arg(uri).spawn();
+    }
+}
+
+/// Lightweight zero-dependency OS file picker (`zenity`/`kdialog` on Linux, `powershell` on Windows).
+/// Returns `None` if cancelled or unavailable; drag-and-drop works universally too.
+pub fn pick_file(title: &str, ext_filter: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let pattern = format!("*.{ext_filter}");
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title",
+                title,
+                "--file-filter",
+                &format!("{ext_filter} files | {pattern}"),
+            ])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getopenfilename", ".", &format!("{pattern}|*.{ext_filter}")])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{}'; \
+             $d.Filter = '{} files (*.{})|*.{}|All files (*.*)|*.*'; \
+             if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+            title.replace('\'', ""),
+            ext_filter,
+            ext_filter,
+            ext_filter
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (title, ext_filter);
+        None
+    }
+}
+
+/// Computes process RSS memory in MiB on Linux (`/proc/self/statm`) for startup diagnostics.
+pub fn current_ram_mb() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())
+        {
+            return (pages * 4096) / (1024 * 1024);
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_config_defaults_to_balanced_shadows_and_clamps() {
+        let mut cfg = PcConfig::default();
+        assert_eq!(cfg.shader_pack, "freedom_native.hshader");
+        assert_eq!(cfg.shader_tier, 1, "Desktop default must be Balanced");
+        assert_eq!(cfg.shader_style, 0);
+        assert_eq!(cfg.render_scale, 100);
+        assert!(cfg.pipeline_cache);
+        cfg.render_scale = 20;
+        cfg.shader_tier = 9;
+        cfg.sanitize();
+        assert_eq!(cfg.render_scale, 75);
+        assert_eq!(cfg.shader_tier, 2);
+    }
+}

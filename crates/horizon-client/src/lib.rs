@@ -181,4 +181,6 @@ mod android_device_preferences;
 
 pub mod freedom_bridge;
 pub mod freedom_integrity;
+#[cfg(not(target_os = "android"))]
+pub mod freedom_pc;
 pub mod governor;

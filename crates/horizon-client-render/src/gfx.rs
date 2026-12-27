@@ -1829,7 +1829,7 @@ async fn open_backend(
                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC));
-    let cache_feature = if crate::memory_governor::flags().pipeline_cache
+    let cache_feature = if crate::memory_governor::pipeline_cache_enabled()
         && info.backend == wgpu::Backend::Vulkan
         && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)
     {

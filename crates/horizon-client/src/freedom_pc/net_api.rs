@@ -1,0 +1,846 @@
+//! Background network clients for Freedom SMP PC Edition:
+//! 1. Remote `config.json` auto-updater (`pc_version`, `pc_windows_url`, `pc_linux_url`, SHA-256).
+//! 2. Signed chunked `FSMP` v1 UDP `OP_API_PROXY (0x07)` client matching
+//!    `FreedomSecurityUdpClient.java` (zero extra server ports over Playit.gg UDP).
+//! 3. Freedom SMP Economy, Shop, Pay, Trade, TPA, Status & Skin sync calls.
+//! 4. Standard Minecraft TCP Server List Ping fallback for live player count + ping ms.
+
+use super::{
+    CONFIG_JSON_URL, DEFAULT_HANDSHAKE_SECRET, DEFAULT_SERVER_HOST, DEFAULT_SERVER_PORT,
+    LAUNCHER_VERSION,
+};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const MAGIC: [u8; 4] = *b"FSMP";
+const VERSION: u8 = 0x01;
+const OP_API_PROXY: u8 = 0x07;
+const OP_ERROR: u8 = 0xFF;
+const PROXY_SUB_REQ_CHUNK: u8 = 0x01;
+const PROXY_SUB_RESP_CHUNK: u8 = 0x02;
+const PROXY_SUB_REQ_RESEND: u8 = 0x03;
+const PROXY_SUB_REQ_ACK: u8 = 0x04;
+const PROXY_FLAG_GZIP: u8 = 0x01;
+const HEADER_SIZE: usize = 12;
+const HMAC_SIZE: usize = 16;
+const PROXY_CHUNK_HEADER_LEN: usize = 10;
+const MAX_PAYLOAD_BYTES: usize = 1150;
+const PROXY_MAX_CHUNK_DATA: usize = MAX_PAYLOAD_BYTES - PROXY_CHUNK_HEADER_LEN;
+const PROXY_MAX_CHUNKS: usize = 128;
+const PROXY_MAX_COMPRESSED_BYTES: usize = 131_072;
+const PROXY_MAX_RAW_BYTES: usize = 262_144;
+const MAX_FRAME_BYTES: usize = HEADER_SIZE + MAX_PAYLOAD_BYTES + HMAC_SIZE;
+
+static REQ_SEQ: AtomicU32 = AtomicU32::new(1);
+
+fn next_req_id() -> u32 {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    REQ_SEQ.fetch_add(1, Ordering::Relaxed) ^ ts
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RemotePcConfig {
+    pub pc_version: String,
+    pub pc_windows_url: String,
+    pub pc_linux_url: String,
+    pub pc_windows_sha256: String,
+    pub pc_linux_sha256: String,
+    pub pc_changelog: String,
+    pub maintenance: bool,
+    pub maintenance_message: String,
+    pub announcement: String,
+    pub voice_host: String,
+    pub voice_port: u16,
+    pub security_udp_host: String,
+    pub security_udp_port: u16,
+    pub server_host: String,
+    pub server_port: u16,
+    pub update_available: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServerLiveStatus {
+    pub online: bool,
+    pub ping_ms: i32,
+    pub players_online: i32,
+    pub max_players: i32,
+    pub tps: f32,
+    pub source: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShopCatalogItem {
+    pub id: u16,
+    pub item_key: String,
+    pub name: String,
+    pub category: String,
+    pub qty: u32,
+    pub buy_price: i64,
+    pub sell_price: i64,
+    pub unit_buy: i64,
+    pub unit_sell: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OnlinePlayer {
+    pub username: String,
+    pub team: String,
+    pub ping_ms: i32,
+    pub dimension: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EconomyApiResult {
+    pub ok: bool,
+    pub message: String,
+    pub balance: Option<i64>,
+}
+
+/// Stable pseudonymous device identifier for PC (no hardware serial leaks, consistent per install).
+pub fn pc_device_hash(username: &str) -> String {
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "freedom-pc".to_owned());
+    let raw = format!("pc|{host}|{}|fsmp_device_salt_v1_2026", username.trim().to_ascii_lowercase());
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn compare_semver(remote: &str, local: &str) -> bool {
+    let parse = |s: &str| -> [u32; 3] {
+        let mut out = [0u32; 3];
+        let trimmed = s.trim().trim_start_matches("pc-v").trim_start_matches('v');
+        for (i, part) in trimmed.split('.').take(3).enumerate() {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            out[i] = digits.parse().unwrap_or(0);
+        }
+        out
+    };
+    parse(remote) > parse(local)
+}
+
+/// Fetches remote `config.json` for PC auto-update checks and live server/relay endpoints.
+pub fn fetch_remote_config() -> Option<RemotePcConfig> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(6))
+        .build();
+    let text = agent.get(CONFIG_JSON_URL).call().ok()?.into_string().ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    let pc_version = val
+        .get("pc_version")
+        .or_else(|| val.get("latest_pc_version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut server_host = DEFAULT_SERVER_HOST.to_owned();
+    let mut server_port = DEFAULT_SERVER_PORT;
+    if let Some(arr) = val.get("servers").and_then(Value::as_array)
+        && let Some(first) = arr.first()
+    {
+        if let Some(h) = first.get("host").and_then(Value::as_str) {
+            server_host = h.to_owned();
+        }
+        if let Some(p) = first.get("port").and_then(Value::as_u64) {
+            server_port = p as u16;
+        }
+    }
+    let update_available = !pc_version.is_empty() && compare_semver(&pc_version, LAUNCHER_VERSION);
+    Some(RemotePcConfig {
+        update_available,
+        pc_version,
+        pc_windows_url: val
+            .get("pc_windows_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_linux_url: val
+            .get("pc_linux_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_windows_sha256: val
+            .get("pc_windows_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_linux_sha256: val
+            .get("pc_linux_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_changelog: val
+            .get("pc_changelog")
+            .or_else(|| val.get("update_changelog"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        maintenance: val
+            .get("maintenance")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        maintenance_message: val
+            .get("maintenance_message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        announcement: val
+            .get("announcement")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        voice_host: val
+            .get("voice_host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        voice_port: val
+            .get("voice_port")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u16,
+        security_udp_host: val
+            .get("security_udp_host")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        security_udp_port: val
+            .get("security_udp_port")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u16,
+        server_host,
+        server_port,
+    })
+}
+
+fn hmac16(data: &[u8], secret: &str) -> [u8; HMAC_SIZE] {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(data);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; HMAC_SIZE];
+    out.copy_from_slice(&full[..HMAC_SIZE]);
+    out
+}
+
+fn build_binary_frame(op_code: u8, req_id: u32, payload: &[u8], secret: &str) -> Option<Vec<u8>> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let body_len = HEADER_SIZE + payload.len();
+    let mut frame = Vec::with_capacity(body_len + HMAC_SIZE);
+    frame.extend_from_slice(&MAGIC);
+    frame.push(VERSION);
+    frame.push(op_code);
+    frame.extend_from_slice(&req_id.to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    frame.extend_from_slice(payload);
+    let tag = hmac16(&frame, secret);
+    frame.extend_from_slice(&tag);
+    Some(frame)
+}
+
+fn parse_verify_reply(packet: &[u8], expected_op: u8, expected_req: u32, secret: &str) -> Option<(u8, Vec<u8>)> {
+    if packet.len() < HEADER_SIZE + HMAC_SIZE || packet.len() > MAX_FRAME_BYTES {
+        return None;
+    }
+    if packet[0..4] != MAGIC || packet[4] != VERSION {
+        return None;
+    }
+    let op = packet[5];
+    if op != (expected_op | 0x80) && op != OP_ERROR {
+        return None;
+    }
+    let req_id = u32::from_be_bytes([packet[6], packet[7], packet[8], packet[9]]);
+    if req_id != expected_req {
+        return None;
+    }
+    let plen = u16::from_be_bytes([packet[10], packet[11]]) as usize;
+    if plen > MAX_PAYLOAD_BYTES || packet.len() != HEADER_SIZE + plen + HMAC_SIZE {
+        return None;
+    }
+    let body_len = HEADER_SIZE + plen;
+    let expected = hmac16(&packet[..body_len], secret);
+    let got = &packet[body_len..body_len + HMAC_SIZE];
+    // Constant-time equality fold.
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(got.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some((op, packet[HEADER_SIZE..body_len].to_vec()))
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw).ok()?;
+    enc.finish().ok()
+}
+
+fn gunzip_bounded(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut dec = GzDecoder::new(data);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = dec.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > limit {
+            return None;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Some(out)
+}
+
+/// Sends a signed chunked `FSMP` v1 `OP_API_PROXY` request over UDP.
+pub fn udp_api_proxy(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &str,
+    timeout: Duration,
+) -> Option<(i64, String)> {
+    let secret = DEFAULT_HANDSHAKE_SECRET;
+    let env = json!({
+        "m": method.to_ascii_uppercase(),
+        "p": path,
+        "q": query,
+        "b": body,
+    })
+    .to_string();
+    let raw = env.as_bytes();
+    if raw.len() > PROXY_MAX_RAW_BYTES {
+        return None;
+    }
+    let gz = if raw.len() > 200 { gzip_bytes(raw) } else { None };
+    let (use_gz, payload) = match gz {
+        Some(g) if g.len() < raw.len() => (true, g),
+        _ => (false, raw.to_vec()),
+    };
+    if payload.len() > PROXY_MAX_COMPRESSED_BYTES {
+        return None;
+    }
+    let total = payload.len().div_ceil(PROXY_MAX_CHUNK_DATA);
+    if total == 0 || total > PROXY_MAX_CHUNKS {
+        return None;
+    }
+    let req_id = next_req_id();
+    let flags = u8::from(use_gz) * PROXY_FLAG_GZIP;
+    let mut req_frames = Vec::with_capacity(total);
+    for i in 0..total {
+        let start = i * PROXY_MAX_CHUNK_DATA;
+        let end = (start + PROXY_MAX_CHUNK_DATA).min(payload.len());
+        let mut p = Vec::with_capacity(PROXY_CHUNK_HEADER_LEN + (end - start));
+        p.push(PROXY_SUB_REQ_CHUNK);
+        p.push(flags);
+        p.extend_from_slice(&(i as u16).to_be_bytes());
+        p.extend_from_slice(&(total as u16).to_be_bytes());
+        p.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        p.extend_from_slice(&payload[start..end]);
+        req_frames.push(build_binary_frame(OP_API_PROXY, req_id, &p, secret)?);
+    }
+
+    let addr = format!("{}:{}", host.trim(), port)
+        .to_socket_addrs()
+        .ok()?
+        .next()?;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let overall_deadline = Instant::now() + timeout.clamp(Duration::from_millis(1800), Duration::from_secs(15));
+    let mut recv_buf = vec![0u8; MAX_FRAME_BYTES + 64];
+
+    let mut resp_chunks: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut resp_total = 0usize;
+    let mut resp_len = 0usize;
+    let mut resp_flags = 0u8;
+    let mut resp_got = 0usize;
+    let mut acked = vec![false; total];
+
+    let ingest = |bf: &[u8],
+                  resp_chunks: &mut Vec<Option<Vec<u8>>>,
+                  resp_total: &mut usize,
+                  resp_len: &mut usize,
+                  resp_flags: &mut u8,
+                  resp_got: &mut usize| {
+        if bf.len() <= PROXY_CHUNK_HEADER_LEN || bf[0] != PROXY_SUB_RESP_CHUNK {
+            return;
+        }
+        let ci = u16::from_be_bytes([bf[2], bf[3]]) as usize;
+        let ct = u16::from_be_bytes([bf[4], bf[5]]) as usize;
+        let tl = u32::from_be_bytes([bf[6], bf[7], bf[8], bf[9]]) as usize;
+        if ct == 0 || ct > PROXY_MAX_CHUNKS || tl == 0 || tl > PROXY_MAX_COMPRESSED_BYTES || ci >= ct {
+            return;
+        }
+        if *resp_total == 0 {
+            *resp_chunks = vec![None; ct];
+            *resp_total = ct;
+            *resp_len = tl;
+            *resp_flags = bf[1];
+        }
+        if *resp_total == ct && *resp_len == tl && resp_chunks[ci].is_none() {
+            resp_chunks[ci] = Some(bf[PROXY_CHUNK_HEADER_LEN..].to_vec());
+            *resp_got += 1;
+        }
+    };
+
+    if total > 1 {
+        for i in 0..total {
+            if Instant::now() >= overall_deadline {
+                return None;
+            }
+            let mut done = acked[i] || resp_total > 0;
+            for attempt in 0..3 {
+                if done {
+                    break;
+                }
+                let _ = sock.send_to(&req_frames[i], addr);
+                let wait = Duration::from_millis((400u64 << attempt).min(1200));
+                let step_deadline = (Instant::now() + wait).min(overall_deadline);
+                while Instant::now() < step_deadline {
+                    let rem = step_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let _ = sock.set_read_timeout(Some(rem));
+                    let Ok((n, _)) = sock.recv_from(&mut recv_buf) else {
+                        break;
+                    };
+                    let Some((op, bf)) = parse_verify_reply(&recv_buf[..n], OP_API_PROXY, req_id, secret) else {
+                        continue;
+                    };
+                    if op == OP_ERROR || bf.len() < 2 {
+                        return None;
+                    }
+                    if bf[0] == PROXY_SUB_REQ_ACK && bf.len() >= 6 {
+                        let a_idx = u16::from_be_bytes([bf[2], bf[3]]) as usize;
+                        if a_idx < total {
+                            acked[a_idx] = true;
+                        }
+                        if a_idx == i {
+                            done = true;
+                            break;
+                        }
+                    } else if bf[0] == PROXY_SUB_RESP_CHUNK {
+                        ingest(&bf, &mut resp_chunks, &mut resp_total, &mut resp_len, &mut resp_flags, &mut resp_got);
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if !done {
+                return None;
+            }
+            if resp_total > 0 && resp_got >= resp_total {
+                break;
+            }
+        }
+    } else {
+        let _ = sock.send_to(&req_frames[0], addr);
+    }
+
+    for round in 0..4 {
+        if (resp_total > 0 && resp_got >= resp_total) || Instant::now() >= overall_deadline {
+            break;
+        }
+        if round > 0 {
+            if resp_total == 0 {
+                for (i, frame) in req_frames.iter().enumerate() {
+                    if !acked[i] {
+                        let _ = sock.send_to(frame, addr);
+                    }
+                }
+            } else {
+                let missing: Vec<usize> = resp_chunks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.is_none().then_some(i))
+                    .take(64)
+                    .collect();
+                if !missing.is_empty() {
+                    let mut pull = Vec::with_capacity(2 + missing.len() * 2);
+                    pull.push(PROXY_SUB_REQ_RESEND);
+                    pull.push(missing.len() as u8);
+                    for i in missing {
+                        pull.extend_from_slice(&(i as u16).to_be_bytes());
+                    }
+                    if let Some(frame) = build_binary_frame(OP_API_PROXY, req_id, &pull, secret) {
+                        let _ = sock.send_to(&frame, addr);
+                    }
+                }
+            }
+        }
+        let idle = if resp_total == 0 {
+            Duration::from_millis(800 + round * 250)
+        } else {
+            Duration::from_millis(500)
+        };
+        let deadline = (Instant::now() + idle).min(overall_deadline);
+        while (resp_total == 0 || resp_got < resp_total) && Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let _ = sock.set_read_timeout(Some(rem));
+            let Ok((n, _)) = sock.recv_from(&mut recv_buf) else {
+                break;
+            };
+            let Some((op, bf)) = parse_verify_reply(&recv_buf[..n], OP_API_PROXY, req_id, secret) else {
+                continue;
+            };
+            if op == OP_ERROR {
+                return None;
+            }
+            ingest(&bf, &mut resp_chunks, &mut resp_total, &mut resp_len, &mut resp_flags, &mut resp_got);
+        }
+    }
+
+    if resp_total == 0 || resp_got < resp_total || resp_len == 0 {
+        return None;
+    }
+    let mut joined = Vec::with_capacity(resp_len);
+    for part in resp_chunks {
+        joined.extend_from_slice(&part?);
+    }
+    if joined.len() != resp_len {
+        return None;
+    }
+    let plain = if (resp_flags & PROXY_FLAG_GZIP) != 0 {
+        gunzip_bounded(&joined, PROXY_MAX_RAW_BYTES)?
+    } else {
+        joined
+    };
+    let obj: Value = serde_json::from_slice(&plain).ok()?;
+    Some((
+        obj.get("s").and_then(Value::as_i64).unwrap_or(200),
+        obj.get("b").and_then(Value::as_str).unwrap_or("").to_owned(),
+    ))
+}
+
+fn write_varint(buf: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let mut temp = (v & 0x7F) as u8;
+        v = ((v as u32) >> 7) as i32;
+        if v != 0 {
+            temp |= 0x80;
+        }
+        buf.push(temp);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn read_varint<R: Read>(r: &mut R) -> Option<i32> {
+    let mut num_read = 0u32;
+    let mut result = 0i32;
+    loop {
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        let val = (b[0] & 0x7F) as i32;
+        result |= val << (7 * num_read);
+        num_read += 1;
+        if num_read > 5 {
+            return None;
+        }
+        if (b[0] & 0x80) == 0 {
+            break;
+        }
+    }
+    Some(result)
+}
+
+/// Standard Minecraft TCP Server List Ping (protocol 777) fallback for live online players + RTT.
+pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
+    let addr = format!("{}:{}", host.trim(), port)
+        .to_socket_addrs()
+        .ok()?
+        .next()?;
+    let t0 = Instant::now();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let rtt = t0.elapsed().as_millis().max(1) as i32;
+
+    let mut hs_body = Vec::new();
+    write_varint(&mut hs_body, 0x00); // Handshake packet ID
+    write_varint(&mut hs_body, 777); // MC 26.3 protocol
+    let hb = host.trim().as_bytes();
+    write_varint(&mut hs_body, hb.len() as i32);
+    hs_body.extend_from_slice(hb);
+    hs_body.extend_from_slice(&port.to_be_bytes());
+    write_varint(&mut hs_body, 1); // Next state = status
+
+    let mut pkt = Vec::new();
+    write_varint(&mut pkt, hs_body.len() as i32);
+    pkt.extend_from_slice(&hs_body);
+    pkt.extend_from_slice(&[0x01, 0x00]); // Status request
+    stream.write_all(&pkt).ok()?;
+
+    let _len = read_varint(&mut stream)?;
+    let pid = read_varint(&mut stream)?;
+    if pid != 0x00 {
+        return None;
+    }
+    let str_len = read_varint(&mut stream)?.clamp(0, 65536) as usize;
+    let mut buf = vec![0u8; str_len];
+    stream.read_exact(&mut buf).ok()?;
+    let val: Value = serde_json::from_slice(&buf).ok()?;
+    let players = val.get("players");
+    Some(ServerLiveStatus {
+        online: true,
+        ping_ms: rtt,
+        players_online: players
+            .and_then(|p| p.get("online"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0) as i32,
+        max_players: players
+            .and_then(|p| p.get("max"))
+            .and_then(Value::as_i64)
+            .unwrap_or(50) as i32,
+        tps: 20.0,
+        source: "mc-ping",
+    })
+}
+
+/// Fetches live Freedom SMP status via `FSMP` UDP API proxy first, then TCP SLP ping fallback.
+pub fn fetch_server_status(
+    udp_host: &str,
+    udp_port: u16,
+    mc_host: &str,
+    mc_port: u16,
+) -> ServerLiveStatus {
+    let t0 = Instant::now();
+    if let Some((status, body)) =
+        udp_api_proxy(udp_host, udp_port, "GET", "/api/features/status", "", "", Duration::from_millis(2800))
+        && status == 200
+        && let Ok(obj) = serde_json::from_str::<Value>(&body)
+    {
+        return ServerLiveStatus {
+            online: obj.get("online").and_then(Value::as_bool).unwrap_or(false),
+            ping_ms: t0.elapsed().as_millis().max(1) as i32,
+            players_online: obj.get("players_online").and_then(Value::as_i64).unwrap_or(0) as i32,
+            max_players: obj.get("max_players").and_then(Value::as_i64).unwrap_or(50).max(1) as i32,
+            tps: obj.get("tps").and_then(Value::as_f64).unwrap_or(20.0) as f32,
+            source: "udp-api",
+        };
+    }
+    minecraft_tcp_ping(mc_host, mc_port).unwrap_or(ServerLiveStatus {
+        online: false,
+        ping_ms: -1,
+        players_online: 0,
+        max_players: 50,
+        tps: 0.0,
+        source: "offline",
+    })
+}
+
+pub fn fetch_shop_catalog(udp_host: &str, udp_port: u16) -> Vec<ShopCatalogItem> {
+    let Some((200, body)) =
+        udp_api_proxy(udp_host, udp_port, "GET", "/api/economy/catalog", "", "", Duration::from_secs(5))
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    let arr = val
+        .get("items")
+        .or_else(|| val.get("catalog"))
+        .and_then(Value::as_array);
+    let Some(list) = arr else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|o| {
+            let id = o.get("id").and_then(Value::as_u64)? as u16;
+            let key = o
+                .get("item_key")
+                .or_else(|| o.get("key"))
+                .and_then(Value::as_str)?
+                .to_owned();
+            let qty = o.get("qty").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+            let price = o.get("price").or_else(|| o.get("buy_price")).and_then(Value::as_i64).unwrap_or(0);
+            let sell = o.get("sell_price").and_then(Value::as_i64).unwrap_or(0);
+            let unit_buy = o
+                .get("unit_buy")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| if price > 0 { (price as f64 / qty as f64).round().max(1.0) as i64 } else { 0 });
+            let unit_sell = o
+                .get("unit_sell")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| if sell > 0 { (sell as f64 / qty as f64).round().max(1.0) as i64 } else { 0 });
+            Some(ShopCatalogItem {
+                id,
+                name: o
+                    .get("name")
+                    .or_else(|| o.get("display_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&key)
+                    .to_owned(),
+                category: o
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Blocks")
+                    .to_owned(),
+                item_key: key,
+                qty,
+                buy_price: price,
+                sell_price: sell,
+                unit_buy,
+                unit_sell,
+            })
+        })
+        .collect()
+}
+
+pub fn fetch_balance(udp_host: &str, udp_port: u16, username: &str) -> Option<i64> {
+    let payload = json!({
+        "username": username,
+        "device_hash": pc_device_hash(username),
+    })
+    .to_string();
+    let (200, body) =
+        udp_api_proxy(udp_host, udp_port, "POST", "/api/economy/balance", "", &payload, Duration::from_secs(4))?
+    else {
+        return None;
+    };
+    let val: Value = serde_json::from_str(&body).ok()?;
+    val.get("balance").and_then(Value::as_i64)
+}
+
+pub fn economy_post(udp_host: &str, udp_port: u16, path: &str, mut body: Value, username: &str) -> EconomyApiResult {
+    body["username"] = json!(username);
+    body["device_hash"] = json!(pc_device_hash(username));
+    let Some((_status, raw)) =
+        udp_api_proxy(udp_host, udp_port, "POST", path, "", &body.to_string(), Duration::from_secs(5))
+    else {
+        return EconomyApiResult {
+            ok: false,
+            message: "Network timeout".to_owned(),
+            balance: None,
+        };
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return EconomyApiResult {
+            ok: false,
+            message: raw,
+            balance: None,
+        };
+    };
+    EconomyApiResult {
+        ok: val.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        message: val
+            .get("message")
+            .or_else(|| val.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        balance: val.get("balance").and_then(Value::as_i64),
+    }
+}
+
+pub fn fetch_online_players(udp_host: &str, udp_port: u16) -> Vec<OnlinePlayer> {
+    let Some((200, body)) =
+        udp_api_proxy(udp_host, udp_port, "GET", "/api/economy/online", "", "", Duration::from_secs(4))
+    else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    val.get("players")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    Some(OnlinePlayer {
+                        username: o.get("username")?.as_str()?.to_owned(),
+                        team: o.get("team").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        ping_ms: o.get("ping_ms").and_then(Value::as_i64).unwrap_or(-1) as i32,
+                        dimension: o
+                            .get("dimension")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Overworld")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Syncs selected skin PNG (`<= 64 KB`) to Freedom SMP so Android & PC players see each other's skins.
+pub fn upload_skin_sync(
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    png_bytes: &[u8],
+    model: &str,
+) -> bool {
+    use base64::Engine as _;
+    if username.trim().is_empty() || png_bytes.is_empty() || png_bytes.len() > 64 * 1024 {
+        return false;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let digest = Sha256::digest(png_bytes);
+    let sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let payload = json!({
+        "username": username.trim(),
+        "device_hash": pc_device_hash(username),
+        "model": if model == "slim" { "slim" } else { "classic" },
+        "skin_png_b64": b64,
+        "sha256": sha,
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/features/skin/set",
+        "",
+        &payload.to_string(),
+        Duration::from_secs(10),
+    )
+    .is_some_and(|(s, _)| s == 200)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_and_fsmp_hmac_roundtrip() {
+        assert!(compare_semver("2.6.0", "2.5.1"));
+        assert!(compare_semver("pc-v2.5.2", "2.5.1"));
+        assert!(!compare_semver("2.5.1", "2.5.1"));
+        assert!(!compare_semver("2.4.9", "2.5.1"));
+
+        let frame = build_binary_frame(OP_API_PROXY, 0x12345678, b"hello", DEFAULT_HANDSHAKE_SECRET).unwrap();
+        let (op, payload) = parse_verify_reply(&{
+            let mut reply = frame.clone();
+            reply[5] = OP_API_PROXY | 0x80;
+            let body_len = reply.len() - HMAC_SIZE;
+            let tag = hmac16(&reply[..body_len], DEFAULT_HANDSHAKE_SECRET);
+            reply[body_len..].copy_from_slice(&tag);
+            reply
+        }, OP_API_PROXY, 0x12345678, DEFAULT_HANDSHAKE_SECRET).unwrap();
+        assert_eq!(op, OP_API_PROXY | 0x80);
+        assert_eq!(payload, b"hello");
+    }
+}
