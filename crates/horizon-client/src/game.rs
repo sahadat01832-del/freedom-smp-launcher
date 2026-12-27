@@ -17717,7 +17717,9 @@ impl Game<'_> {
                 }
                 #[cfg(not(target_os = "android"))]
                 WindowEvent::MouseInput { state, button, .. }
-                    if self.freedom_pc.overlay_open() =>
+                    if self.freedom_pc.overlay_open()
+                        || (self.screen != Screen::Playing
+                            && self.freedom_pc.hub_pill_hit(self.cursor)) =>
                 {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.freedom_pc_click();

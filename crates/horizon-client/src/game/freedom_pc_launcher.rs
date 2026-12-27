@@ -148,9 +148,13 @@ enum ClickAct {
     SetMaxFps(u32),
     SetRenderDist(i32),
     TogglePipelineCache,
+    ToggleEntityCulling,
+    ToggleShadowCache,
+    ToggleFloatingHubBtn,
     ToggleXyzHud,
     ToggleFpsPill,
     ToggleCornerMap,
+    ApplyMaxFpsPreset,
     ApplyIgpuPreset,
     ApplyLowRamPreset,
     CopyLastCrash,
@@ -313,6 +317,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         logged_backend: false,
         dirty: true,
         ctrl_held: false,
+        page_changed_at: Instant::now(),
         error: None,
     };
 
@@ -514,6 +519,7 @@ struct PcLauncherApp {
     logged_backend: bool,
     dirty: bool,
     ctrl_held: bool,
+    page_changed_at: Instant,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -957,12 +963,14 @@ impl PcLauncherApp {
             ClickAct::ToggleFullscreen,
         );
 
-        // Main content viewport (clipped cleanly beneath header bar)
+        // Main content viewport (clipped cleanly beneath header bar with M3 stagger transition)
         let cx = side_w;
         let cw = w - side_w;
         let content_x = cx + 22.0;
         let content_y = 74.0 - self.scroll;
         let content_w = cw - 44.0;
+        let page_t = (self.page_changed_at.elapsed().as_secs_f32() / 0.26).clamp(0.0, 1.0);
+        ui.set_stagger_transition(page_t, content_x, 58.0);
         ui.clipped([cx, 58.0, cw, (h - 58.0).max(0.0)], |ui| {
             match self.page {
                 NavPage::Home => self.draw_home(ui, content_x, content_y, content_w),
@@ -974,6 +982,7 @@ impl PcLauncherApp {
                 NavPage::Updates => self.draw_updates(ui, content_x, content_y, content_w),
             }
         });
+        ui.set_stagger_transition(1.0, 0.0, 0.0);
         // Drop any clickable hit regions that scrolled up behind the header bar
         self.hits.retain(|(r, _)| r[0] < cx || r[1] >= 58.0);
 
@@ -1031,7 +1040,9 @@ impl PcLauncherApp {
     }
 
     fn draw_hero_art(&self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
-        // Twilight sky gradient clipped to the banner frame
+        // Soft elevation drop shadow beneath the hero banner
+        ui.rounded(x + 2.0, y + 6.0, w - 4.0, h, 16.0, color::hex(0x000000, 120));
+        // Twilight sky + subtle aurora + glowing sun corona clipped to the banner frame
         ui.clipped([x, y, w, h], |ui| {
             ui.fill_gradient(
                 x,
@@ -1039,68 +1050,99 @@ impl PcLauncherApp {
                 w,
                 h,
                 GradientDirection::Vertical,
-                color::hex(0x0A152B, 255),
-                color::hex(0x2B1F2E, 255),
-                Some((0.55, color::hex(0x162544, 255))),
-                24,
+                color::hex(0x071226, 255),
+                color::hex(0x281B33, 255),
+                Some((0.52, color::hex(0x132648, 255))),
+                28,
             );
-            // Subtle deterministic star field across the upper sky
-            const STARS: [(f32, f32, f32, u8); 14] = [
-                (0.56, 0.12, 2.0, 145), (0.63, 0.22, 1.5, 110), (0.71, 0.09, 2.0, 170),
-                (0.79, 0.18, 1.5, 125), (0.86, 0.11, 2.5, 185), (0.93, 0.24, 1.5, 115),
-                (0.67, 0.30, 1.5, 95),  (0.75, 0.28, 2.0, 130), (0.89, 0.33, 1.5, 100),
-                (0.50, 0.16, 1.5, 85),  (0.42, 0.10, 1.5, 75),  (0.96, 0.14, 2.0, 140),
-                (0.61, 0.07, 1.5, 95),  (0.83, 0.26, 1.5, 90),
+            // Diagonal ambient aurora veil (emerald -> sky glow)
+            for (fx, fy, rw, rh, col) in [
+                (0.42, -0.08, 0.34, 0.42, color::hex(0x10B981, 20)),
+                (0.56, 0.04, 0.28, 0.36, color::hex(0x38BDF8, 22)),
+                (0.66, 0.16, 0.38, 0.56, color::hex(0xF59E0B, 18)),
+            ] {
+                let rad = (h * rh * 0.5).max(20.0);
+                ui.rounded(x + w * fx, y + h * fy, w * rw, h * rh, rad, col);
+            }
+            // Crisp deterministic star field across the upper twilight sky
+            const STARS: [(f32, f32, f32, u8); 18] = [
+                (0.48, 0.14, 1.5, 110), (0.53, 0.08, 2.0, 155), (0.59, 0.21, 1.5, 120),
+                (0.65, 0.11, 2.0, 175), (0.71, 0.19, 1.5, 130), (0.77, 0.09, 2.5, 195),
+                (0.83, 0.16, 1.5, 120), (0.89, 0.07, 2.0, 180), (0.94, 0.22, 1.5, 115),
+                (0.62, 0.28, 1.5, 95),  (0.74, 0.30, 2.0, 135), (0.87, 0.29, 1.5, 110),
+                (0.44, 0.22, 1.5, 85),  (0.38, 0.10, 1.5, 75),  (0.96, 0.12, 2.0, 150),
+                (0.69, 0.06, 1.5, 100), (0.81, 0.24, 1.5, 95),  (0.57, 0.13, 1.5, 90),
             ];
             for (fx, fy, sz, alpha) in STARS {
                 ui.rounded(x + w * fx, y + h * fy, sz, sz, sz * 0.5, color::hex(0xF8FAFC, alpha));
             }
-            // Layered amber sunset glow behind stylized voxel hills
+            // Layered radiant sunset corona behind stylized voxel peaks
             let sun_x = x + w * 0.78;
-            let sun_y = y + h * 0.56;
+            let sun_y = y + h * 0.58;
             for (r, col) in [
-                (118.0, color::hex(0xF59E0B, 18)),
-                (82.0, color::hex(0xF59E0B, 34)),
-                (52.0, color::hex(0xFBBF24, 62)),
-                (30.0, color::hex(0xFDE68A, 195)),
+                (132.0, color::hex(0xF59E0B, 14)),
+                (94.0, color::hex(0xF59E0B, 28)),
+                (62.0, color::hex(0xFBBF24, 54)),
+                (38.0, color::hex(0xFDE68A, 110)),
+                (26.0, color::hex(0xFEF3C7, 215)),
             ] {
                 ui.rounded(sun_x - r, sun_y - r, r * 2.0, r * 2.0, r, col);
             }
-            // Far voxel mountain ridge
-            let far_col = color::hex(0x162038, 255);
+            // Floating sky-island voxel silhouette
+            let ix = x + w * 0.58;
+            let iy = y + h * 0.34;
+            ui.rounded(ix, iy, 54.0, 8.0, 2.0, color::hex(0x1E3A3A, 220));
+            ui.fill(ix + 6.0, iy + 8.0, 42.0, 7.0, color::hex(0x182236, 220));
+            ui.fill(ix + 16.0, iy + 15.0, 22.0, 6.0, color::hex(0x11192A, 210));
+            ui.fill(ix + 24.0, iy - 12.0, 4.0, 12.0, color::hex(0x1F2937, 220));
+            ui.rounded(ix + 16.0, iy - 22.0, 20.0, 12.0, 3.0, color::hex(0x0E3A32, 225));
+            // Far voxel mountain ridge with subtle amber rim light
+            let far_col = color::hex(0x142038, 255);
             for (fx, fw, fh) in [
-                (0.52, 0.09, 0.28), (0.59, 0.11, 0.42), (0.68, 0.08, 0.34),
-                (0.75, 0.12, 0.46), (0.85, 0.09, 0.37), (0.92, 0.10, 0.30),
+                (0.49, 0.10, 0.30), (0.58, 0.11, 0.44), (0.67, 0.09, 0.35),
+                (0.75, 0.12, 0.48), (0.85, 0.09, 0.39), (0.92, 0.10, 0.32),
             ] {
                 let bx = x + w * fx;
                 let bh = h * fh;
                 let by = y + h - bh;
                 ui.fill(bx, by, w * fw, bh, far_col);
-                ui.fill(bx, by, w * fw, 2.0, color::hex(0xF59E0B, 42));
+                ui.fill(bx, by, w * fw, 2.0, color::hex(0xFBBF24, 52));
             }
+            // Atmospheric horizon mist band between far and near ridges
+            ui.fill_gradient(
+                x + w * 0.42,
+                y + h * 0.62,
+                w * 0.60,
+                h * 0.38,
+                GradientDirection::Vertical,
+                color::hex(0xF59E0B, 0),
+                color::hex(0xF59E0B, 22),
+                None,
+                10,
+            );
             // Near obsidian foreground blocks
-            let near_col = color::hex(0x0B1221, 255);
+            let near_col = color::hex(0x09101E, 255);
             for (fx, fw, fh) in [
-                (0.46, 0.08, 0.14), (0.53, 0.11, 0.22), (0.63, 0.10, 0.18),
-                (0.71, 0.09, 0.25), (0.79, 0.13, 0.20), (0.90, 0.12, 0.26),
+                (0.44, 0.09, 0.15), (0.52, 0.12, 0.24), (0.63, 0.10, 0.19),
+                (0.72, 0.09, 0.27), (0.80, 0.13, 0.22), (0.91, 0.11, 0.28),
             ] {
                 let bx = x + w * fx;
                 let bh = h * fh;
                 ui.fill(bx, y + h - bh, w * fw, bh, near_col);
             }
-            // Warm bottom vignette + subtle left readability shade
+            // Left readability shade + warm amber hairline rim
             ui.fill_gradient(
                 x,
                 y,
-                w * 0.62,
+                w * 0.64,
                 h,
                 GradientDirection::Horizontal,
-                color::hex(0x070B13, 210),
+                color::hex(0x070B13, 224),
                 color::hex(0x070B13, 0),
                 None,
-                12,
+                16,
             );
-            ui.fill(x, y + h - 3.0, w, 3.0, color::hex(0xF59E0B, 55));
+            ui.fill(x, y + h - 2.5, w, 2.5, color::hex(0xF59E0B, 72));
         });
         ui.stroke_rounded(x, y, w, h, 14.0, 1.0, BORDER_STRONG);
     }
@@ -1113,6 +1155,38 @@ impl PcLauncherApp {
         let bw = self.badge(ui, x + 24.0, y + 20.0, "MINECRAFT 26.3  •  CROSS-PLAY", SKY, color::hex(0x0B1221, 210));
         let _ = bw;
 
+        // 1-Click Performance Mode switcher pill (top-right inside Hero)
+        if w >= 660.0 {
+            let is_max_fps = self.cfg.shader_pack.is_empty() && self.cfg.present_mode == "immediate";
+            let is_bal = self.cfg.shader_pack == "freedom_native.hshader" && self.cfg.shader_tier == 0;
+            let is_ultra = self.cfg.shader_pack == "freedom_native.hshader" && self.cfg.shader_tier >= 1;
+            let pw = 258.0;
+            let px = x + w - pw - 20.0;
+            let py = y + 18.0;
+            ui.rounded(px, py, pw, 30.0, 15.0, color::hex(0x080D16, 220));
+            ui.border(px, py, pw, 30.0, 15.0, BORDER_STRONG);
+            let modes = [
+                ("MAX FPS", is_max_fps, ClickAct::ApplyMaxFpsPreset),
+                ("BALANCED", is_bal, ClickAct::ApplyIgpuPreset),
+                ("SHADOWS", is_ultra, ClickAct::SetShaderTier(1)),
+            ];
+            for (idx, (lbl, active, act)) in modes.into_iter().enumerate() {
+                let mx = px + 3.0 + idx as f32 * 84.0;
+                if active {
+                    ui.rounded(mx, py + 3.0, 82.0, 24.0, 12.0, ACCENT);
+                }
+                ui.text_centered(
+                    Face::SemiBold,
+                    9.0,
+                    mx + 41.0,
+                    py + 9.0,
+                    if active { ON_ACCENT } else { TEXT_SEC },
+                    lbl,
+                );
+                self.hits.push(([mx, py + 3.0, 82.0, 24.0], act));
+            }
+        }
+
         ui.text(Face::SemiBold, 28.0, x + 24.0, y + 46.0, TEXT, "Freedom SMP");
         ui.text(
             Face::Regular,
@@ -1123,7 +1197,7 @@ impl PcLauncherApp {
             "Native Desktop Client  •  Java & Native Shaders  •  3D Voice",
         );
 
-        // Action area: Live Downloader bar OR Error retry OR 1-Click Play
+        // Action area: M3 Expressive wavy live downloader bar OR Error retry OR 1-Click Play
         let ay = y + 118.0;
         if self.installing {
             let bar_w = (w - 48.0).max(200.0);
@@ -1132,8 +1206,8 @@ impl PcLauncherApp {
             } else {
                 0.0
             };
-            ui.rounded(x + 24.0, ay, bar_w, 54.0, 10.0, color::hex(0x080D16, 225));
-            ui.border(x + 24.0, ay, bar_w, 54.0, 10.0, ACCENT_BORDER);
+            ui.rounded(x + 24.0, ay, bar_w, 56.0, 12.0, color::hex(0x080D16, 232));
+            ui.border(x + 24.0, ay, bar_w, 56.0, 12.0, ACCENT_BORDER);
             let stage_fit = ui.fit_text(Face::SemiBold, 11.5, &self.install_stage, bar_w - 170.0);
             ui.text(Face::SemiBold, 11.5, x + 38.0, ay + 9.0, TEXT, &stage_fit);
             let stats = if self.install_total > 0 {
@@ -1152,15 +1226,14 @@ impl PcLauncherApp {
             let tr_x = x + 38.0;
             let tr_y = ay + 34.0;
             let tr_w = bar_w - 28.0;
-            ui.rounded(tr_x, tr_y, tr_w, 10.0, 5.0, BG_BTN);
+            let phase = (self.started.elapsed().as_secs_f32() * 0.9).fract();
             if self.install_total > 0 {
-                let fw = (tr_w * frac).max(10.0);
-                ui.rounded(tr_x, tr_y, fw, 10.0, 5.0, if frac > 0.92 { EMERALD } else { ACCENT });
+                ui.m3_wavy_progress(tr_x, tr_y, tr_w, 10.0, frac, phase, false);
             } else {
+                ui.rounded(tr_x, tr_y, tr_w, 10.0, 5.0, BG_BTN);
                 let seg_w = (tr_w * 0.28).max(40.0);
                 let t = (self.started.elapsed().as_secs_f32() * 1.1).fract();
-                let sx = tr_x + (tr_w - seg_w) * t;
-                ui.rounded(sx, tr_y, seg_w, 10.0, 5.0, ACCENT);
+                ui.rounded(tr_x + (tr_w - seg_w) * t, tr_y, seg_w, 10.0, 5.0, ACCENT);
             }
         } else if let Some(err) = self.install_error.clone() {
             self.btn(
@@ -1564,11 +1637,12 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 232.0, 32.0, "Low-RAM 4GB Preset (Fast)", true, None, ClickAct::ApplyLowRamPreset);
-        self.btn(ui, x + 244.0, ry, 232.0, 32.0, "Ryzen / Vega iGPU Preset", false, None, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x, ry, 186.0, 32.0, "MAX FPS (300+ Vanilla)", true, None, ClickAct::ApplyMaxFpsPreset);
+        self.btn(ui, x + 196.0, ry, 198.0, 32.0, "Balanced (Fast Shader)", false, None, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x + 404.0, ry, 174.0, 32.0, "4 GB Safe Preset", false, None, ClickAct::ApplyLowRamPreset);
         let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
-        if total_gb > 0 {
-            ui.text(Face::Mono, 10.5, x + 490.0, ry + 8.0, TEXT_MUTED, &format!("Detected RAM: ~{total_gb} GB"));
+        if total_gb > 0 && w >= 720.0 {
+            ui.text(Face::Mono, 10.0, x + 590.0, ry + 9.0, TEXT_MUTED, &format!("~{total_gb} GB RAM"));
         }
         ry += 44.0;
 
@@ -1578,7 +1652,7 @@ impl PcLauncherApp {
             self.chip(ui, bx, ry + 20.0, 100.0, 30.0, label, self.cfg.graphics_api == id, ClickAct::SetApi(id.to_owned()));
             bx += 110.0;
         }
-        ry += 60.0;
+        ry += 58.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Render Scale");
         let mut sx = x;
@@ -1586,15 +1660,15 @@ impl PcLauncherApp {
             self.chip(ui, sx, ry + 20.0, 68.0, 30.0, &format!("{pct}%"), self.cfg.render_scale == pct, ClickAct::SetRenderScale(pct));
             sx += 76.0;
         }
-        ry += 60.0;
+        ry += 58.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "VSync / Present Mode");
         let mut vx = x;
-        for (id, label) in [("fifo", "Fifo (VSync)"), ("mailbox", "Mailbox"), ("immediate", "Immediate")] {
-            self.chip(ui, vx, ry + 20.0, 128.0, 30.0, label, self.cfg.present_mode == id, ClickAct::SetPresent(id.to_owned()));
-            vx += 138.0;
+        for (id, label) in [("fifo", "Fifo (VSync)"), ("mailbox", "Mailbox (Fast)"), ("immediate", "Immediate (Max)")] {
+            self.chip(ui, vx, ry + 20.0, 134.0, 30.0, label, self.cfg.present_mode == id, ClickAct::SetPresent(id.to_owned()));
+            vx += 144.0;
         }
-        ry += 60.0;
+        ry += 58.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "FPS Cap");
         let mut fx = x;
@@ -1603,7 +1677,7 @@ impl PcLauncherApp {
             self.chip(ui, fx, ry + 20.0, 74.0, 30.0, &lbl, self.cfg.max_fps == fps, ClickAct::SetMaxFps(fps));
             fx += 82.0;
         }
-        ry += 60.0;
+        ry += 58.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Render Distance (Chunks)");
         let mut dx = x;
@@ -1611,15 +1685,49 @@ impl PcLauncherApp {
             self.chip(ui, dx, ry + 20.0, 68.0, 30.0, &format!("{rd}"), self.cfg.render_distance == rd, ClickAct::SetRenderDist(rd));
             dx += 76.0;
         }
-        ry += 60.0;
+        ry += 58.0;
 
-        self.toggle_row(ui, x, ry, w, "Persistent Vulkan PipelineCache", "Speeds up shader compilation on relaunch (self-healing)", self.cfg.pipeline_cache, ClickAct::TogglePipelineCache);
-        ry += 53.0;
-        self.toggle_row(ui, x, ry, w, "Top-Left XYZ + Facing HUD Pill", "Compact live coordinates overlay inside gameplay", self.cfg.show_xyz_hud, ClickAct::ToggleXyzHud);
-        ry += 53.0;
-        self.toggle_row(ui, x, ry, w, "FPS Pill Overlay", "Live FPS counter readout in the HUD", self.cfg.show_fps_pill, ClickAct::ToggleFpsPill);
-        ry += 53.0;
-        self.toggle_row(ui, x, ry, w, "Corner Minimap", "Toggle crisp corner terrain minimap while playing", self.cfg.show_corner_minimap, ClickAct::ToggleCornerMap);
+        // Compact 2-column engine optimization & HUD toggles (fits cleanly without scrolling)
+        let gap = 12.0;
+        let tw = (w - gap) * 0.5;
+        let rows = [
+            (
+                "Entity Culling",
+                "Skip mobs behind walls (huge FPS win)",
+                self.cfg.entity_culling,
+                ClickAct::ToggleEntityCulling,
+                "Shadow Map Cache",
+                "Reuse shadows when sun/view idle",
+                self.cfg.shadow_cache,
+                ClickAct::ToggleShadowCache,
+            ),
+            (
+                "Vulkan PipelineCache",
+                "Faster shader startup on relaunch",
+                self.cfg.pipeline_cache,
+                ClickAct::TogglePipelineCache,
+                "Floating Hub Button",
+                "Clickable 'F · Hub' corner pill",
+                self.cfg.show_floating_hub_btn,
+                ClickAct::ToggleFloatingHubBtn,
+            ),
+            (
+                "XYZ + Facing HUD Pill",
+                "Top-left live coordinates overlay",
+                self.cfg.show_xyz_hud,
+                ClickAct::ToggleXyzHud,
+                "FPS Pill Overlay",
+                "Live FPS readout inside gameplay",
+                self.cfg.show_fps_pill,
+                ClickAct::ToggleFpsPill,
+            ),
+        ];
+        for (l_t, l_d, l_on, l_act, r_t, r_d, r_on, r_act) in rows {
+            self.toggle_row(ui, x, ry, tw, l_t, l_d, l_on, l_act);
+            self.toggle_row(ui, x + tw + gap, ry, tw, r_t, r_d, r_on, r_act);
+            ry += 52.0;
+        }
+        self.toggle_row(ui, x, ry, tw, "Corner Minimap", "Crisp corner terrain minimap", self.cfg.show_corner_minimap, ClickAct::ToggleCornerMap);
     }
 
     fn draw_voice(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -1719,6 +1827,9 @@ impl PcLauncherApp {
         self.auto_join_at = None;
         match act {
             ClickAct::Nav(p) => {
+                if self.page != p {
+                    self.page_changed_at = Instant::now();
+                }
                 self.page = p;
                 self.scroll = 0.0;
                 self.focus = EditField::None;
@@ -1866,6 +1977,18 @@ impl PcLauncherApp {
                 horizon_client::memory_governor::set_pipeline_cache_override(self.cfg.pipeline_cache);
                 self.cfg.save(&self.home);
             }
+            ClickAct::ToggleEntityCulling => {
+                self.cfg.entity_culling = !self.cfg.entity_culling;
+                self.cfg.save(&self.home);
+            }
+            ClickAct::ToggleShadowCache => {
+                self.cfg.shadow_cache = !self.cfg.shadow_cache;
+                self.cfg.save(&self.home);
+            }
+            ClickAct::ToggleFloatingHubBtn => {
+                self.cfg.show_floating_hub_btn = !self.cfg.show_floating_hub_btn;
+                self.cfg.save(&self.home);
+            }
             ClickAct::ToggleXyzHud => {
                 self.cfg.show_xyz_hud = !self.cfg.show_xyz_hud;
                 self.cfg.save(&self.home);
@@ -1878,6 +2001,23 @@ impl PcLauncherApp {
                 self.cfg.show_corner_minimap = !self.cfg.show_corner_minimap;
                 self.cfg.save(&self.home);
             }
+            ClickAct::ApplyMaxFpsPreset => {
+                let low_ram = freedom_pc::is_low_ram_pc();
+                self.cfg.graphics_api = "auto".to_owned();
+                self.cfg.shader_pack = String::new();
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.render_scale = if low_ram { 75 } else { 90 };
+                self.cfg.present_mode = "immediate".to_owned();
+                self.cfg.max_fps = 0;
+                self.cfg.render_distance = if low_ram { 6 } else { 8 };
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
+                self.cfg.pipeline_cache = true;
+                self.cfg.perf_profile_version = 2;
+                self.cfg.save(&self.home);
+                self.show_toast("MAX FPS enabled (Vanilla, Immediate, Uncapped, Culling ON)", EMERALD);
+            }
             ClickAct::ApplyLowRamPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
@@ -1885,14 +2025,17 @@ impl PcLauncherApp {
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.render_scale = 75;
-                self.cfg.present_mode = "fifo".to_owned();
-                self.cfg.max_fps = 60;
+                self.cfg.present_mode = "mailbox".to_owned();
+                self.cfg.max_fps = 0;
                 self.cfg.render_distance = 6;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.pipeline_cache = true;
+                self.cfg.perf_profile_version = 2;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Applied 4 GB Low-RAM Preset (Fast, 75%, 60 FPS)", EMERALD);
+                self.show_toast("Applied 4 GB Safe Preset (Fast, 75%, Mailbox Uncapped)", EMERALD);
             }
             ClickAct::CopyLastCrash => {
                 if let Some((_, body)) = &self.last_crash {
@@ -1904,17 +2047,23 @@ impl PcLauncherApp {
                 }
             }
             ClickAct::ApplyIgpuPreset => {
+                let low_ram = freedom_pc::is_low_ram_pc();
                 self.cfg.graphics_api = "auto".to_owned();
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.shader_tier = 1;
-                self.cfg.render_scale = 90;
-                self.cfg.present_mode = "fifo".to_owned();
-                self.cfg.max_fps = 120;
-                self.cfg.render_distance = 8;
+                self.cfg.shader_tier = 0;
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.render_scale = if low_ram { 75 } else { 90 };
+                self.cfg.present_mode = "mailbox".to_owned();
+                self.cfg.max_fps = 0;
+                self.cfg.render_distance = if low_ram { 6 } else { 8 };
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
+                self.cfg.perf_profile_version = 2;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Applied Ryzen / Vega iGPU preset (Balanced shadows)", EMERALD);
+                self.show_toast("Balanced mode (Fast Shader, Mailbox Uncapped, Culling ON)", EMERALD);
             }
             ClickAct::CycleMicDevice => {
                 if self.mic_devices.is_empty() {
@@ -2268,7 +2417,8 @@ impl ApplicationHandler for PcLauncherApp {
             self.try_launch(join_smp, event_loop);
             return;
         }
-        if self.installing {
+        let animating_page = self.page_changed_at.elapsed() < Duration::from_millis(280);
+        if self.installing || animating_page {
             self.dirty = true;
         }
         if let Some((_, _, until)) = &self.toast
@@ -2320,7 +2470,7 @@ impl ApplicationHandler for PcLauncherApp {
         {
             w.request_redraw();
         }
-        let wait_ms = if self.smoke_test {
+        let wait_ms = if self.smoke_test || animating_page {
             16
         } else if self.installing {
             50

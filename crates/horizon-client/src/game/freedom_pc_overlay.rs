@@ -135,6 +135,7 @@ enum BgUpdate {
 #[derive(Clone, Debug)]
 enum HitAct {
     CloseOverlay,
+    OpenHub,
     Tab(HubTab),
     Focus(InputBox),
     ShopCat(usize),
@@ -441,6 +442,19 @@ impl FreedomPcState {
             })
             .collect()
     }
+
+    pub(super) fn hub_pill_hit(&self, cursor: (f32, f32)) -> bool {
+        if self.overlay_open() || !self.cfg.show_floating_hub_btn {
+            return false;
+        }
+        let (scale, density) = self.last_hit_transform;
+        let density = density.max(1.0);
+        let p = (cursor.0 * scale / density, cursor.1 * scale / density);
+        self.hits
+            .iter()
+            .rev()
+            .any(|(r, a)| matches!(a, HitAct::OpenHub) && hit_rect(p, *r))
+    }
 }
 
 impl Game<'_> {
@@ -698,7 +712,7 @@ impl Game<'_> {
     }
 
     pub(super) fn freedom_pc_click(&mut self) -> bool {
-        if !self.freedom_pc.overlay_open() {
+        if !self.freedom_pc.overlay_open() && !self.freedom_pc.hub_pill_hit(self.cursor) {
             return false;
         }
         // Transform Minecraft GUI pixels to Ui dp coordinates identically to `Ui::new`.
@@ -723,6 +737,18 @@ impl Game<'_> {
     fn freedom_pc_action(&mut self, act: HitAct) {
         let username = self.options.player_name();
         match act {
+            HitAct::OpenHub => {
+                self.freedom_pc.hub_open = true;
+                self.freedom_pc.map_open = false;
+                self.freedom_pc.focus = InputBox::None;
+                self.freedom_pc.lock = None;
+                self.freedom_pc.qty_card = None;
+                self.capture(false);
+                if self.freedom_pc.session.mode == SessionMode::FreedomSmp {
+                    let user = self.options.player_name();
+                    self.freedom_pc.spawn_native_refresh(&user);
+                }
+            }
             HitAct::CloseOverlay => {
                 self.freedom_pc.hub_open = false;
                 self.freedom_pc.map_open = false;
@@ -1125,7 +1151,8 @@ impl Game<'_> {
             ui.text(Face::Mono, 9.5, 24.0, 37.5, TEXT_SEC, v_lbl);
         }
 
-        // Crisp corner minimap (when open world + not fullscreen map)
+        // Crisp corner minimap + floating `F · Hub` button (Android floating orb counterpart)
+        let mut right_y = 10.0f32;
         if !self.ui.hide_gui
             && self.freedom_pc.cfg.show_corner_minimap
             && !self.freedom_pc.map_open
@@ -1133,10 +1160,30 @@ impl Game<'_> {
         {
             let ms = 96.0f32;
             let mx = ui.w - ms - 10.0;
-            let my = 10.0;
+            let my = right_y;
             self.freedom_pc.map.draw_map_surface(&mut ui, [mx, my, ms, ms], 4, false);
             ui.border(mx, my, ms, ms, 8.0, BORDER);
             ui.rounded(mx + ms * 0.5 - 2.5, my + ms * 0.5 - 2.5, 5.0, 5.0, 2.5, ACCENT);
+            right_y += ms + 8.0;
+        }
+        if !self.ui.hide_gui
+            && self.freedom_pc.cfg.show_floating_hub_btn
+            && !self.freedom_pc.map_open
+            && !self.freedom_pc.hub_open
+            && !self.debug
+        {
+            let bw = 96.0f32;
+            let bh = 28.0f32;
+            let bx = ui.w - bw - 10.0;
+            let by = right_y;
+            let hovered = hit_rect(ui.cursor, [bx, by, bw, bh]);
+            ui.rounded(bx, by, bw, bh, 14.0, if hovered { color::hex(0x162033, 240) } else { color::hex(0x0B1120, 200) });
+            ui.border(bx, by, bw, bh, 14.0, if hovered { ACCENT } else { color::hex(0xF59E0B, 115) });
+            ui.rounded(bx + 4.0, by + 4.0, 20.0, 20.0, 10.0, ACCENT);
+            ui.text_centered(Face::SemiBold, 11.5, bx + 14.0, by + 6.5, ON_ACCENT, "F");
+            ui.text(Face::SemiBold, 10.5, bx + 29.0, by + 7.0, TEXT, "Hub");
+            ui.text(Face::Mono, 8.5, bx + 54.0, by + 8.5, TEXT_SEC, "R-Shf");
+            self.freedom_pc.hits.push(([bx, by, bw, bh], HitAct::OpenHub));
         }
 
         // Fullscreen 2D/2.5D Map (`N`)
