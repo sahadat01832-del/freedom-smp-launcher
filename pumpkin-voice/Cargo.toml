@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/pumpkin-voice-core",
     "crates/pumpkin-voice-jni",
+    "crates/pumpkin-voice-relay",
 ]
 
 [profile.release]

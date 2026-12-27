@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'pumpkin-voice/Cargo.toml'
       - 'pumpkin-voice/crates/pumpkin-voice-core/**'
       - 'pumpkin-voice/crates/pumpkin-voice-relay/**'
       - '.github/workflows/voice-relay-armv7.yml'
@@ -40,18 +41,18 @@ jobs:
       - name: Run relay unit tests (host)
         shell: bash
         run: |
-          cargo test --manifest-path pumpkin-voice/crates/pumpkin-voice-relay/Cargo.toml -- --nocapture
+          cargo test --manifest-path pumpkin-voice/Cargo.toml -p pumpkin-voice-relay -- --nocapture
 
       - name: Build release pumpkin-voice-relay (armv7)
         shell: bash
         run: |
-          cargo build --release --target armv7-linux-androideabi --manifest-path pumpkin-voice/crates/pumpkin-voice-relay/Cargo.toml
-          ls -lh pumpkin-voice/crates/pumpkin-voice-relay/target/armv7-linux-androideabi/release/pumpkin-voice-relay
-          file pumpkin-voice/crates/pumpkin-voice-relay/target/armv7-linux-androideabi/release/pumpkin-voice-relay
+          cargo build --release --target armv7-linux-androideabi --manifest-path pumpkin-voice/Cargo.toml -p pumpkin-voice-relay
+          ls -lh pumpkin-voice/target/armv7-linux-androideabi/release/pumpkin-voice-relay
+          file pumpkin-voice/target/armv7-linux-androideabi/release/pumpkin-voice-relay
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: pumpkin-voice-relay-armv7
-          path: pumpkin-voice/crates/pumpkin-voice-relay/target/armv7-linux-androideabi/release/pumpkin-voice-relay
+          path: pumpkin-voice/target/armv7-linux-androideabi/release/pumpkin-voice-relay
           retention-days: 14

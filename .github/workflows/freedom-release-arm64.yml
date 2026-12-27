@@ -155,7 +155,7 @@ jobs:
         run: |
           cargo test -p horizon-shader-api --lib --test bundled_shaders -- --nocapture
           cargo test -p horizon-client-render --lib -- shader_compat_tests mesher::greedy::tests memory_governor::tests gfx::terrain_source::tests gfx::native_material::tests gfx::upload_budget::tests gfx::tests::android_multi_draw_capability_policy title_edition::tests --nocapture
-          cargo test -p horizon-client --lib -- freedom_bridge::bridge_codec_tests --nocapture
+          cargo test -p horizon-client --no-default-features --lib -- freedom_bridge::bridge_codec_tests --nocapture
 
       - name: Build libhorizon_android.so (aarch64-linux-android release)
         if: ${{ !inputs.skip_rust }}
