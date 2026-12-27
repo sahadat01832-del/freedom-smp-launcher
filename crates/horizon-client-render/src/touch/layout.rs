@@ -531,9 +531,6 @@ pub struct Settings {
     #[serde(deserialize_with = "deserialize_layouts")]
     pub layouts: [[Placement; 14]; 3],
 }
-fn default_true() -> bool {
-    true
-}
 fn default_profile_name() -> String {
     "default".into()
 }
