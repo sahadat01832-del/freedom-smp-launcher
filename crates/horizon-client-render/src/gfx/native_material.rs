@@ -347,13 +347,21 @@ fn vanilla_terrain(sprite_arrays: usize) -> String {
         PREFIX,
     );
     let mut out = String::with_capacity(raw.len());
+    let mut skip_solid_finish = false;
     for line in raw.split_inclusive('\n') {
+        if skip_solid_finish {
+            if line.trim_end() == "}" {
+                skip_solid_finish = false;
+            }
+            continue;
+        }
         let trimmed = line.trim_start();
         if trimmed.starts_with("@group(0) @binding(12) var horizon_terrain_emission_thresholds:") {
             continue;
         }
-        if trimmed.contains("textureLoad(horizon_terrain_emission_thresholds,") {
-            out += "        let t = vec4<f32>(0.0);\n";
+        if trimmed.starts_with("fn horizon_terrain_solid_finish(") {
+            out += "fn horizon_terrain_solid_finish(in: horizon_terrain_TerrainOut, texel: vec4<f32>, color: vec4<f32>) -> vec4<f32> {\n    return horizon_terrain_apply_fog(vec4(color.rgb, 1.0), in.spherical, in.cylindrical);\n}\n";
+            skip_solid_finish = true;
             continue;
         }
         let mut drop_decl = false;
