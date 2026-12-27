@@ -127,8 +127,8 @@ mod tests {
             2,
             512 << 10,
             true,
-            Duration::millis(16),
-            Duration::millis(10),
+            Duration::from_millis(16),
+            Duration::from_millis(10),
             true,
         );
         assert!(budget.allows(2 << 20, Duration::ZERO));
