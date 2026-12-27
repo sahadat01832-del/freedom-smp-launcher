@@ -1,5 +1,9 @@
 //! Horizon: native Rust client for Minecraft Java Edition 26.3 gameplay.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(windows, not(debug_assertions), feature = "desktop-voice"),
+    windows_subsystem = "windows"
+)]
 mod game;
 
 use horizon_client::{crash, logging};

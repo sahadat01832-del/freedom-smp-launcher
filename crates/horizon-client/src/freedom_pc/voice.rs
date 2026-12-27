@@ -10,7 +10,7 @@
 //! Codec matches `pumpkin-voice-core/src/codec.rs` 1-to-1 (IMA-ADPCM 16 kHz / 320 samples).
 
 use std::collections::VecDeque;
-use std::net::{ToSocketAddrs, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
@@ -185,7 +185,6 @@ impl Default for VoiceSnapshot {
 }
 
 struct SharedState {
-    running: AtomicBool,
     connected: AtomicBool,
     muted: AtomicBool,
     open_mic: AtomicBool,
@@ -205,7 +204,6 @@ struct SharedState {
 impl SharedState {
     fn new() -> Self {
         Self {
-            running: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             open_mic: AtomicBool::new(false),
@@ -250,6 +248,8 @@ pub fn list_input_devices() -> Vec<String> {
 /// Holds the active background UDP + audio threads for the current server room.
 pub struct VoiceEngine {
     shared: Arc<SharedState>,
+    /// Per-connection stop flag so an old RX thread can never leak into a new server room.
+    stop_flag: Arc<AtomicBool>,
     socket: Option<UdpSocket>,
     relay_addr: Option<std::net::SocketAddr>,
     room_id: String,
@@ -275,6 +275,7 @@ impl VoiceEngine {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(SharedState::new()),
+            stop_flag: Arc::new(AtomicBool::new(true)),
             socket: None,
             relay_addr: None,
             room_id: String::new(),
@@ -283,6 +284,16 @@ impl VoiceEngine {
             #[cfg(feature = "desktop-voice")]
             _streams: None,
         }
+    }
+
+    /// Lock-free atomic flags for per-frame HUD pill without locking mutexes or cloning roster.
+    pub fn hud_flags(&self) -> (bool, bool, bool, bool) {
+        (
+            self.shared.connected.load(Ordering::Relaxed),
+            self.shared.speaking.load(Ordering::Relaxed),
+            self.shared.muted.load(Ordering::Relaxed),
+            self.shared.open_mic.load(Ordering::Relaxed),
+        )
     }
 
     pub fn apply_settings(
@@ -354,16 +365,8 @@ impl VoiceEngine {
             self.shared.set_status("Waiting for server room");
             return;
         }
-        let Some(addr) = format!("{}:{}", host.trim(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
-            self.shared.set_status("Relay DNS failed");
-            return;
-        };
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-            self.shared.set_status("UDP bind failed");
+        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host, port) else {
+            self.shared.set_status("Voice relay unreachable");
             return;
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
@@ -376,10 +379,11 @@ impl VoiceEngine {
             return;
         };
 
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = stop.clone();
         self.room_id = room_id.to_owned();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
-        self.shared.running.store(true, Ordering::Release);
         self.shared.connected.store(false, Ordering::Release);
         self.shared.set_status(format!("Joining room {room_id}..."));
 
@@ -390,12 +394,12 @@ impl VoiceEngine {
         let room = room_id.to_owned();
         let user = username.to_owned();
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
-            recv_loop(rx_sock, addr, shared, Some((room, user)));
+            recv_loop(rx_sock, addr, shared, stop, RetryMode::External { room, user });
         });
 
         #[cfg(feature = "desktop-voice")]
         {
-            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), mic_device);
+            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), self.stop_flag.clone(), mic_device);
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
@@ -418,16 +422,8 @@ impl VoiceEngine {
             self.shared.set_status("Waiting for /voice code");
             return;
         }
-        let Some(addr) = format!("{}:{}", host.trim(), port)
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-        else {
+        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host, port) else {
             self.shared.set_status("Voice relay unreachable");
-            return;
-        };
-        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-            self.shared.set_status("UDP bind failed");
             return;
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
@@ -438,10 +434,11 @@ impl VoiceEngine {
             return;
         };
 
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = stop.clone();
         self.room_id = "freedom_smp".to_owned();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
-        self.shared.running.store(true, Ordering::Release);
         self.shared.connected.store(false, Ordering::Release);
         self.shared.set_status("Pairing with Freedom Voice...");
 
@@ -449,13 +446,15 @@ impl VoiceEngine {
         let _ = tx_sock.send_to(&pair, addr);
 
         let shared = self.shared.clone();
+        let code_owned = code.to_owned();
+        let user_owned = username.to_owned();
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
-            recv_loop(rx_sock, addr, shared, None);
+            recv_loop(rx_sock, addr, shared, stop, RetryMode::Pair { code: code_owned, user: user_owned });
         });
 
         #[cfg(feature = "desktop-voice")]
         {
-            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), mic_device);
+            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), self.stop_flag.clone(), mic_device);
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
@@ -465,7 +464,7 @@ impl VoiceEngine {
 
     /// Sends periodic position updates (`PKT_EXT_POS`) and keepalive pings (`PKT_PING`).
     pub fn tick_position(&mut self, dim_code: u8, x: f64, y: f64, z: f64) {
-        if !self.shared.running.load(Ordering::Relaxed)
+        if self.stop_flag.load(Ordering::Relaxed)
             || !self.shared.connected.load(Ordering::Relaxed)
         {
             return;
@@ -509,9 +508,11 @@ impl VoiceEngine {
     }
 
     pub fn disconnect(&mut self) {
-        self.shared.running.store(false, Ordering::Release);
+        self.stop_flag.store(true, Ordering::Release);
+        self.stop_flag = Arc::new(AtomicBool::new(true));
         self.shared.connected.store(false, Ordering::Release);
         self.shared.speaking.store(false, Ordering::Release);
+        self.shared.ptt_held.store(false, Ordering::Release);
         self.socket = None;
         self.relay_addr = None;
         self.room_id.clear();
@@ -520,6 +521,9 @@ impl VoiceEngine {
             self._streams = None;
         }
         if let Ok(mut g) = self.shared.roster.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.shared.active_speaker.lock() {
             g.clear();
         }
         if let Ok(mut g) = self.shared.playback_stereo.lock() {
@@ -601,18 +605,27 @@ pub fn parse_roster(payload: &[u8]) -> Vec<RosterEntry> {
     out
 }
 
+enum RetryMode {
+    External { room: String, user: String },
+    Pair { code: String, user: String },
+}
+
 fn recv_loop(
     sock: UdpSocket,
     addr: std::net::SocketAddr,
     shared: Arc<SharedState>,
-    ext_retry: Option<(String, String)>,
+    stop: Arc<AtomicBool>,
+    retry_mode: RetryMode,
 ) {
     let mut buf = [0u8; 1500];
     let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
-    while shared.running.load(Ordering::Acquire) {
+    let mut last_retry = Instant::now();
+    let mut pair_retries = 0u8;
+    while !stop.load(Ordering::Acquire) {
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) => {
-                if n < 5 || buf[0..4] != MAGIC {
+            Ok((n, src)) => {
+                // Only accept packets from the relay we connected to (blocks spoofed replies).
+                if src != addr || n < 5 || buf[0..4] != MAGIC {
                     continue;
                 }
                 let ptype = buf[4];
@@ -636,7 +649,10 @@ fn recv_loop(
                     }
                     PKT_EXT_OK => {
                         shared.connected.store(true, Ordering::Release);
-                        let room_label = ext_retry.as_ref().map_or("external", |(r, _)| r.as_str());
+                        let room_label = match &retry_mode {
+                            RetryMode::External { room, .. } => room.as_str(),
+                            RetryMode::Pair { .. } => "freedom_smp",
+                        };
                         shared.set_status(format!("Isolated Voice ({room_label})"));
                     }
                     PKT_ROSTER => {
@@ -687,12 +703,31 @@ fn recv_loop(
                     _ => {}
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                // Back off on Windows WSAECONNRESET (10054) to prevent 100% CPU spin & packet flood.
+                let is_reset = e.kind() == std::io::ErrorKind::ConnectionReset;
+                if is_reset {
+                    thread::sleep(Duration::from_millis(80));
+                }
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 if !shared.connected.load(Ordering::Relaxed)
-                    && let Some((room, user)) = &ext_retry
+                    && last_retry.elapsed() >= Duration::from_millis(900)
                 {
-                    let retry = encode_ext_join(room, user, 0, 0.0, 64.0, 0.0);
-                    let _ = sock.send_to(&retry, addr);
+                    last_retry = Instant::now();
+                    match &retry_mode {
+                        RetryMode::External { room, user } => {
+                            let retry = encode_ext_join(room, user, 0, 0.0, 64.0, 0.0);
+                            let _ = sock.send_to(&retry, addr);
+                        }
+                        RetryMode::Pair { code, user } if pair_retries < 8 => {
+                            pair_retries += 1;
+                            let retry = encode_pair_req(code, user);
+                            let _ = sock.send_to(&retry, addr);
+                        }
+                        RetryMode::Pair { .. } => {}
+                    }
                 }
             }
         }
@@ -704,10 +739,22 @@ fn start_audio_streams(
     tx_sock: UdpSocket,
     addr: std::net::SocketAddr,
     shared: Arc<SharedState>,
+    stop: Arc<AtomicBool>,
     mic_name: &str,
 ) -> Option<AudioStreams> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
+
+    // Dedicated UDP sender thread so real-time audio callbacks never block on socket I/O.
+    let (tx_pkt, rx_pkt) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let _ = thread::Builder::new().name("freedom-pc-voice-tx".into()).spawn(move || {
+        while let Ok(pkt) = rx_pkt.recv() {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = tx_sock.send_to(&pkt, addr);
+        }
+    });
 
     // Capture stream (gracefully optional if no mic exists).
     let in_dev = if !mic_name.trim().is_empty() {
@@ -723,100 +770,193 @@ fn start_audio_streams(
         let cfg = dev.default_input_config().ok()?;
         let channels = cfg.channels() as usize;
         let in_rate = cfg.sample_rate().0;
-        let ratio = (in_rate as f64 / f64::from(SAMPLE_RATE)).max(0.5);
+        let ratio = (in_rate as f64 / f64::from(SAMPLE_RATE)).max(0.25);
         let shared_in = shared.clone();
         let mut frac = 0.0f64;
         let mut frame = Vec::with_capacity(FRAME_SAMPLES);
         let mut enc = AdpcmState::default();
         let mut adpcm = Vec::with_capacity(164);
-        let mut pkt = Vec::with_capacity(180);
 
         let stream = match cfg.sample_format() {
-            cpal::SampleFormat::F32 => dev
-                .build_input_stream(
+            cpal::SampleFormat::F32 => {
+                let tx = tx_pkt.clone();
+                dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[f32], _| {
-                        push_captured_f32(
-                            data,
+                        push_captured_iter(
+                            data.iter().copied(),
                             channels,
                             ratio,
                             &mut frac,
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
-                            &mut pkt,
-                            &tx_sock,
-                            addr,
+                            &tx,
                             &shared_in,
                         );
                     },
                     |e| log::debug!("[FreedomVoice] mic err: {e}"),
                     None,
                 )
-                .ok()?,
-            cpal::SampleFormat::I16 => dev
-                .build_input_stream(
+                .ok()?
+            }
+            cpal::SampleFormat::I16 => {
+                let tx = tx_pkt.clone();
+                dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[i16], _| {
-                        let tmp: Vec<f32> = data.iter().map(|&s| f32::from(s) / 32768.0).collect();
-                        push_captured_f32(
-                            &tmp,
+                        push_captured_iter(
+                            data.iter().map(|&s| f32::from(s) / 32768.0),
                             channels,
                             ratio,
                             &mut frac,
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
-                            &mut pkt,
-                            &tx_sock,
-                            addr,
+                            &tx,
                             &shared_in,
                         );
                     },
                     |e| log::debug!("[FreedomVoice] mic err: {e}"),
                     None,
                 )
-                .ok()?,
+                .ok()?
+            }
+            cpal::SampleFormat::I32 => {
+                let tx = tx_pkt.clone();
+                dev.build_input_stream(
+                    &cfg.into(),
+                    move |data: &[i32], _| {
+                        push_captured_iter(
+                            data.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32),
+                            channels,
+                            ratio,
+                            &mut frac,
+                            &mut frame,
+                            &mut enc,
+                            &mut adpcm,
+                            &tx,
+                            &shared_in,
+                        );
+                    },
+                    |e| log::debug!("[FreedomVoice] mic err: {e}"),
+                    None,
+                )
+                .ok()?
+            }
+            cpal::SampleFormat::U16 => {
+                let tx = tx_pkt.clone();
+                dev.build_input_stream(
+                    &cfg.into(),
+                    move |data: &[u16], _| {
+                        push_captured_iter(
+                            data.iter().map(|&s| (f32::from(s) - 32768.0) / 32768.0),
+                            channels,
+                            ratio,
+                            &mut frac,
+                            &mut frame,
+                            &mut enc,
+                            &mut adpcm,
+                            &tx,
+                            &shared_in,
+                        );
+                    },
+                    |e| log::debug!("[FreedomVoice] mic err: {e}"),
+                    None,
+                )
+                .ok()?
+            }
             _ => return None,
         };
         stream.play().ok()?;
         Some(stream)
     });
 
-    // Playback stream (gracefully optional on headless systems).
+    // Playback stream supports F32, I16, I32, U16 (covers Windows WASAPI/DirectSound & Linux ALSA).
     let output = host.default_output_device().and_then(|dev| {
         let cfg = dev.default_output_config().ok()?;
-        let channels = cfg.channels() as usize;
+        let channels = cfg.channels().max(1) as usize;
         let out_rate = cfg.sample_rate().0;
         let step = f64::from(SAMPLE_RATE) / out_rate.max(1) as f64;
         let shared_out = shared;
         let mut phase = 0.0f64;
         let mut cur = (0.0f32, 0.0f32);
+        let mut fill_f32 = move |out_frames: usize, write_sample: &mut dyn FnMut(usize, usize, f32)| {
+            let Ok(mut q) = shared_out.playback_stereo.lock() else {
+                for fi in 0..out_frames {
+                    for ci in 0..channels {
+                        write_sample(fi, ci, 0.0);
+                    }
+                }
+                return;
+            };
+            for fi in 0..out_frames {
+                phase += step;
+                while phase >= 1.0 {
+                    phase -= 1.0;
+                    cur = q.pop_front().unwrap_or((0.0, 0.0));
+                }
+                if channels >= 2 {
+                    write_sample(fi, 0, cur.0);
+                    write_sample(fi, 1, cur.1);
+                    for ci in 2..channels {
+                        write_sample(fi, ci, 0.0);
+                    }
+                } else {
+                    write_sample(fi, 0, (cur.0 + cur.1) * 0.5);
+                }
+            }
+        };
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::F32 => dev
                 .build_output_stream(
                     &cfg.into(),
                     move |out: &mut [f32], _| {
-                        let Ok(mut q) = shared_out.playback_stereo.lock() else {
-                            out.fill(0.0);
-                            return;
-                        };
-                        for ch_frame in out.chunks_mut(channels.max(1)) {
-                            phase += step;
-                            while phase >= 1.0 {
-                                phase -= 1.0;
-                                cur = q.pop_front().unwrap_or((0.0, 0.0));
-                            }
-                            if channels >= 2 {
-                                ch_frame[0] = cur.0;
-                                ch_frame[1] = cur.1;
-                                for extra in &mut ch_frame[2..] {
-                                    *extra = 0.0;
-                                }
-                            } else if let Some(m) = ch_frame.first_mut() {
-                                *m = (cur.0 + cur.1) * 0.5;
-                            }
-                        }
+                        let frames = out.len() / channels;
+                        fill_f32(frames, &mut |fi, ci, v| {
+                            out[fi * channels + ci] = v;
+                        });
+                    },
+                    |e| log::debug!("[FreedomVoice] spk err: {e}"),
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::I16 => dev
+                .build_output_stream(
+                    &cfg.into(),
+                    move |out: &mut [i16], _| {
+                        let frames = out.len() / channels;
+                        fill_f32(frames, &mut |fi, ci, v| {
+                            out[fi * channels + ci] = (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        });
+                    },
+                    |e| log::debug!("[FreedomVoice] spk err: {e}"),
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::I32 => dev
+                .build_output_stream(
+                    &cfg.into(),
+                    move |out: &mut [i32], _| {
+                        let frames = out.len() / channels;
+                        fill_f32(frames, &mut |fi, ci, v| {
+                            out[fi * channels + ci] =
+                                (f64::from(v.clamp(-1.0, 1.0)) * 2_147_483_647.0) as i32;
+                        });
+                    },
+                    |e| log::debug!("[FreedomVoice] spk err: {e}"),
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::U16 => dev
+                .build_output_stream(
+                    &cfg.into(),
+                    move |out: &mut [u16], _| {
+                        let frames = out.len() / channels;
+                        fill_f32(frames, &mut |fi, ci, v| {
+                            out[fi * channels + ci] =
+                                ((v.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16;
+                        });
                     },
                     |e| log::debug!("[FreedomVoice] spk err: {e}"),
                     None,
@@ -835,17 +975,16 @@ fn start_audio_streams(
 }
 
 #[cfg(feature = "desktop-voice")]
-fn push_captured_f32(
-    interleaved: &[f32],
+#[allow(clippy::too_many_arguments)]
+fn push_captured_iter(
+    mut samples: impl Iterator<Item = f32>,
     channels: usize,
     ratio: f64,
     frac: &mut f64,
     frame: &mut Vec<i16>,
     enc: &mut AdpcmState,
     adpcm: &mut Vec<u8>,
-    pkt: &mut Vec<u8>,
-    sock: &UdpSocket,
-    addr: std::net::SocketAddr,
+    tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     shared: &SharedState,
 ) {
     let ch = channels.max(1);
@@ -859,13 +998,25 @@ fn push_captured_f32(
     }
     let gain = shared.mic_gain_x100.load(Ordering::Relaxed) as f32 / 100.0;
     let gate = shared.noise_gate_x1000.load(Ordering::Relaxed) as f32 / 1000.0;
-    for chunk in interleaved.chunks(ch) {
+    loop {
+        let mut sum = 0.0f32;
+        let mut got = 0usize;
+        for _ in 0..ch {
+            let Some(s) = samples.next() else {
+                break;
+            };
+            sum += s;
+            got += 1;
+        }
+        if got == 0 {
+            break;
+        }
+        let mono = (sum / got as f32 * gain).clamp(-1.0, 1.0);
         *frac += 1.0;
-        if *frac >= ratio {
+        // Handles both downsampling (>16 kHz) and upsampling (<16 kHz, e.g., 8 kHz Bluetooth HFP).
+        while *frac >= ratio {
             *frac -= ratio;
-            let mono = chunk.iter().copied().sum::<f32>() / ch as f32;
-            let scaled = (mono * gain).clamp(-1.0, 1.0);
-            frame.push((scaled * 32767.0) as i16);
+            frame.push((mono * 32767.0) as i16);
             if frame.len() >= FRAME_SAMPLES {
                 let rms = (frame
                     .iter()
@@ -880,7 +1031,7 @@ fn push_captured_f32(
                     shared.speaking.store(true, Ordering::Relaxed);
                     enc.encode_frame(frame, adpcm);
                     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-                    pkt.clear();
+                    let mut pkt = Vec::with_capacity(12 + adpcm.len());
                     pkt.extend_from_slice(&MAGIC);
                     pkt.push(PKT_AUDIO_UP);
                     pkt.extend_from_slice(&seq.to_le_bytes());
@@ -888,7 +1039,7 @@ fn push_captured_f32(
                     pkt.push(0);
                     pkt.extend_from_slice(&(adpcm.len() as u16).to_le_bytes());
                     pkt.extend_from_slice(adpcm);
-                    let _ = sock.send_to(pkt, addr);
+                    let _ = tx.try_send(pkt);
                 } else {
                     shared.speaking.store(false, Ordering::Relaxed);
                 }

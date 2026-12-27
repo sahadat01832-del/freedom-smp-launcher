@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.5.2";
-pub const LAUNCHER_VERSION_CODE: u32 = 43;
+pub const LAUNCHER_VERSION: &str = "2.5.3";
+pub const LAUNCHER_VERSION_CODE: u32 = 44;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -46,12 +46,12 @@ pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
 pub const PC_CHANGELOG: [&str; 6] = [
-    "v2.5.1 PC Edition — First official native Rust Windows x64 & Linux x64 release.",
-    "Flat-dark Obsidian pre-game launcher with live status, Shaders, Mods, Skins, Voice & Auto-Updater.",
-    "Freedom Native Shader defaults to Balanced (512px shadows) on desktop; Ultra adds 1024px + planar water mirror.",
-    "In-game Freedom Hub (Right Shift / F8): Smart Shop, Fair Trade, Pay, Teams, Skins, Commands & Admin.",
-    "Per-server auto-isolation (Freedom SMP / FreedomBridge / External) with Lock modal & clipboard link.",
-    "Cross-server isolated 3D/Team Voice (V PTT/Open-Mic, M Mute) + 2D/2.5D Map (N) & XYZ HUD.",
+    "v2.5.3 PC Edition — Windows no-console GUI, %APPDATA%/%LOCALAPPDATA% auto-detect & real folder picker.",
+    "4 GB Low-RAM auto-tuning (Fast shadowless, 75% scale, 60 FPS cap) + idle launcher CPU/GPU fix.",
+    "Fixed overlay click scaling, singleplayer voice isolation, PNG bomb guard & Windows UDP storm.",
+    "Freedom Security Hub reports: device info, active server, playtime heartbeat & crash uploader.",
+    "Freedom Native Shader (Fast / Balanced / Ultra) + 30+ synced skins + official mods toggles.",
+    "Freedom Hub (Right Shift / F8), 2D/2.5D Map (N), 3D/Team Voice (V/M) & F11 fullscreen.",
 ];
 
 /// Persistent desktop configuration saved to `<game_home>/freedom-pc.json`.
@@ -100,6 +100,7 @@ pub struct PcConfig {
 
 impl Default for PcConfig {
     fn default() -> Self {
+        let low_ram = is_low_ram_pc();
         Self {
             username: String::new(),
             auto_join_smp: false,
@@ -108,21 +109,22 @@ impl Default for PcConfig {
             skin_id: "freedom_knight.png".to_owned(),
             skin_model: "classic".to_owned(),
             shader_pack: "freedom_native.hshader".to_owned(),
-            // Desktop iGPU sweet spot (Ryzen 5 3400G / Vega 11, 8 GB RAM): Balanced 512px shadows.
-            shader_tier: 1,
+            // Auto-tune for 4 GB RAM PCs (Fast shadowless, 75% scale, 60 FPS, RD 6);
+            // >= 6 GB PCs default to Balanced 512px shadows.
+            shader_tier: if low_ram { 0 } else { 1 },
             shader_style: 0,
-            waving_world: true,
-            bloom: true,
+            waving_world: !low_ram,
+            bloom: !low_ram,
             fog_density: 1.0,
             graphics_api: "auto".to_owned(),
             present_mode: "fifo".to_owned(),
-            render_scale: 100,
-            max_fps: 120,
-            render_distance: 8,
+            render_scale: if low_ram { 75 } else { 100 },
+            max_fps: if low_ram { 60 } else { 120 },
+            render_distance: if low_ram { 6 } else { 8 },
             pipeline_cache: true,
             show_xyz_hud: true,
             show_fps_pill: true,
-            show_corner_minimap: true,
+            show_corner_minimap: !low_ram,
             map_3d_mode: false,
             map_show_location: true,
             voice_host: DEFAULT_VOICE_HOST.to_owned(),
@@ -325,39 +327,93 @@ pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
     installed
 }
 
-/// Checks whether a directory holds valid prepared Horizon 26.3 resources.
-pub fn is_valid_resources_dir(dir: &Path) -> bool {
-    dir.join("horizon-resources.json").is_file()
+/// Checks whether a directory holds valid prepared Horizon 26.3 resources and reports the first missing piece.
+pub fn verify_resources_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("Folder does not exist: {}", dir.display()));
+    }
+    const REQUIRED_FILES: [&str; 5] = [
+        "horizon-resources.json",
+        "block-tags.json",
+        "facts.json",
+        "items.json",
+        "registries.json",
+    ];
+    for rel in REQUIRED_FILES {
+        if !dir.join(rel).is_file() {
+            return Err(format!("Missing {rel} in {}", dir.display()));
+        }
+    }
+    if !dir.join("assets/minecraft/textures").is_dir() {
+        return Err(format!("Missing assets/minecraft/textures in {}", dir.display()));
+    }
+    Ok(())
 }
 
-/// Discovers prepared Minecraft 26.3 resources automatically without crashing if absent.
+/// Checks whether a directory holds valid prepared Horizon 26.3 resources.
+pub fn is_valid_resources_dir(dir: &Path) -> bool {
+    verify_resources_dir(dir).is_ok()
+}
+
+/// Discovers prepared Minecraft 26.3 resources automatically on Windows and Linux without crashing if absent.
 pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    let trimmed = custom.trim();
+    let push_root = |out: &mut Vec<PathBuf>, root: PathBuf| {
+        out.push(root.join("horizon/resources/26.3"));
+        out.push(root.join("horizon/resources"));
+        out.push(root.join("horizon-launcher/resources/26.3"));
+        out.push(root.join("horizon-launcher/resources"));
+        if let Ok(entries) = std::fs::read_dir(root.join("horizon-launcher/versions")) {
+            for e in entries.flatten() {
+                out.push(e.path().join("resources/26.3"));
+                out.push(e.path().join("resources"));
+                out.push(e.path().join(".local/horizon-client/26.3"));
+            }
+        }
+    };
+    let trimmed = custom.trim().trim_matches('"');
     if !trimmed.is_empty() {
-        candidates.push(PathBuf::from(trimmed));
+        let p = PathBuf::from(trimmed);
+        if p.file_name().and_then(|n| n.to_str()) == Some("horizon-resources.json") {
+            if let Some(parent) = p.parent() {
+                candidates.push(parent.to_path_buf());
+            }
+        } else {
+            candidates.push(p.clone());
+            candidates.push(p.join("26.3"));
+            candidates.push(p.join("resources/26.3"));
+            candidates.push(p.join("resources"));
+        }
     }
     candidates.push(preferred.to_path_buf());
     if let Some(dir) = exe_dir() {
-        candidates.push(dir.join("resources"));
         candidates.push(dir.join("resources/26.3"));
+        candidates.push(dir.join("resources"));
+        candidates.push(dir.join("26.3"));
     }
     if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("resources/26.3"));
         candidates.push(cwd.join("resources"));
         candidates.push(cwd.join(".local/horizon-client/26.3"));
     }
+    // Linux XDG paths
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
     {
-        candidates.push(data_home.join("horizon/resources/26.3"));
-        candidates.push(data_home.join("horizon-launcher/resources/26.3"));
-        if let Ok(entries) = std::fs::read_dir(data_home.join("horizon-launcher/versions")) {
-            for e in entries.flatten() {
-                candidates.push(e.path().join("resources"));
-                candidates.push(e.path().join("resources/26.3"));
-            }
+        push_root(&mut candidates, data_home);
+    }
+    // Windows %APPDATA%, %LOCALAPPDATA%, and %USERPROFILE%
+    for var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+            push_root(&mut candidates, base);
         }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        candidates.push(profile.join(".local/share/horizon/resources/26.3"));
+        candidates.push(profile.join(".horizon/resources/26.3"));
+        candidates.push(profile.join("Downloads/resources/26.3"));
+        candidates.push(profile.join("Desktop/resources/26.3"));
     }
     candidates.into_iter().find(|p| is_valid_resources_dir(p))
 }
@@ -368,6 +424,12 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         return false;
     };
     cb.set_text(text.to_owned()).is_ok()
+}
+
+/// Paste plain text from system clipboard using `arboard`.
+pub fn paste_from_clipboard() -> Option<String> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    cb.get_text().ok()
 }
 
 /// Open a local directory in the OS file manager.
@@ -466,17 +528,123 @@ pub fn pick_file(title: &str, ext_filter: &str) -> Option<PathBuf> {
     }
 }
 
-/// Computes process RSS memory in MiB on Linux (`/proc/self/statm`) for startup diagnostics.
-pub fn current_ram_mb() -> u64 {
+/// Lightweight OS folder picker (`zenity`/`kdialog` on Linux, `FolderBrowserDialog` on Windows).
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(s) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(pages) = s.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok())
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title", title])
+            .output()
+            && out.status.success()
         {
-            return (pages * 4096) / (1024 * 1024);
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", "."])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = '{}'; \
+             if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.SelectedPath }}",
+            title.replace('\'', "")
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+/// Computes process RSS memory in MiB on Windows & Linux for startup/crash diagnostics.
+pub fn current_ram_mb() -> u64 {
+    horizon_threads::process_memory::resident_bytes()
+        .map(|b| b / (1024 * 1024))
+        .unwrap_or(0)
+}
+
+/// Total installed physical RAM in MiB (`0` if unavailable).
+pub fn system_total_ram_mb() -> u64 {
+    #[cfg(windows)]
+    {
+        if let Some([_, _, total]) = horizon_threads::process_memory::usage() {
+            return total / (1024 * 1024);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                {
+                    return kb / 1024;
+                }
+            }
         }
     }
     0
+}
+
+/// True when running on a low-memory PC (<= 5 GB total RAM, e.g., 4 GB Windows laptops).
+pub fn is_low_ram_pc() -> bool {
+    let total = system_total_ram_mb();
+    total > 0 && total <= 5120
+}
+
+/// Human-readable OS label for Freedom Security Hub device/crash reports.
+pub fn detect_os_version() -> String {
+    format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Concise PC device summary for Freedom Security Hub telemetry & crash reports.
+pub fn detect_device_model(gpu_name: &str) -> String {
+    let os = if cfg!(target_os = "windows") {
+        "Windows x64 PC"
+    } else if cfg!(target_os = "linux") {
+        "Linux x64 PC"
+    } else {
+        "Desktop PC"
+    };
+    let ram_gb = (system_total_ram_mb() as f32 / 1024.0).round() as u64;
+    let gpu = gpu_name.trim();
+    if !gpu.is_empty() && gpu != "none" {
+        if ram_gb > 0 {
+            format!("{os} ({ram_gb}GB RAM, {gpu})")
+        } else {
+            format!("{os} ({gpu})")
+        }
+    } else if ram_gb > 0 {
+        format!("{os} ({ram_gb}GB RAM)")
+    } else {
+        os.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -484,12 +652,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_config_defaults_to_balanced_shadows_and_clamps() {
+    fn desktop_config_clamps_bounds() {
         let mut cfg = PcConfig::default();
         assert_eq!(cfg.shader_pack, "freedom_native.hshader");
-        assert_eq!(cfg.shader_tier, 1, "Desktop default must be Balanced");
+        assert!(cfg.shader_tier <= 1);
         assert_eq!(cfg.shader_style, 0);
-        assert_eq!(cfg.render_scale, 100);
+        assert!((75..=100).contains(&cfg.render_scale));
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;
         cfg.shader_tier = 9;

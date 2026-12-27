@@ -218,6 +218,8 @@ impl ServerSession {
         self.server_id = "none".to_owned();
         self.is_admin = false;
         self.bridge_version.clear();
+        self.features.clear();
+        self.commands.clear();
         freedom_bridge::clear_active_server();
     }
 
@@ -252,6 +254,9 @@ impl ServerSession {
     }
 
     pub fn apply_bridge_handshake(&mut self, msg: &Value) {
+        if !self.joined {
+            return;
+        }
         self.mode = SessionMode::BridgePlugin;
         self.bridge_version = msg
             .get("bridge_version")
@@ -305,7 +310,8 @@ impl ServerSession {
         if let Some(f_obj) = msg.get("features").and_then(Value::as_object) {
             self.features.clear();
             for f in ALL_FEATURES {
-                let on = f_obj.get(f).and_then(Value::as_bool).unwrap_or(true);
+                // Fail-closed: only features explicitly enabled by the plugin are unlocked.
+                let on = f_obj.get(f).and_then(Value::as_bool).unwrap_or(false);
                 self.features.insert(f.to_owned(), on);
             }
         }
@@ -383,8 +389,26 @@ impl ServerSession {
         if raw.len() < 3 {
             return Vec::new();
         }
-        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
-            return Vec::new();
+        let arr: Vec<Value> = match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Array(items)) => items,
+            _ => {
+                // Recover valid sibling entries even if one plugin message is malformed JSON.
+                let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+                inner
+                    .split("},{")
+                    .enumerate()
+                    .filter_map(|(i, part)| {
+                        let s = if i == 0 && inner.contains("},{") {
+                            format!("{part}}}")
+                        } else if inner.contains("},{") && !part.starts_with('{') {
+                            format!("{{{part}")
+                        } else {
+                            part.to_owned()
+                        };
+                        serde_json::from_str::<Value>(&s).ok()
+                    })
+                    .collect()
+            }
         };
         let mut events = Vec::new();
         for msg in arr {
@@ -577,9 +601,16 @@ pub fn is_freedom_smp_address(raw: &str) -> bool {
     if low.is_empty() {
         return false;
     }
-    low.contains("stalling-indication.tun.ply.gg")
-        || low.starts_with("192.168.110.90")
-        || low == "freedom_smp"
+    if low == "freedom_smp" {
+        return true;
+    }
+    // Extract exact hostname (handles host:port and [ipv6]:port) to block spoofed domains.
+    let host = if let Some(rest) = low.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        low.split(':').next().unwrap_or("")
+    };
+    host == "stalling-indication.tun.ply.gg" || host == "192.168.110.90"
 }
 
 pub fn compute_external_server_id(raw: &str) -> String {

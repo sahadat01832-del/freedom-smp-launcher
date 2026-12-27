@@ -127,6 +127,8 @@ enum ClickAct {
     ToggleFpsPill,
     ToggleCornerMap,
     ApplyIgpuPreset,
+    ApplyLowRamPreset,
+    CopyLastCrash,
     CycleMicDevice,
     ToggleOpenMic,
     ToggleMute,
@@ -193,12 +195,14 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         .unwrap_or(5);
 
     let initial_resources = freedom_pc::resolve_resources_dir(&options.resources, &cfg.custom_resources_path);
-    let shader_status = check_bundled_shader(&home.join("shaderpacks/freedom_native.hshader"), shader_installed);
-    let mic_devices = voice::list_input_devices();
-
+    // Keep startup instant on 4 GB Windows PCs: run mic enumeration, shader check,
+    // crash report scan/upload, and server polls asynchronously on background threads.
     let (status_tx, status_rx) = mpsc::channel();
     let (cfg_tx, cfg_rx) = mpsc::channel();
     let (skin_tx, skin_rx) = mpsc::channel();
+    let (mic_tx, mic_rx) = mpsc::channel();
+    let (shader_tx, shader_rx) = mpsc::channel();
+    let (crash_tx, crash_rx) = mpsc::channel();
 
     spawn_status_fetch(
         status_tx.clone(),
@@ -208,6 +212,21 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         cfg.server_port,
     );
     spawn_remote_cfg_fetch(cfg_tx.clone());
+    {
+        let _ = std::thread::Builder::new()
+            .name("freedom-pc-mics".into())
+            .spawn(move || {
+                let _ = mic_tx.send(voice::list_input_devices());
+            });
+    }
+    {
+        let sp = home.join("shaderpacks/freedom_native.hshader");
+        let _ = std::thread::Builder::new()
+            .name("freedom-pc-shader-check".into())
+            .spawn(move || {
+                let _ = shader_tx.send(check_bundled_shader(&sp, shader_installed));
+            });
+    }
 
     let mut app = PcLauncherApp {
         home: home.clone(),
@@ -226,8 +245,13 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         focus: EditField::None,
         fullscreen: false,
         resources_dir: initial_resources,
-        shader_check_text: shader_status,
-        mic_devices,
+        shader_check_text: "Checking shader...".to_owned(),
+        mic_devices: Vec::new(),
+        mic_rx,
+        shader_rx,
+        crash_rx,
+        crash_tx,
+        last_crash: None,
         skin_group: 0,
         faces: FaceCache::default(),
         status: None,
@@ -250,6 +274,8 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         smoke_test,
         smoke_exit_secs: smoke_exit_after,
         logged_backend: false,
+        dirty: true,
+        ctrl_held: false,
         error: None,
     };
 
@@ -275,6 +301,12 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
     let username = app.cfg.username.trim().to_owned();
     let server_addr = app.cfg.server_address();
     let fullscreen = app.fullscreen;
+    let udp_host = app.cfg.security_udp_host.clone();
+    let udp_port = app.cfg.security_udp_port;
+    let gpu_name = app
+        .renderer
+        .as_ref()
+        .map_or_else(String::new, |r| r.info.name.clone());
     // Release the launcher's winit window, Vulkan device, and audio handles before spawning/execing.
     drop(app);
 
@@ -284,6 +316,25 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
             join_smp,
             resources,
         } => {
+            // Fire non-blocking server activity telemetry (matches Android /api/security/activity).
+            let target_srv = if join_smp {
+                server_addr.clone()
+            } else {
+                "Title Menu".to_owned()
+            };
+            let user_for_bg = username.clone();
+            let _ = std::thread::Builder::new()
+                .name("freedom-pc-activity".into())
+                .spawn(move || {
+                    let _ = net_api::send_security_activity(
+                        &udp_host,
+                        udp_port,
+                        &user_for_bg,
+                        &gpu_name,
+                        if join_smp { "Freedom SMP" } else { "Title Menu" },
+                        &target_srv,
+                    );
+                });
             // winit forbids creating a second EventLoop in the same process, so hand off to a fresh
             // game process with FREEDOM_SKIP_LAUNCHER=1 instead of returning into game.rs's loop.
             let exe = std::env::current_exe()?;
@@ -391,6 +442,11 @@ struct PcLauncherApp {
     resources_dir: Option<PathBuf>,
     shader_check_text: String,
     mic_devices: Vec<String>,
+    mic_rx: Receiver<Vec<String>>,
+    shader_rx: Receiver<String>,
+    crash_rx: Receiver<Option<(String, String)>>,
+    crash_tx: mpsc::Sender<Option<(String, String)>>,
+    last_crash: Option<(String, String)>,
     skin_group: usize,
     faces: FaceCache,
     status: Option<ServerLiveStatus>,
@@ -413,12 +469,15 @@ struct PcLauncherApp {
     smoke_test: bool,
     smoke_exit_secs: u64,
     logged_backend: bool,
+    dirty: bool,
+    ctrl_held: bool,
     error: Option<Box<dyn std::error::Error>>,
 }
 
 impl PcLauncherApp {
     fn show_toast(&mut self, msg: impl Into<String>, col: u32) {
         self.toast = Some((msg.into(), col, Instant::now() + Duration::from_secs(4)));
+        self.dirty = true;
     }
 
     fn size(&self) -> [u32; 2] {
@@ -430,6 +489,21 @@ impl PcLauncherApp {
     fn poll_bg(&mut self) {
         while let Ok(st) = self.status_rx.try_recv() {
             self.status = Some(st);
+            self.dirty = true;
+        }
+        while let Ok(devs) = self.mic_rx.try_recv() {
+            self.mic_devices = devs;
+            self.dirty = true;
+        }
+        while let Ok(s) = self.shader_rx.try_recv() {
+            self.shader_check_text = s;
+            self.dirty = true;
+        }
+        while let Ok(c) = self.crash_rx.try_recv() {
+            if c.is_some() {
+                self.last_crash = c;
+                self.dirty = true;
+            }
         }
         while let Ok(opt) = self.cfg_rx.try_recv() {
             if let Some(rc) = opt {
@@ -452,6 +526,7 @@ impl PcLauncherApp {
                     );
                 }
                 self.remote_cfg = Some(rc);
+                self.dirty = true;
             }
         }
         while let Ok(msg) = self.skin_rx.try_recv() {
@@ -764,43 +839,71 @@ impl PcLauncherApp {
         // Resources status card
         let rx = x + half + 14.0;
         ui.rounded(rx, r1y, half, 118.0, 10.0, BG_CARD);
-        ui.border(rx, r1y, half, 118.0, 10.0, BORDER_SUBTLE);
+        ui.border(rx, r1y, half, 118.0, 10.0, if self.resources_dir.is_some() { BORDER_SUBTLE } else { ACCENT });
         ui.text(Face::SemiBold, 13.0, rx + 16.0, r1y + 12.0, TEXT, "Minecraft 26.3 Resources");
         let (res_col, res_msg) = match &self.resources_dir {
             Some(p) => (EMERALD, format!("Ready: {}", p.display())),
-            None => (ACCENT, "Missing horizon-resources.json — select prepared 26.3 folder".to_owned()),
+            None => (ACCENT, "Missing 26.3 resources — select prepared folder or install Horizon".to_owned()),
         };
         let rfit = ui.fit_text(Face::Regular, 10.5, &res_msg, half - 32.0);
-        ui.text(Face::Regular, 10.5, rx + 16.0, r1y + 40.0, res_col, &rfit);
-        self.btn(ui, rx + 16.0, r1y + 68.0, 146.0, 32.0, "Select Folder...", false, ClickAct::BrowseResources);
-        self.btn(
-            ui,
-            rx + 172.0,
-            r1y + 68.0,
-            (half - 188.0).max(96.0),
-            32.0,
-            "Custom Path",
-            false,
-            ClickAct::FocusField(EditField::ResourcesPath),
-        );
+        ui.text(Face::Regular, 10.5, rx + 16.0, r1y + 34.0, res_col, &rfit);
+        if self.focus == EditField::ResourcesPath {
+            let pbox = [rx + 16.0, r1y + 52.0, half - 32.0, 22.0];
+            ui.rounded(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, BG_INPUT);
+            ui.border(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, ACCENT);
+            let ptxt = ui.fit_text(Face::Mono, 9.5, &format!("{}|", self.cfg.custom_resources_path), pbox[2] - 12.0);
+            ui.text(Face::Mono, 9.5, pbox[0] + 6.0, pbox[1] + 4.0, TEXT, &ptxt);
+            ui.text(Face::Regular, 9.0, rx + 16.0, r1y + 78.0, TEXT_MUTED, "Paste path with Ctrl+V, then press Enter");
+            self.btn(ui, rx + 16.0, r1y + 92.0, 120.0, 22.0, "Select Folder", false, ClickAct::BrowseResources);
+        } else {
+            self.btn(ui, rx + 16.0, r1y + 62.0, 126.0, 32.0, "Select Folder...", false, ClickAct::BrowseResources);
+            self.btn(ui, rx + 150.0, r1y + 62.0, 102.0, 32.0, "Paste Path", false, ClickAct::FocusField(EditField::ResourcesPath));
+            if self.resources_dir.is_none() {
+                self.btn(
+                    ui,
+                    rx + 260.0,
+                    r1y + 62.0,
+                    (half - 276.0).max(96.0),
+                    32.0,
+                    "Get Horizon",
+                    true,
+                    ClickAct::OpenUrl("https://playhorizon.dev/".to_owned()),
+                );
+            }
+        }
 
-        // PC Changelog + Shortcut cheat sheet
+        // PC Changelog + Shortcut cheat sheet (+ previous crash banner when present)
         let r2y = r1y + 132.0;
-        ui.rounded(x, r2y, w, 210.0, 10.0, BG_CARD);
-        ui.border(x, r2y, w, 210.0, 10.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 13.0, x + 16.0, r2y + 12.0, TEXT, "PC Edition v2.5.1 Changelog & Keybinds");
-        let mut cy = r2y + 38.0;
+        if let Some((cname, _)) = &self.last_crash {
+            ui.rounded(x, r2y, w, 36.0, 8.0, color::hex(0x451A1A, 255));
+            ui.border(x, r2y, w, 36.0, 8.0, CORAL);
+            let cf = ui.fit_text(Face::Medium, 11.0, &format!("Last crash captured ({cname}) — uploaded to Freedom Hub when online"), w - 180.0);
+            ui.text(Face::Medium, 11.0, x + 14.0, r2y + 10.0, TEXT, &cf);
+            self.btn(ui, x + w - 150.0, r2y + 5.0, 138.0, 26.0, "Copy Crash Log", false, ClickAct::CopyLastCrash);
+        }
+        let cly = if self.last_crash.is_some() { r2y + 46.0 } else { r2y };
+        ui.rounded(x, cly, w, 210.0, 10.0, BG_CARD);
+        ui.border(x, cly, w, 210.0, 10.0, BORDER_SUBTLE);
+        ui.text(
+            Face::SemiBold,
+            13.0,
+            x + 16.0,
+            cly + 12.0,
+            TEXT,
+            &format!("PC Edition v{LAUNCHER_VERSION} Changelog & Keybinds"),
+        );
+        let mut cy = cly + 38.0;
         for line in PC_CHANGELOG {
             let f = ui.fit_text(Face::Regular, 11.0, &format!("•  {line}"), w - 32.0);
             ui.text(Face::Regular, 11.0, x + 16.0, cy, TEXT_SEC, &f);
             cy += 20.0;
         }
-        ui.rounded(x + 16.0, r2y + 166.0, w - 32.0, 30.0, 7.0, BG_INPUT);
+        ui.rounded(x + 16.0, cly + 166.0, w - 32.0, 30.0, 7.0, BG_INPUT);
         ui.text(
             Face::Mono,
             10.5,
             x + 26.0,
-            r2y + 174.0,
+            cly + 174.0,
             SKY,
             "Right Shift / F8: Freedom Hub  •  N: 2D/3D Map  •  V: Voice PTT/Toggle  •  M: Mute  •  F11: Fullscreen",
         );
@@ -931,7 +1034,12 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 250.0, 32.0, "Apply Ryzen / Vega iGPU Preset", true, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x, ry, 236.0, 32.0, "Low-RAM 4GB Preset (Fast)", true, ClickAct::ApplyLowRamPreset);
+        self.btn(ui, x + 248.0, ry, 250.0, 32.0, "Ryzen / Vega iGPU Preset", false, ClickAct::ApplyIgpuPreset);
+        let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
+        if total_gb > 0 {
+            ui.text(Face::Mono, 10.5, x + 512.0, ry + 8.0, TEXT_MUTED, &format!("Detected RAM: ~{total_gb} GB"));
+        }
         ry += 44.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Graphics Backend");
@@ -1092,14 +1200,21 @@ impl PcLauncherApp {
             ClickAct::FocusField(f) => self.focus = f,
             ClickAct::OpenGameDir => freedom_pc::open_folder(&self.home),
             ClickAct::BrowseResources => {
-                if let Some(p) = freedom_pc::pick_file("Select horizon-resources.json", "json")
-                    && let Some(parent) = p.parent()
-                {
-                    let path = parent.to_path_buf();
-                    self.cfg.custom_resources_path = path.display().to_string();
-                    self.resources_dir = freedom_pc::resolve_resources_dir(&path, &self.cfg.custom_resources_path);
+                if let Some(p) = freedom_pc::pick_folder("Select prepared Minecraft 26.3 resources folder") {
+                    let chosen = freedom_pc::resolve_resources_dir(&p, &p.display().to_string());
+                    self.cfg.custom_resources_path = p.display().to_string();
+                    self.resources_dir = chosen.clone();
                     self.cfg.save(&self.home);
-                    self.show_toast("Updated resources folder!", EMERALD);
+                    if let Some(valid) = chosen {
+                        self.cfg.custom_resources_path = valid.display().to_string();
+                        self.cfg.save(&self.home);
+                        self.show_toast("Verified & linked Minecraft 26.3 resources!", EMERALD);
+                    } else {
+                        let reason = freedom_pc::verify_resources_dir(&p)
+                            .err()
+                            .unwrap_or_else(|| "Missing horizon-resources.json".to_owned());
+                        self.show_toast(reason, CORAL);
+                    }
                 }
             }
             ClickAct::SetShaderPack(name) => {
@@ -1108,18 +1223,20 @@ impl PcLauncherApp {
                 self.cfg.save(&self.home);
             }
             ClickAct::SetShaderTier(t) => {
-                self.cfg.shader_tier = t.min(2);
+                let idx = t.min(2);
+                self.cfg.shader_tier = idx;
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast(format!("Shader Tier: {}", SHADER_TIERS[t as usize]), ACCENT);
+                self.show_toast(format!("Shader Tier: {}", SHADER_TIERS[idx as usize]), ACCENT);
             }
             ClickAct::SetShaderStyle(s) => {
-                self.cfg.shader_style = s.min(2);
+                let idx = s.min(2);
+                self.cfg.shader_style = idx;
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast(format!("Shader Style: {}", SHADER_STYLES[s as usize]), SKY);
+                self.show_toast(format!("Shader Style: {}", SHADER_STYLES[idx as usize]), SKY);
             }
             ClickAct::ToggleWaving => {
                 self.cfg.waving_world = !self.cfg.waving_world;
@@ -1208,10 +1325,33 @@ impl PcLauncherApp {
                 self.cfg.save(&self.home);
             }
             ClickAct::ToggleCornerMap => {
-                let next = !(self.cfg.show_corner_minimap && self.cfg.show_fps_pill);
-                self.cfg.show_corner_minimap = next;
-                self.cfg.show_fps_pill = next;
+                self.cfg.show_corner_minimap = !self.cfg.show_corner_minimap;
                 self.cfg.save(&self.home);
+            }
+            ClickAct::ApplyLowRamPreset => {
+                self.cfg.graphics_api = "auto".to_owned();
+                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_tier = 0; // Fast (shadowless)
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.render_scale = 75;
+                self.cfg.present_mode = "fifo".to_owned();
+                self.cfg.max_fps = 60;
+                self.cfg.render_distance = 6;
+                self.cfg.show_corner_minimap = false;
+                self.cfg.pipeline_cache = true;
+                self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
+                self.cfg.save(&self.home);
+                self.show_toast("Applied 4 GB Low-RAM Preset (Fast, 75%, 60 FPS)", EMERALD);
+            }
+            ClickAct::CopyLastCrash => {
+                if let Some((_, body)) = &self.last_crash {
+                    if freedom_pc::copy_to_clipboard(body) {
+                        self.show_toast("Crash log copied to clipboard!", EMERALD);
+                    } else {
+                        self.show_toast("Clipboard unavailable", CORAL);
+                    }
+                }
             }
             ClickAct::ApplyIgpuPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
@@ -1286,9 +1426,13 @@ impl PcLauncherApp {
     fn import_file(&mut self, path: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if ext == "hshader" {
+            let Some(fname_os) = path.file_name() else {
+                self.show_toast("Invalid shader file path", CORAL);
+                return;
+            };
             let dir = self.home.join("shaderpacks");
             let _ = std::fs::create_dir_all(&dir);
-            let dst = dir.join(path.file_name().unwrap_or_default());
+            let dst = dir.join(fname_os);
             match std::fs::copy(path, &dst) {
                 Ok(_) => {
                     let fname = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -1343,14 +1487,47 @@ impl PcLauncherApp {
         };
         if !self.logged_backend {
             self.logged_backend = true;
+            let gpu_name = renderer.info.name.clone();
+            let backend_str = format!("{:?}", renderer.info.backend);
             log::info!(
-                "[FreedomPC] v{LAUNCHER_VERSION} backend={:?} gpu=\"{}\" driver=\"{}\" shader=\"{}\" ram_mb={}",
-                renderer.info.backend,
-                renderer.info.name,
+                "[FreedomPC] v{LAUNCHER_VERSION} backend={backend_str} gpu=\"{gpu_name}\" driver=\"{}\" shader=\"{}\" ram_mb={} total_ram_mb={}",
                 renderer.info.driver,
                 self.shader_check_text,
                 freedom_pc::current_ram_mb(),
+                freedom_pc::system_total_ram_mb(),
             );
+            // Send non-blocking device check-in & flush any previous crash report to Freedom Security Hub.
+            if !self.smoke_test {
+                let home = self.home.clone();
+                let host = self.cfg.security_udp_host.clone();
+                let port = self.cfg.security_udp_port;
+                let user = self.cfg.username.clone();
+                let shader = self.cfg.shader_pack.clone();
+                let tier = format!("tier={}", self.cfg.shader_tier);
+                let tx = self.crash_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-telemetry".into())
+                    .spawn(move || {
+                        let _ = net_api::send_security_checkin(
+                            &host,
+                            port,
+                            &user,
+                            &gpu_name,
+                            &backend_str,
+                            "PC Launcher",
+                        );
+                        let latest = net_api::scan_and_flush_crash_reports(
+                            &home,
+                            &host,
+                            port,
+                            &user,
+                            &gpu_name,
+                            &shader,
+                            &tier,
+                        );
+                        let _ = tx.send(latest);
+                    });
+            }
         }
         match renderer.render(&loading_frame(&batch)) {
             Ok(true) => {
@@ -1419,15 +1596,21 @@ impl ApplicationHandler for PcLauncherApp {
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width, size.height);
                 }
+                self.dirty = true;
                 window.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::RedrawRequested => {
+                self.dirty = false;
+                self.draw();
+            }
             WindowEvent::DroppedFile(path) => {
                 self.import_file(&path);
+                self.dirty = true;
                 window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x, position.y);
+                self.dirty = true;
                 window.request_redraw();
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1436,15 +1619,22 @@ impl ApplicationHandler for PcLauncherApp {
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
                 self.scroll = (self.scroll - dy).clamp(0.0, 260.0);
+                self.dirty = true;
                 window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.ctrl_held = mods.state().control_key();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
-                let scale = HudBatch::new(self.size()).scale;
-                let cursor = (self.pointer.0 as f32 / scale, self.pointer.1 as f32 / scale);
+                let batch = HudBatch::new(self.size());
+                let density = (batch.width * batch.scale / 1040.0)
+                    .min(batch.height * batch.scale / 700.0)
+                    .clamp(1.0, 4.0);
+                let cursor = (self.pointer.0 as f32 / density, self.pointer.1 as f32 / density);
                 let hit = self
                     .hits
                     .iter()
@@ -1456,6 +1646,7 @@ impl ApplicationHandler for PcLauncherApp {
                 } else {
                     self.focus = EditField::None;
                 }
+                self.dirty = true;
                 window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -1468,6 +1659,14 @@ impl ApplicationHandler for PcLauncherApp {
                         event_loop.exit();
                     }
                 } else if self.focus != EditField::None {
+                    let max_len = match self.focus {
+                        EditField::Username => 16,
+                        EditField::TeamName => 24,
+                        EditField::ResourcesPath => 260,
+                        EditField::None => unreachable!(),
+                    };
+                    let is_paste = self.ctrl_held
+                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyV);
                     let target = match self.focus {
                         EditField::Username => &mut self.cfg.username,
                         EditField::TeamName => &mut self.cfg.voice_team_name,
@@ -1479,20 +1678,36 @@ impl ApplicationHandler for PcLauncherApp {
                     } else if event.physical_key == PhysicalKey::Code(KeyCode::Enter) {
                         self.cfg.save(&self.home);
                         if self.focus == EditField::ResourcesPath {
-                            self.resources_dir = freedom_pc::resolve_resources_dir(
-                                Path::new(&self.cfg.custom_resources_path),
-                                &self.cfg.custom_resources_path,
-                            );
+                            let raw = self.cfg.custom_resources_path.trim().trim_matches('"').to_owned();
+                            let found = freedom_pc::resolve_resources_dir(Path::new(&raw), &raw);
+                            self.resources_dir = found.clone();
+                            if let Some(valid) = found {
+                                self.cfg.custom_resources_path = valid.display().to_string();
+                                self.cfg.save(&self.home);
+                                self.show_toast("Verified & linked Minecraft 26.3 resources!", EMERALD);
+                            } else {
+                                let err = freedom_pc::verify_resources_dir(Path::new(&raw))
+                                    .err()
+                                    .unwrap_or_else(|| "Missing horizon-resources.json".to_owned());
+                                self.show_toast(err, CORAL);
+                            }
                         }
                         self.focus = EditField::None;
+                    } else if is_paste && let Some(clip) = freedom_pc::paste_from_clipboard() {
+                        for c in clip.chars().filter(|c| !c.is_control()) {
+                            if target.len() < max_len {
+                                target.push(c);
+                            }
+                        }
                     } else if let Key::Character(ch) = &event.logical_key {
                         for c in ch.chars().filter(|c| !c.is_control()) {
-                            if target.len() < 120 {
+                            if target.len() < max_len {
                                 target.push(c);
                             }
                         }
                     }
                 }
+                self.dirty = true;
                 window.request_redraw();
             }
             _ => {}
@@ -1505,11 +1720,18 @@ impl ApplicationHandler for PcLauncherApp {
             return;
         }
         self.poll_bg();
-        if let Some(at) = self.auto_join_at
-            && Instant::now() >= at
+        if let Some((_, _, until)) = &self.toast
+            && Instant::now() >= *until
         {
-            self.try_launch(true, event_loop);
-            return;
+            self.toast = None;
+            self.dirty = true;
+        }
+        if let Some(at) = self.auto_join_at {
+            if Instant::now() >= at {
+                self.try_launch(true, event_loop);
+                return;
+            }
+            self.dirty = true;
         }
         if self.smoke_test && self.started.elapsed() >= Duration::from_secs(self.smoke_exit_secs) {
             let backend = self
@@ -1521,10 +1743,11 @@ impl ApplicationHandler for PcLauncherApp {
                 .as_ref()
                 .map_or("none".to_owned(), |r| r.info.name.clone());
             println!(
-                "[FreedomPC][SmokeTest] PASS version={LAUNCHER_VERSION} backend={backend} gpu=\"{gpu}\" fps={:.1} frames={} ram_mb={} shader=\"{}\" skins={} mics={}",
+                "[FreedomPC][SmokeTest] PASS version={LAUNCHER_VERSION} backend={backend} gpu=\"{gpu}\" fps={:.1} frames={} ram_mb={} total_ram_mb={} shader=\"{}\" skins={} mics={}",
                 self.fps.max(self.frames as f32 / self.started.elapsed().as_secs_f32().max(0.1)),
                 self.frames,
                 freedom_pc::current_ram_mb(),
+                freedom_pc::system_total_ram_mb(),
                 self.shader_check_text,
                 skins::BUNDLED_SKINS.len(),
                 self.mic_devices.len(),
@@ -1532,11 +1755,21 @@ impl ApplicationHandler for PcLauncherApp {
             event_loop.exit();
             return;
         }
-        if let Some(w) = &self.window {
+        // Only redraw when state changed (or smoke test) — stops idle 700+ FPS burn on 4 GB PCs!
+        if (self.dirty || self.smoke_test)
+            && let Some(w) = &self.window
+        {
             w.request_redraw();
         }
+        let wait_ms = if self.smoke_test {
+            16
+        } else if self.auto_join_at.is_some() || self.toast.is_some() {
+            100
+        } else {
+            250
+        };
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(50),
+            Instant::now() + Duration::from_millis(wait_ms),
         ));
     }
 }

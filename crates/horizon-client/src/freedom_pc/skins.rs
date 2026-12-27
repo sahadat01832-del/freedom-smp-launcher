@@ -104,15 +104,29 @@ pub fn list_skins(home: &Path, group: &str) -> Vec<SkinEntry> {
     out
 }
 
+fn is_safe_png_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 80 {
+        return false;
+    }
+    let p = Path::new(name);
+    let mut comps = p.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) && p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
 pub fn resolve_skin_bytes(home: &Path, skin_id: &str) -> Option<Vec<u8>> {
     if let Some(fname) = skin_id.strip_prefix("custom:") {
-        // Guard against path traversal.
-        if fname.contains('/') || fname.contains('\\') || fname.contains("..") {
+        if !is_safe_png_filename(fname) {
             return None;
         }
         return std::fs::read(custom_skins_dir(home).join(fname)).ok();
     }
-    if skin_id.contains('/') || skin_id.contains('\\') || skin_id.contains("..") {
+    if !is_safe_png_filename(skin_id) {
         return None;
     }
     let path = find_bundled_file(&format!("starter_skins/{skin_id}"))?;
@@ -123,10 +137,46 @@ pub fn validate_skin_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.is_empty() || bytes.len() > MAX_SKIN_BYTES {
         return Err("Skin PNG must be under 64 KB".to_owned());
     }
-    let (w, h, rgba) =
-        crate::hud::decode_bytes(bytes).map_err(|_| "Invalid PNG image".to_owned())?;
+    // Check PNG header dimensions BEFORE decoding pixels to prevent decompression bombs on 4 GB PCs.
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder
+        .read_info()
+        .map_err(|_| "Invalid PNG image".to_owned())?;
+    let info = reader.info();
+    let (w, h) = (info.width, info.height);
     if w != 64 || (h != 32 && h != 64) {
         return Err("Skin must be 64x64 or 64x32 pixels".to_owned());
+    }
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG buffer overflow".to_owned())?;
+    if buf_size > 256 * 1024 {
+        return Err("Skin PNG buffer too large".to_owned());
+    }
+    let mut raw = vec![0u8; buf_size];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|_| "Corrupted PNG image".to_owned())?;
+    let pixels = &raw[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        png::ColorType::Grayscale => pixels
+            .iter()
+            .flat_map(|&g| [g, g, g, 255])
+            .collect(),
+        png::ColorType::Indexed => return Err("Unsupported indexed PNG".to_owned()),
+    };
+    if rgba.len() != (w as usize) * (h as usize) * 4 {
+        return Err("Unexpected PNG pixel size".to_owned());
     }
     Ok((w, h, rgba))
 }
@@ -182,8 +232,11 @@ impl FaceCache {
         if let Some(cached) = self.map.get(skin_id) {
             return *cached;
         }
+        if self.map.len() >= 64 {
+            self.map.clear();
+        }
         let decoded = resolve_skin_bytes(home, skin_id)
-            .and_then(|bytes| crate::hud::decode_bytes(&bytes).ok())
+            .and_then(|bytes| validate_skin_png(&bytes).ok())
             .and_then(|(w, h, rgba)| skin_head::from_rgba(w, h, &rgba));
         self.map.insert(skin_id.to_owned(), decoded);
         decoded

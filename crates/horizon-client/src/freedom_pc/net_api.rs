@@ -23,8 +23,13 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MAGIC: [u8; 4] = *b"FSMP";
 const VERSION: u8 = 0x01;
+const OP_CHECKIN: u8 = 0x02;
+const OP_ACTIVITY: u8 = 0x03;
+const OP_PLAYTIME: u8 = 0x06;
 const OP_API_PROXY: u8 = 0x07;
 const OP_ERROR: u8 = 0xFF;
+const MAX_PENDING_CRASH_REPORTS: usize = 8;
+const MAX_CRASH_LOG_CHARS: usize = 12_000;
 const PROXY_SUB_REQ_CHUNK: u8 = 0x01;
 const PROXY_SUB_RESP_CHUNK: u8 = 0x02;
 const PROXY_SUB_REQ_RESEND: u8 = 0x03;
@@ -157,7 +162,11 @@ pub fn fetch_remote_config() -> Option<RemotePcConfig> {
         if let Some(h) = first.get("host").and_then(Value::as_str) {
             server_host = h.to_owned();
         }
-        if let Some(p) = first.get("port").and_then(Value::as_u64) {
+        if let Some(p) = first
+            .get("port")
+            .and_then(Value::as_u64)
+            .filter(|&p| (1..=65535).contains(&p))
+        {
             server_port = p as u16;
         }
     }
@@ -213,6 +222,7 @@ pub fn fetch_remote_config() -> Option<RemotePcConfig> {
         voice_port: val
             .get("voice_port")
             .and_then(Value::as_u64)
+            .filter(|&p| (1..=65535).contains(&p))
             .unwrap_or(0) as u16,
         security_udp_host: val
             .get("security_udp_host")
@@ -222,6 +232,7 @@ pub fn fetch_remote_config() -> Option<RemotePcConfig> {
         security_udp_port: val
             .get("security_udp_port")
             .and_then(Value::as_u64)
+            .filter(|&p| (1..=65535).contains(&p))
             .unwrap_or(0) as u16,
         server_host,
         server_port,
@@ -311,6 +322,65 @@ fn gunzip_bounded(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub(crate) fn bind_udp_for_target(host: &str, port: u16) -> Option<(UdpSocket, std::net::SocketAddr)> {
+    let addr = (host.trim(), port).to_socket_addrs().ok()?.next()?;
+    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = UdpSocket::bind(bind_addr).ok()?;
+    Some((sock, addr))
+}
+
+/// Sends a single small signed `FSMP` v1 request (`OP_CHECKIN`, `OP_ACTIVITY`, `OP_PLAYTIME`).
+fn udp_send_simple_op(
+    host: &str,
+    port: u16,
+    op_code: u8,
+    payload: &Value,
+    timeout: Duration,
+) -> Option<String> {
+    if host.trim().is_empty() || port == 0 {
+        return None;
+    }
+    let body = payload.to_string();
+    let frame = build_binary_frame(op_code, next_req_id(), body.as_bytes(), DEFAULT_HANDSHAKE_SECRET)?;
+    let req_id = u32::from_be_bytes([frame[6], frame[7], frame[8], frame[9]]);
+    let (sock, addr) = bind_udp_for_target(host, port)?;
+    let mut recv_buf = vec![0u8; MAX_FRAME_BYTES + 64];
+    let overall_deadline = Instant::now() + timeout.clamp(Duration::from_millis(1200), Duration::from_secs(8));
+    for attempt in 0..2 {
+        if Instant::now() >= overall_deadline {
+            break;
+        }
+        let _ = sock.send_to(&frame, addr);
+        let step_deadline = (Instant::now() + Duration::from_millis(1000 + attempt * 400)).min(overall_deadline);
+        while Instant::now() < step_deadline {
+            let rem = step_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = sock.set_read_timeout(Some(rem));
+            match sock.recv_from(&mut recv_buf) {
+                Ok((n, src)) if src == addr => {
+                    if let Some((op, bytes)) =
+                        parse_verify_reply(&recv_buf[..n], op_code, req_id, DEFAULT_HANDSHAKE_SECRET)
+                    {
+                        if op == OP_ERROR {
+                            return None;
+                        }
+                        return String::from_utf8(bytes).ok();
+                    }
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    std::thread::sleep(Duration::from_millis(60));
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
 /// Sends a signed chunked `FSMP` v1 `OP_API_PROXY` request over UDP.
 pub fn udp_api_proxy(
     host: &str,
@@ -361,11 +431,7 @@ pub fn udp_api_proxy(
         req_frames.push(build_binary_frame(OP_API_PROXY, req_id, &p, secret)?);
     }
 
-    let addr = format!("{}:{}", host.trim(), port)
-        .to_socket_addrs()
-        .ok()?
-        .next()?;
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    let (sock, addr) = bind_udp_for_target(host, port)?;
     let overall_deadline = Instant::now() + timeout.clamp(Duration::from_millis(1800), Duration::from_secs(15));
     let mut recv_buf = vec![0u8; MAX_FRAME_BYTES + 64];
 
@@ -442,8 +508,11 @@ pub fn udp_api_proxy(
                         }
                     } else if bf[0] == PROXY_SUB_RESP_CHUNK {
                         ingest(&bf, &mut resp_chunks, &mut resp_total, &mut resp_len, &mut resp_flags, &mut resp_got);
-                        done = true;
-                        break;
+                        // Keep uploading remaining request chunks unless server already finished responding.
+                        if resp_total > 0 && resp_got >= resp_total {
+                            done = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -497,10 +566,21 @@ pub fn udp_api_proxy(
         let deadline = (Instant::now() + idle).min(overall_deadline);
         while (resp_total == 0 || resp_got < resp_total) && Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
-            let _ = sock.set_read_timeout(Some(rem));
-            let Ok((n, _)) = sock.recv_from(&mut recv_buf) else {
+            if rem.is_zero() {
                 break;
+            }
+            let _ = sock.set_read_timeout(Some(rem));
+            let (n, src) = match sock.recv_from(&mut recv_buf) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(_) => break,
             };
+            if src != addr {
+                continue;
+            }
             let Some((op, bf)) = parse_verify_reply(&recv_buf[..n], OP_API_PROXY, req_id, secret) else {
                 continue;
             };
@@ -551,14 +631,14 @@ fn read_varint<R: Read>(r: &mut R) -> Option<i32> {
     let mut num_read = 0u32;
     let mut result = 0i32;
     loop {
+        if num_read >= 5 {
+            return None;
+        }
         let mut b = [0u8; 1];
         r.read_exact(&mut b).ok()?;
         let val = (b[0] & 0x7F) as i32;
         result |= val << (7 * num_read);
         num_read += 1;
-        if num_read > 5 {
-            return None;
-        }
         if (b[0] & 0x80) == 0 {
             break;
         }
@@ -568,10 +648,7 @@ fn read_varint<R: Read>(r: &mut R) -> Option<i32> {
 
 /// Standard Minecraft TCP Server List Ping (protocol 777) fallback for live online players + RTT.
 pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
-    let addr = format!("{}:{}", host.trim(), port)
-        .to_socket_addrs()
-        .ok()?
-        .next()?;
+    let addr = (host.trim(), port).to_socket_addrs().ok()?.next()?;
     let t0 = Instant::now();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -728,7 +805,7 @@ pub fn fetch_balance(udp_host: &str, udp_port: u16, username: &str) -> Option<i6
 pub fn economy_post(udp_host: &str, udp_port: u16, path: &str, mut body: Value, username: &str) -> EconomyApiResult {
     body["username"] = json!(username);
     body["device_hash"] = json!(pc_device_hash(username));
-    let Some((_status, raw)) =
+    let Some((status, raw)) =
         udp_api_proxy(udp_host, udp_port, "POST", path, "", &body.to_string(), Duration::from_secs(5))
     else {
         return EconomyApiResult {
@@ -740,17 +817,18 @@ pub fn economy_post(udp_host: &str, udp_port: u16, path: &str, mut body: Value, 
     let Ok(val) = serde_json::from_str::<Value>(&raw) else {
         return EconomyApiResult {
             ok: false,
-            message: raw,
+            message: format!("Server error (HTTP {status})"),
             balance: None,
         };
     };
+    let http_ok = (200..300).contains(&status);
     EconomyApiResult {
-        ok: val.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        ok: http_ok && val.get("ok").and_then(Value::as_bool).unwrap_or(false),
         message: val
             .get("message")
             .or_else(|| val.get("error"))
             .and_then(Value::as_str)
-            .unwrap_or("")
+            .unwrap_or(if http_ok { "" } else { "Request rejected" })
             .to_owned(),
         balance: val.get("balance").and_then(Value::as_i64),
     }
@@ -820,6 +898,266 @@ pub fn upload_skin_sync(
     .is_some_and(|(s, _)| s == 200)
 }
 
+/// Sends device & launcher check-in (`OP_CHECKIN`, `/api/security/checkin`) matching Android schema.
+pub fn send_security_checkin(
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    backend: &str,
+    current_server: &str,
+) -> bool {
+    let exe_sha = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(&p).ok().map(|m| format!("size:{}", m.len())))
+        .unwrap_or_default();
+    let payload = json!({
+        "username": username.trim(),
+        "device_hash": pc_device_hash(username),
+        "device_model": super::detect_device_model(gpu_name),
+        "os_version": super::detect_os_version(),
+        "total_ram_mb": super::system_total_ram_mb(),
+        "graphics_backend": backend,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "version_name": LAUNCHER_VERSION,
+        "cert_sha256": "pc-official",
+        "dex_sha256": "",
+        "so_sha256": exe_sha,
+        "current_server": current_server,
+        "tamper_flags": [],
+    });
+    udp_send_simple_op(udp_host, udp_port, OP_CHECKIN, &payload, Duration::from_secs(3)).is_some()
+}
+
+/// Sends live server activity report (`OP_ACTIVITY`, `/api/security/activity`) matching Android schema.
+pub fn send_security_activity(
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    server_name: &str,
+    server_address: &str,
+) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let addr = if server_address.trim().is_empty() {
+        "Singleplayer"
+    } else {
+        server_address.trim()
+    };
+    let name = if server_name.trim().is_empty() {
+        addr
+    } else {
+        server_name.trim()
+    };
+    let payload = json!({
+        "username": username.trim(),
+        "device_hash": pc_device_hash(username),
+        "device_model": super::detect_device_model(gpu_name),
+        "launcher_version": LAUNCHER_VERSION,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "integrity_status": "OFFICIAL_VERIFIED",
+        "server_name": name,
+        "server_address": addr,
+        "timestamp": now,
+    });
+    udp_send_simple_op(udp_host, udp_port, OP_ACTIVITY, &payload, Duration::from_secs(3)).is_some()
+}
+
+/// Sends per-server playtime telemetry (`OP_PLAYTIME`, `/api/security/playtime`: join/heartbeat/leave).
+pub fn send_playtime_event(
+    udp_host: &str,
+    udp_port: u16,
+    ev: &crate::freedom_bridge::PlaytimeEvent,
+    gpu_name: &str,
+) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let payload = json!({
+        "event": ev.kind,
+        "username": ev.username,
+        "device_hash": pc_device_hash(&ev.username),
+        "device_model": super::detect_device_model(gpu_name),
+        "launcher_version": LAUNCHER_VERSION,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "mode": ev.mode,
+        "server_address": ev.server_address,
+        "server_name": ev.server_address,
+        "session_id": ev.session_id,
+        "elapsed_secs": ev.elapsed_secs,
+        "timestamp": now,
+    });
+    udp_send_simple_op(udp_host, udp_port, OP_PLAYTIME, &payload, Duration::from_secs(3)).is_some()
+}
+
+fn pending_crashes_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("reports").join("pending_crash_uploads.json")
+}
+
+fn seen_crashes_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("reports").join("uploaded_crash_ids.json")
+}
+
+fn extract_crash_summary(text: &str) -> String {
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("Description:")
+            || t.starts_with("panicked at")
+            || t.contains("Exception")
+            || t.contains("EventLoop")
+            || t.contains("error")
+        {
+            return t.chars().take(260).collect();
+        }
+    }
+    text.lines()
+        .map(str::trim)
+        .find(|t| !t.is_empty() && !t.starts_with("----"))
+        .unwrap_or("PC_CRASH")
+        .chars()
+        .take(260)
+        .collect()
+}
+
+/// Scans `<home>/crash-reports/crash-*.txt`, queues unseen reports, flushes pending uploads over
+/// `OP_API_PROXY` (`/api/security/crash-report`), and returns the newest crash text for UI display.
+pub fn scan_and_flush_crash_reports(
+    home: &std::path::Path,
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    active_shader: &str,
+    gfx_tier: &str,
+) -> Option<(String, String)> {
+    let reports_dir = home.join("reports");
+    let _ = std::fs::create_dir_all(&reports_dir);
+
+    let mut seen: Vec<String> = std::fs::read_to_string(seen_crashes_path(home))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut queue: Vec<Value> = std::fs::read_to_string(pending_crashes_path(home))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut newest_ui: Option<(String, String)> = None;
+    let crash_dir = home.join("crash-reports");
+    if let Ok(entries) = std::fs::read_dir(&crash_dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("txt"))
+            })
+            .collect();
+        files.sort_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+        if let Some(latest) = files.last()
+            && let Ok(text) = std::fs::read_to_string(latest.path())
+        {
+            let name = latest.file_name().to_string_lossy().to_string();
+            let summary = extract_crash_summary(&text);
+            newest_ui = Some((name.clone(), format!("{summary}\n\n{text}")));
+            if !seen.iter().any(|id| id == &name)
+                && !queue
+                    .iter()
+                    .any(|v| v.get("report_id").and_then(Value::as_str) == Some(name.as_str()))
+            {
+                let ts = latest
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let trimmed_log: String = if text.chars().count() > MAX_CRASH_LOG_CHARS {
+                    format!(
+                        "{}\n...[truncated]",
+                        text.chars().take(MAX_CRASH_LOG_CHARS).collect::<String>()
+                    )
+                } else {
+                    text
+                };
+                queue.insert(
+                    0,
+                    json!({
+                        "report_id": name,
+                        "timestamp": ts,
+                        "username": if username.trim().is_empty() { "Unknown" } else { username.trim() },
+                        "device_hash": pc_device_hash(username),
+                        "device_model": super::detect_device_model(gpu_name),
+                        "android_version": super::detect_os_version(),
+                        "api_level": 0,
+                        "app_version": LAUNCHER_VERSION,
+                        "version_code": super::LAUNCHER_VERSION_CODE,
+                        "total_ram_mb": super::system_total_ram_mb(),
+                        "rss_mb": super::current_ram_mb(),
+                        "active_shader": active_shader,
+                        "graphics_tier": gfx_tier,
+                        "crash_type": "PC_CRASH",
+                        "summary": summary,
+                        "log": trimmed_log,
+                    }),
+                );
+                queue.truncate(MAX_PENDING_CRASH_REPORTS);
+            }
+        }
+    }
+
+    if !queue.is_empty() && !udp_host.trim().is_empty() && udp_port > 0 {
+        let mut remaining = Vec::new();
+        for item in queue {
+            let id = item
+                .get("report_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let sent = udp_api_proxy(
+                udp_host,
+                udp_port,
+                "POST",
+                "/api/security/crash-report",
+                "",
+                &item.to_string(),
+                Duration::from_secs(6),
+            )
+            .is_some_and(|(s, body)| {
+                (200..300).contains(&s)
+                    && (body.contains("\"ok\":true") || body.contains("\"ok\": true"))
+            });
+            if sent {
+                if !id.is_empty() && !seen.iter().any(|x| x == &id) {
+                    seen.push(id);
+                }
+            } else {
+                remaining.push(item);
+            }
+        }
+        if seen.len() > 32 {
+            seen.drain(0..seen.len() - 32);
+        }
+        if let Ok(j) = serde_json::to_string(&seen) {
+            let _ = std::fs::write(seen_crashes_path(home), j);
+        }
+        if let Ok(j) = serde_json::to_string(&remaining) {
+            let _ = std::fs::write(pending_crashes_path(home), j);
+        }
+    } else if !queue.is_empty()
+        && let Ok(j) = serde_json::to_string(&queue)
+    {
+        let _ = std::fs::write(pending_crashes_path(home), j);
+    }
+
+    newest_ui
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +1168,10 @@ mod tests {
         assert!(compare_semver("pc-v2.5.2", "2.5.1"));
         assert!(!compare_semver("2.5.1", "2.5.1"));
         assert!(!compare_semver("2.4.9", "2.5.1"));
+
+        // Overlong varint (>5 bytes) must return None instead of shift-overflow panicking.
+        let bad = [0x80u8; 7];
+        assert_eq!(read_varint(&mut std::io::Cursor::new(&bad[..])), None);
 
         let frame = build_binary_frame(OP_API_PROXY, 0x12345678, b"hello", DEFAULT_HANDSHAKE_SECRET).unwrap();
         let (op, payload) = parse_verify_reply(&{

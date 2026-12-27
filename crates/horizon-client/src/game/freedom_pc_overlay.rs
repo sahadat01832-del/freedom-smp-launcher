@@ -204,18 +204,22 @@ pub(super) struct FreedomPcState {
     native_balance: i64,
     native_online: Vec<OnlinePlayer>,
     mic_devices: Vec<String>,
+    cached_skins: Vec<skins::SkinEntry>,
     faces: FaceCache,
     hits: Vec<([f32; 4], HitAct)>,
+    last_hit_transform: (f32, f32),
     bg_rx: Receiver<BgUpdate>,
     bg_tx: Sender<BgUpdate>,
     last_refresh: Instant,
     toast: Option<(String, u32, Instant)>,
     active_addr: String,
+    active_gpu_name: String,
+    sent_checkin: bool,
 }
 
 impl Default for FreedomPcState {
     fn default() -> Self {
-        let home = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home = Game::game_dir();
         let cfg = PcConfig::load(&home);
         let mut map = WorldMapState::new();
         map.iso_3d = cfg.map_3d_mode;
@@ -260,13 +264,17 @@ impl Default for FreedomPcState {
             native_balance: 0,
             native_online: Vec::new(),
             mic_devices: Vec::new(),
+            cached_skins: Vec::new(),
             faces: FaceCache::default(),
             hits: Vec::new(),
+            last_hit_transform: (1.0, 1.0),
             bg_rx,
             bg_tx,
             last_refresh: Instant::now() - Duration::from_secs(60),
             toast: None,
             active_addr: String::new(),
+            active_gpu_name: String::new(),
+            sent_checkin: false,
         }
     }
 }
@@ -304,10 +312,31 @@ impl FreedomPcState {
         } else {
             self.spawn_native_refresh(username);
         }
+        // Report live server activity & start playtime session telemetry (matches Android).
+        freedom_bridge::push_playtime_join(username, false, addr);
+        let udp_host = self.cfg.security_udp_host.clone();
+        let udp_port = self.cfg.security_udp_port;
+        let user = username.to_owned();
+        let gpu = self.active_gpu_name.clone();
+        let srv_name = self.session.server_name.clone();
+        let srv_addr = addr.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("freedom-pc-activity".into())
+            .spawn(move || {
+                let _ = net_api::send_security_activity(
+                    &udp_host,
+                    udp_port,
+                    &user,
+                    &gpu,
+                    &srv_name,
+                    &srv_addr,
+                );
+            });
         freedom_bridge::set_freedom_minimap_active(self.cfg.show_corner_minimap || self.map_open);
     }
 
     pub fn on_server_leave(&mut self) {
+        freedom_bridge::push_playtime_leave();
         self.voice.disconnect();
         self.session.leave_server();
         self.active_addr.clear();
@@ -392,10 +421,19 @@ impl FreedomPcState {
                 })
                 .collect()
         };
+        let cat_low = cat_filter.to_ascii_lowercase();
         raw.into_iter()
             .filter(|c| {
-                let cat_ok = cat_filter == "All"
-                    || c.category.to_ascii_lowercase().contains(&cat_filter.to_ascii_lowercase().replace(" & ", " ").split_whitespace().next().unwrap_or(""));
+                let c_cat = c.category.to_ascii_lowercase();
+                let cat_ok = if cat_filter == "All" {
+                    true
+                } else if cat_filter == "Nether & End" {
+                    c_cat.contains("nether") || c_cat.contains("end")
+                } else if let Some(first) = cat_low.replace(" & ", " ").split_whitespace().next() {
+                    c_cat.contains(first)
+                } else {
+                    true
+                };
                 let q_ok = q.is_empty()
                     || c.name.to_ascii_lowercase().contains(&q)
                     || c.key.to_ascii_lowercase().contains(&q);
@@ -410,11 +448,53 @@ impl Game<'_> {
         if let Some(r) = &self.remote {
             let addr = r.session.address.clone();
             let user = r.profile_name.clone();
-            if r.joined && !addr.is_empty() {
+            // Do NOT connect singleplayer ("local" / integrated server) to public external voice relay!
+            if r.joined && !addr.is_empty() && self.integrated.is_none() && addr != "local" {
                 self.freedom_pc.on_server_enter(&addr, &user);
+            } else if r.joined && (self.integrated.is_some() || addr == "local") {
+                if !self.freedom_pc.active_addr.is_empty() {
+                    self.freedom_pc.on_server_leave();
+                }
+                freedom_bridge::push_playtime_join(&user, true, "Singleplayer");
             }
         } else if !self.freedom_pc.active_addr.is_empty() {
             self.freedom_pc.on_server_leave();
+        }
+
+        // Send device check-in once renderer GPU info is ready (covers direct FREEDOM_SKIP_LAUNCHER=1 launches).
+        if !self.freedom_pc.sent_checkin
+            && let Some(rend) = &self.renderer
+        {
+            self.freedom_pc.sent_checkin = true;
+            let gpu_name = rend.info.name.clone();
+            let backend = format!("{:?}", rend.info.backend);
+            self.freedom_pc.active_gpu_name = gpu_name.clone();
+            let host = self.freedom_pc.cfg.security_udp_host.clone();
+            let port = self.freedom_pc.cfg.security_udp_port;
+            let user = self.options.player_name();
+            let srv = if self.freedom_pc.active_addr.is_empty() {
+                "In-Game".to_owned()
+            } else {
+                self.freedom_pc.active_addr.clone()
+            };
+            let _ = std::thread::Builder::new()
+                .name("freedom-pc-checkin".into())
+                .spawn(move || {
+                    let _ = net_api::send_security_checkin(&host, port, &user, &gpu_name, &backend, &srv);
+                });
+        }
+
+        // Drain playtime heartbeats (join / 60s heartbeat / leave) -> /api/security/playtime.
+        freedom_bridge::tick_playtime_heartbeat();
+        if let Some(ev) = freedom_bridge::take_playtime_event() {
+            let host = self.freedom_pc.cfg.security_udp_host.clone();
+            let port = self.freedom_pc.cfg.security_udp_port;
+            let gpu = self.freedom_pc.active_gpu_name.clone();
+            let _ = std::thread::Builder::new()
+                .name("freedom-pc-playtime".into())
+                .spawn(move || {
+                    let _ = net_api::send_playtime_event(&host, port, &ev, &gpu);
+                });
         }
 
         // Poll `freedom:bridge` plugin messages.
@@ -524,10 +604,14 @@ impl Game<'_> {
         if self.title.is_some() {
             return false;
         }
-        // Hold-to-talk key `V` release must always fire even outside press path.
+        // Always release Push-to-Talk on `V` key-up even if Hub/Map/Inventory opened meanwhile.
+        if key == KeyCode::KeyV && !pressed {
+            self.freedom_pc.voice.set_ptt_held(false);
+            return false;
+        }
         if key == KeyCode::KeyV && !self.freedom_pc.cfg.voice_open_mic && self.screen == Screen::Playing && !self.freedom_pc.overlay_open() {
-            self.freedom_pc.voice.set_ptt_held(pressed);
-            return pressed;
+            self.freedom_pc.voice.set_ptt_held(true);
+            return true;
         }
         if !pressed {
             return false;
@@ -617,7 +701,10 @@ impl Game<'_> {
         if !self.freedom_pc.overlay_open() {
             return false;
         }
-        let cursor = self.cursor;
+        // Transform Minecraft GUI pixels to Ui dp coordinates identically to `Ui::new`.
+        let (scale, density) = self.freedom_pc.last_hit_transform;
+        let density = density.max(1.0);
+        let cursor = (self.cursor.0 * scale / density, self.cursor.1 * scale / density);
         let hit = self
             .freedom_pc
             .hits
@@ -779,18 +866,23 @@ impl Game<'_> {
                 self.freedom_pc.cfg.skin_id = id.clone();
                 self.freedom_pc.cfg.save(&self.freedom_pc.home);
                 let model = self.freedom_pc.cfg.skin_model.clone();
-                if let Ok(bytes) = skins::apply_active_skin(&self.freedom_pc.home, &username, &id, &model) {
-                    let host = self.freedom_pc.cfg.security_udp_host.clone();
-                    let port = self.freedom_pc.cfg.security_udp_port;
-                    let tx = self.freedom_pc.bg_tx.clone();
-                    let _ = std::thread::spawn(move || {
-                        let ok = net_api::upload_skin_sync(&host, port, &username, &bytes, &model);
-                        let _ = tx.send(BgUpdate::SkinStatus(if ok {
-                            "Skin synced (Android + PC)!".to_owned()
-                        } else {
-                            "Skin applied locally!".to_owned()
-                        }));
-                    });
+                match skins::apply_active_skin(&self.freedom_pc.home, &username, &id, &model) {
+                    Ok(bytes) => {
+                        let host = self.freedom_pc.cfg.security_udp_host.clone();
+                        let port = self.freedom_pc.cfg.security_udp_port;
+                        let tx = self.freedom_pc.bg_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("freedom-pc-skin".into())
+                            .spawn(move || {
+                                let ok = net_api::upload_skin_sync(&host, port, &username, &bytes, &model);
+                                let _ = tx.send(BgUpdate::SkinStatus(if ok {
+                                    "Skin synced (Android + PC)!".to_owned()
+                                } else {
+                                    "Skin applied locally!".to_owned()
+                                }));
+                            });
+                    }
+                    Err(e) => self.freedom_pc.show_toast(e, CORAL),
                 }
             }
             HitAct::ToggleSkinModel => {
@@ -800,6 +892,26 @@ impl Game<'_> {
                     "slim".to_owned()
                 };
                 self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                let id = self.freedom_pc.cfg.skin_id.clone();
+                let model = self.freedom_pc.cfg.skin_model.clone();
+                match skins::apply_active_skin(&self.freedom_pc.home, &username, &id, &model) {
+                    Ok(bytes) => {
+                        let host = self.freedom_pc.cfg.security_udp_host.clone();
+                        let port = self.freedom_pc.cfg.security_udp_port;
+                        let tx = self.freedom_pc.bg_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("freedom-pc-skin".into())
+                            .spawn(move || {
+                                let ok = net_api::upload_skin_sync(&host, port, &username, &bytes, &model);
+                                let _ = tx.send(BgUpdate::SkinStatus(if ok {
+                                    "Skin model synced!".to_owned()
+                                } else {
+                                    "Skin model saved locally!".to_owned()
+                                }));
+                            });
+                    }
+                    Err(e) => self.freedom_pc.show_toast(e, CORAL),
+                }
             }
             HitAct::ToggleMute => {
                 self.freedom_pc.cfg.voice_muted = !self.freedom_pc.cfg.voice_muted;
@@ -828,6 +940,23 @@ impl Game<'_> {
                     };
                     self.freedom_pc.cfg.mic_device = next.unwrap_or_default();
                     self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                    if self.freedom_pc.session.joined && self.freedom_pc.session.mode != SessionMode::FreedomSmp {
+                        self.freedom_pc.voice.connect_external(
+                            &self.freedom_pc.cfg.voice_host,
+                            self.freedom_pc.cfg.voice_port,
+                            &self.freedom_pc.session.server_id,
+                            &username,
+                            &self.freedom_pc.cfg.mic_device,
+                        );
+                    }
+                    let label = if self.freedom_pc.cfg.mic_device.is_empty() {
+                        "System Default"
+                    } else {
+                        self.freedom_pc.cfg.mic_device.as_str()
+                    };
+                    self.freedom_pc.show_toast(format!("Mic: {label}"), SKY);
+                } else {
+                    self.freedom_pc.show_toast("No microphone detected", ACCENT);
                 }
             }
             HitAct::SetVoiceMode(m) => {
@@ -881,6 +1010,8 @@ impl Game<'_> {
             HitAct::CopyPluginLink => {
                 if freedom_pc::copy_to_clipboard(FREEDOM_BRIDGE_URL) {
                     self.freedom_pc.show_toast("FreedomBridge download link copied!", EMERALD);
+                } else {
+                    self.freedom_pc.show_toast("Clipboard unavailable", CORAL);
                 }
                 self.freedom_pc.lock = None;
             }
@@ -964,6 +1095,11 @@ impl Game<'_> {
         let fps = self.fps;
         let yaw = self.yaw;
         let pos = self.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]).unwrap_or([0.0; 3]);
+        let scale = batch.scale;
+        let density = (batch.width * scale / 1040.0)
+            .min(batch.height * scale / 700.0)
+            .clamp(1.0, 4.0);
+        self.freedom_pc.last_hit_transform = (scale, density);
         let mut ui = Ui::new(atlas, batch, cursor);
         self.freedom_pc.hits.clear();
 
@@ -980,9 +1116,9 @@ impl Game<'_> {
             ui.border(8.0, 8.0, pw, 22.0, 6.0, BORDER);
             ui.text(Face::Mono, 10.5, 17.0, 12.0, TEXT, &txt);
 
-            let vs = self.freedom_pc.voice.snapshot();
-            let v_col = if vs.muted { CORAL } else if vs.speaking { EMERALD } else if vs.connected { SKY } else { TEXT_SEC };
-            let v_lbl = if vs.muted { "MUTED (M)" } else if vs.speaking { "SPEAKING" } else if vs.open_mic { "OPEN MIC" } else { "PTT (V)" };
+            let (connected, speaking, muted, open_mic) = self.freedom_pc.voice.hud_flags();
+            let v_col = if muted { CORAL } else if speaking { EMERALD } else if connected { SKY } else { TEXT_SEC };
+            let v_lbl = if muted { "MUTED (M)" } else if speaking { "SPEAKING" } else if open_mic { "OPEN MIC" } else { "PTT (V)" };
             let vw = ui.measure(Face::Mono, 9.5, v_lbl) + 22.0;
             ui.rounded(8.0, 34.0, vw, 19.0, 5.0, color::hex(0x0E131D, 200));
             ui.rounded(14.0, 40.5, 6.0, 6.0, 3.0, v_col);
@@ -1245,7 +1381,10 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
         HubTab::Skins => {
             let model_lbl = if st.cfg.skin_model == "slim" { "Model: Slim" } else { "Model: Classic" };
             draw_btn(ui, st, [cx, cy, 130.0, 26.0], model_lbl, BG_BTN, TEXT, HitAct::ToggleSkinModel);
-            let list = skins::list_skins(&st.home, "All");
+            if st.cached_skins.is_empty() {
+                st.cached_skins = skins::list_skins(&st.home, "All");
+            }
+            let list = st.cached_skins.clone();
             let cols = 6usize;
             let bw = (cw - (cols - 1) as f32 * 8.0) / cols as f32;
             let mut ky = cy + 36.0;
@@ -1367,6 +1506,8 @@ fn draw_fullscreen_map(ui: &mut Ui, st: &mut FreedomPcState, pos: [f64; 3]) {
 }
 
 fn draw_lock_modal(ui: &mut Ui, st: &mut FreedomPcState, lock: &LockModal) {
+    // Block clicks from falling through to Hub tabs/cards beneath this modal.
+    st.hits.clear();
     ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
     let mw = 420.0;
     let mh = 180.0;
@@ -1390,6 +1531,8 @@ fn draw_lock_modal(ui: &mut Ui, st: &mut FreedomPcState, lock: &LockModal) {
 }
 
 fn draw_qty_popup(ui: &mut Ui, st: &mut FreedomPcState, card: &ShopCard, qty: u32) {
+    // Block clicks from falling through to shop cards beneath this popup.
+    st.hits.clear();
     ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
     let mw = 360.0;
     let mh = 186.0;

@@ -1,4 +1,4 @@
-Freedom SMP Launcher — PC Edition v2.5.1 (Linux x64)
+Freedom SMP Launcher — PC Edition v2.5.3 (Linux x64)
 ======================================================
 
 How to run:

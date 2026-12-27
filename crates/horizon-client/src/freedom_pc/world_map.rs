@@ -107,13 +107,22 @@ impl WorldMapState {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        self.next_wp_id = self.waypoints.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+        self.next_wp_id = self
+            .waypoints
+            .iter()
+            .map(|w| w.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
     }
 
     pub fn save_waypoints(&self, home: &Path) {
         let path = self.waypoints_path(home);
+        let tmp = path.with_extension("json.tmp");
         if let Ok(json) = serde_json::to_string_pretty(&self.waypoints) {
-            let _ = std::fs::write(path, json);
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
