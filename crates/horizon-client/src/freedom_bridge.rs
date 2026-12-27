@@ -1016,6 +1016,16 @@ pub fn set_player_pos(x: f64, y: f64, z: f64, yaw: f32, dimension: &str) {
     set_map_snapshot_fast(x, y, z, yaw, dimension);
 }
 
+/// Clears the published player map position when returning to the title screen
+/// so the corner minimap hides and stops syncing server tiles outside a world.
+pub fn clear_map_snapshot() {
+    if MAP_VALID.swap(false, Ordering::AcqRel)
+        && let Ok(mut g) = PLAYER_POS_JSON.lock()
+    {
+        g.clear();
+    }
+}
+
 /// Lock-free snapshot for `nativeReadMapSnapshot(long[])`: returns `None` until
 /// the game publishes a position, else the 4 packed longs described above.
 pub fn map_snapshot() -> Option<[i64; 4]> {

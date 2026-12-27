@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 import org.json.JSONArray;
@@ -125,31 +126,17 @@ public final class FreedomWorldMapStore {
         }
     }
 
-    private static final class RawRegionSnapshot {
-        final Region regionRef;
-        final String layerKey;
-        final int rx;
-        final int rz;
-        final long version;
-        final int[] pixels;
-        final short[] heights;
-        final File dst;
-
-        RawRegionSnapshot(Region regionRef, String layerKey, int rx, int rz, long version,
-                          int[] pixels, short[] heights, File dst) {
-            this.regionRef = regionRef;
-            this.layerKey = layerKey;
-            this.rx = rx;
-            this.rz = rz;
-            this.version = version;
-            this.pixels = pixels;
-            this.heights = heights;
-            this.dst = dst;
-        }
-    }
-
     private final Context appCtx;
     private final Object lock = new Object();
+    private final Object ioWriteLock = new Object();
+    private final AtomicBoolean flushQueued = new AtomicBoolean(false);
+    // Reusable scratch buffers guarded strictly by ioWriteLock (avoids 1.5 MB LOS queue churn).
+    private int[] writePixels;
+    private short[] writeHeights;
+    private byte[] writeRawBytes;
+    private byte[] writeDeflateBuf;
+    // Reusable pixel buffer owned strictly by ioExec for fast direct 2.5D iso rasterization.
+    private int[] isoBuf;
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "freedom-worldmap-io");
@@ -208,7 +195,7 @@ public final class FreedomWorldMapStore {
                         JSONObject o = new JSONObject(idx);
                         JSONArray arr = o.optJSONArray("regions");
                         if (o.optBoolean("ok", false) && arr != null) {
-                            for (int i = 0; i < arr.length() && merged < 16; i++) {
+                            for (int i = 0; i < arr.length() && merged < 6; i++) {
                                 JSONObject r = arr.optJSONObject(i);
                                 if (r == null) continue;
                                 int rx = r.optInt("rx", Integer.MIN_VALUE);
@@ -245,7 +232,11 @@ public final class FreedomWorldMapStore {
                         serverSyncing.remove(guard);
                     }
                 }
-                if (merged > 0 && onChanged != null) onChanged.run();
+                if (merged > 0) {
+                    // Flush all merged regions in ONE coalesced pass instead of once per loop iteration.
+                    flushDirtyAsync();
+                    if (onChanged != null) onChanged.run();
+                }
             }
         });
     }
@@ -291,6 +282,7 @@ public final class FreedomWorldMapStore {
                     if (size == 256 && pix.length >= 256 * 256 * 2 && hgt.length >= 256 * 256) {
                         if (mergeServerTileOffset(layerKey, rx, rz, 256, qx * 256, qz * 256, pix, hgt, true)) {
                             srvPrefs.edit().putString(rk, t.optString("rev", "1")).apply();
+                            flushDirtyAsync();
                             if (onChanged != null) onChanged.run();
                         }
                     }
@@ -418,11 +410,7 @@ public final class FreedomWorldMapStore {
                 if (set.add(packCoords(rx, rz))) recountLayerLocked(layerKey);
             }
         }
-        if (changed) {
-            lastSaveCheckMs = 0L;
-            flushDirtyAsync();
-        }
-        return true;
+        return changed;
     }
 
     /** Hardware-accelerated 60 FPS cached 2.5D isometric tile compositor. */
@@ -515,53 +503,70 @@ public final class FreedomWorldMapStore {
     }
 
     private Bitmap bakeIsoTile(Region reg) {
-        int[] pix = new int[REGION_LEN];
-        short[] hs = new short[REGION_LEN];
-        synchronized (lock) {
-            if (reg.bmp.isRecycled()) return null;
-            reg.bmp.getPixels(pix, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
-            System.arraycopy(reg.heights, 0, hs, 0, REGION_LEN);
-        }
-        Bitmap out = Bitmap.createBitmap(ISO_TILE_W, ISO_TILE_H, Bitmap.Config.ARGB_8888);
-        Canvas c = new Canvas(out);
-        Paint p = new Paint();
-        p.setStyle(Paint.Style.FILL);
-        final int step = 2;
-        final float hw = 1.65f;
-        final float hh = 0.98f;
-        android.graphics.Path quad = new android.graphics.Path();
-        for (int lz = 0; lz < REGION_SIZE; lz += step) {
-            for (int lx = 0; lx < REGION_SIZE; lx += step) {
-                int idx = lz * REGION_SIZE + lx;
-                short hv = hs[idx];
-                if (hv == HEIGHT_EMPTY) continue;
-                int col = pix[idx];
-                if (((col >>> 24) & 0xFF) < 60) continue;
-                float sx = ISO_OX + ((lx - 256) - (lz - 256)) * ISO_KX;
-                float sy = ISO_OY + ((lx - 256) + (lz - 256)) * ISO_KY - (hv - 64f) * ISO_KZ;
-                // NW slope shading for crisp bright 3D relief
-                int nwH = (lx >= step && lz >= step && hs[(lz - step) * REGION_SIZE + (lx - step)] != HEIGHT_EMPTY)
-                        ? hs[(lz - step) * REGION_SIZE + (lx - step)] : hv;
-                float shade = Math.max(0.76f, Math.min(1.28f, 1.04f + (hv - nwH) * 0.048f));
-                int hS = (lz + step < REGION_SIZE && hs[(lz + step) * REGION_SIZE + lx] != HEIGHT_EMPTY)
-                        ? hs[(lz + step) * REGION_SIZE + lx] : (hv - 4);
-                int drop = hv - hS;
-                if (drop > 1) {
-                    float wallH = Math.min(14f, Math.max(2f, drop * ISO_KZ));
-                    p.setColor(shadeRgb(col, 0.68f));
-                    c.drawRect(sx - hw * 0.9f, sy + hh * 0.25f, sx + hw * 0.9f, sy + hh * 0.25f + wallH, p);
-                }
-                quad.reset();
-                quad.moveTo(sx, sy - hh);
-                quad.lineTo(sx + hw, sy);
-                quad.lineTo(sx, sy + hh);
-                quad.lineTo(sx - hw, sy);
-                quad.close();
-                p.setColor(shadeRgb(col, shade));
-                c.drawPath(quad, p);
+        int[] pix;
+        short[] hs;
+        synchronized (ioWriteLock) {
+            ensureWriteBuffersLocked();
+            synchronized (lock) {
+                if (reg.bmp.isRecycled()) return null;
+                reg.bmp.getPixels(writePixels, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
+                System.arraycopy(reg.heights, 0, writeHeights, 0, REGION_LEN);
             }
+            pix = writePixels;
+            hs = writeHeights;
+            if (isoBuf == null) isoBuf = new int[ISO_TILE_W * ISO_TILE_H];
+            else java.util.Arrays.fill(isoBuf, 0);
+            final int step = 2;
+            for (int lz = 0; lz < REGION_SIZE; lz += step) {
+                for (int lx = 0; lx < REGION_SIZE; lx += step) {
+                    int idx = (lz << REGION_SHIFT) + lx;
+                    short hv = hs[idx];
+                    if (hv == HEIGHT_EMPTY) continue;
+                    int col = pix[idx];
+                    if (((col >>> 24) & 0xFF) < 60) continue;
+                    int sx = Math.round(ISO_OX + ((lx - 256) - (lz - 256)) * ISO_KX);
+                    int sy = Math.round(ISO_OY + ((lx - 256) + (lz - 256)) * ISO_KY - (hv - 64f) * ISO_KZ);
+                    if (sx < -2 || sx >= ISO_TILE_W + 2 || sy < -16 || sy >= ISO_TILE_H + 2) continue;
+                    int nwH = (lx >= step && lz >= step && hs[((lz - step) << REGION_SHIFT) + (lx - step)] != HEIGHT_EMPTY)
+                            ? hs[((lz - step) << REGION_SHIFT) + (lx - step)] : hv;
+                    float shade = Math.max(0.78f, Math.min(1.26f, 1.04f + (hv - nwH) * 0.048f));
+                    int hS = (lz + step < REGION_SIZE && hs[((lz + step) << REGION_SHIFT) + lx] != HEIGHT_EMPTY)
+                            ? hs[((lz + step) << REGION_SHIFT) + lx] : (hv - 4);
+                    int drop = hv - hS;
+                    if (drop > 1) {
+                        int wallH = Math.min(14, Math.max(2, Math.round(drop * ISO_KZ)));
+                        int wallCol = shadeRgb(col, 0.68f);
+                        int wx0 = Math.max(0, sx - 1);
+                        int wx1 = Math.min(ISO_TILE_W - 1, sx + 1);
+                        int wy0 = Math.max(0, sy + 1);
+                        int wy1 = Math.min(ISO_TILE_H - 1, sy + wallH);
+                        for (int py = wy0; py <= wy1; py++) {
+                            int row = py * ISO_TILE_W;
+                            for (int px = wx0; px <= wx1; px++) {
+                                isoBuf[row + px] = wallCol;
+                            }
+                        }
+                    }
+                    int topCol = shadeRgb(col, shade);
+                    int tx0 = Math.max(0, sx - 1);
+                    int tx1 = Math.min(ISO_TILE_W - 1, sx + 1);
+                    int ty0 = Math.max(0, sy - 1);
+                    int ty1 = Math.min(ISO_TILE_H - 1, sy);
+                    for (int py = ty0; py <= ty1; py++) {
+                        int row = py * ISO_TILE_W;
+                        for (int px = tx0; px <= tx1; px++) {
+                            isoBuf[row + px] = topCol;
+                        }
+                    }
+                    if (sx >= 0 && sx < ISO_TILE_W && sy + 1 >= 0 && sy + 1 < ISO_TILE_H) {
+                        isoBuf[(sy + 1) * ISO_TILE_W + sx] = topCol;
+                    }
+                }
+            }
+            Bitmap out = Bitmap.createBitmap(ISO_TILE_W, ISO_TILE_H, Bitmap.Config.ARGB_8888);
+            out.setPixels(isoBuf, 0, ISO_TILE_W, 0, 0, ISO_TILE_W, ISO_TILE_H);
+            return out;
         }
-        return out;
     }
 
     public static String layerKeyFor(int dimCode, boolean cave) {
@@ -579,11 +584,18 @@ public final class FreedomWorldMapStore {
 
     public void setServerKey(String raw) {
         String next = sanitizeServerKey(raw);
+        List<Region> toFlush = null;
+        String oldSk;
         synchronized (lock) {
             if (next.equals(serverKey)) return;
-            flushDirtyLocked(true);
+            oldSk = serverKey;
             for (Region r : lru.values()) {
-                if (!r.bmp.isRecycled()) r.bmp.recycle();
+                if (r.dirty && !r.bmp.isRecycled()) {
+                    if (toFlush == null) toFlush = new ArrayList<>(lru.size());
+                    toFlush.add(r);
+                } else if (!r.bmp.isRecycled()) {
+                    r.bmp.recycle();
+                }
             }
             lru.clear();
             diskIndex.clear();
@@ -591,6 +603,12 @@ public final class FreedomWorldMapStore {
             indexedLayers.clear();
             loadingKeys.clear();
             serverKey = next;
+        }
+        if (toFlush != null) {
+            for (Region r : toFlush) {
+                writeRegionDirect(r, oldSk);
+                if (!r.bmp.isRecycled()) r.bmp.recycle();
+            }
         }
     }
 
@@ -890,6 +908,7 @@ public final class FreedomWorldMapStore {
             java.util.Arrays.fill(hs, HEIGHT_EMPTY);
             loaded = new Region(k, layerKey, rx, rz, bmp, hs);
         }
+        List<Region> evictedDirty = null;
         synchronized (lock) {
             if (!sk.equals(serverKey)) {
                 if (!loaded.bmp.isRecycled()) loaded.bmp.recycle();
@@ -900,134 +919,100 @@ public final class FreedomWorldMapStore {
                 if (!loaded.bmp.isRecycled()) loaded.bmp.recycle();
                 return raced;
             }
-            evictIfNeededLocked();
+            evictedDirty = evictIfNeededLocked();
             lru.put(k, loaded);
             recountLayerLocked(layerKey);
-            return loaded;
         }
+        // Compress & write evicted dirty region off-lock using reusable buffers (zero queue pileup).
+        if (evictedDirty != null) {
+            for (Region victim : evictedDirty) {
+                writeRegionDirect(victim, sk);
+                if (!victim.bmp.isRecycled()) victim.bmp.recycle();
+            }
+        }
+        return loaded;
     }
 
-    private void evictIfNeededLocked() {
+    private List<Region> evictIfNeededLocked() {
+        List<Region> evictedDirty = null;
         while (lru.size() >= MAX_CACHED_REGIONS) {
             Iterator<Map.Entry<String, Region>> it = lru.entrySet().iterator();
             if (!it.hasNext()) break;
             Region victim = it.next().getValue();
             it.remove();
             if (victim.dirty && !victim.bmp.isRecycled()) {
-                final RawRegionSnapshot snap = captureRawSnapshotLocked(victim);
-                if (snap != null) {
-                    ioExec.execute(new Runnable() {
-                        @Override public void run() {
-                            byte[] encoded = compressSnapshot(snap);
-                            if (encoded != null) writeAtomic(snap.dst, encoded);
-                        }
-                    });
-                }
+                if (evictedDirty == null) evictedDirty = new ArrayList<>(2);
+                evictedDirty.add(victim);
+            } else if (!victim.bmp.isRecycled()) {
+                victim.bmp.recycle();
             }
-            if (!victim.bmp.isRecycled()) victim.bmp.recycle();
         }
+        return evictedDirty;
     }
 
     public void flushDirtyAsync() {
-        final List<RawRegionSnapshot> pending = new ArrayList<>();
-        synchronized (lock) {
-            for (Region r : lru.values()) {
-                if (!r.dirty || r.bmp.isRecycled()) continue;
-                RawRegionSnapshot snap = captureRawSnapshotLocked(r);
-                if (snap != null) pending.add(snap);
-            }
-        }
-        if (pending.isEmpty()) return;
-        ioExec.execute(new Runnable() {
-            @Override public void run() {
-                for (RawRegionSnapshot snap : pending) {
-                    byte[] encoded = compressSnapshot(snap);
-                    if (encoded != null && writeAtomic(snap.dst, encoded)) {
-                        synchronized (lock) {
-                            if (snap.regionRef.dirtyVersion == snap.version) {
-                                snap.regionRef.dirty = false;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
-
-    private void flushDirtyLocked(boolean sync) {
-        final List<RawRegionSnapshot> pending = new ArrayList<>();
-        for (Region r : lru.values()) {
-            if (!r.dirty || r.bmp.isRecycled()) continue;
-            RawRegionSnapshot snap = captureRawSnapshotLocked(r);
-            if (snap != null) pending.add(snap);
-        }
-        if (pending.isEmpty()) return;
-        if (sync) {
-            for (RawRegionSnapshot snap : pending) {
-                byte[] encoded = compressSnapshot(snap);
-                if (encoded != null && writeAtomic(snap.dst, encoded) && snap.regionRef.dirtyVersion == snap.version) {
-                    snap.regionRef.dirty = false;
-                }
-            }
-        } else {
+        // Coalesce all concurrent flush requests into at most ONE queued ioExec pass.
+        if (!flushQueued.compareAndSet(false, true)) return;
+        try {
             ioExec.execute(new Runnable() {
                 @Override public void run() {
-                    for (RawRegionSnapshot snap : pending) {
-                        byte[] encoded = compressSnapshot(snap);
-                        if (encoded != null && writeAtomic(snap.dst, encoded)) {
-                            synchronized (lock) {
-                                if (snap.regionRef.dirtyVersion == snap.version) {
-                                    snap.regionRef.dirty = false;
-                                }
-                            }
-                        }
-                    }
+                    flushQueued.set(false);
+                    drainDirtyRegionsDirect();
                 }
             });
+        } catch (Throwable ignored) {
+            flushQueued.set(false);
         }
     }
 
-    public void destroy() {
+    private void drainDirtyRegionsDirect() {
+        List<String> keys = null;
+        String sk;
         synchronized (lock) {
-            flushDirtyLocked(false);
-            for (Region r : lru.values()) {
-                if (!r.bmp.isRecycled()) r.bmp.recycle();
+            sk = serverKey;
+            for (Map.Entry<String, Region> e : lru.entrySet()) {
+                Region r = e.getValue();
+                if (r.dirty && !r.bmp.isRecycled()) {
+                    if (keys == null) keys = new ArrayList<>(MAX_CACHED_REGIONS);
+                    keys.add(e.getKey());
+                }
             }
-            lru.clear();
         }
-        try {
-            ioExec.shutdown();
-            ioExec.awaitTermination(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
-        } catch (Throwable ignored) {}
-    }
-
-    private RawRegionSnapshot captureRawSnapshotLocked(Region r) {
-        try {
-            int[] pixels = new int[REGION_LEN];
-            r.bmp.getPixels(pixels, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
-            short[] heights = java.util.Arrays.copyOf(r.heights, r.heights.length);
-            File dst = new File(layerDirLocked(r.layerKey), "r." + r.rx + "." + r.rz + ".bin");
-            return new RawRegionSnapshot(r, r.layerKey, r.rx, r.rz, r.dirtyVersion, pixels, heights, dst);
-        } catch (Throwable t) {
-            Log.w(TAG, "captureRawSnapshot failed: " + t.getMessage());
-            return null;
+        if (keys == null) return;
+        for (String key : keys) {
+            writeRegionByKeyDirect(key, sk);
         }
     }
 
-    private static byte[] compressSnapshot(RawRegionSnapshot snap) {
+    private void ensureWriteBuffersLocked() {
+        if (writePixels == null) writePixels = new int[REGION_LEN];
+        if (writeHeights == null) writeHeights = new short[REGION_LEN];
+        if (writeRawBytes == null) writeRawBytes = new byte[RAW_BYTES_LEN];
+        if (writeDeflateBuf == null) writeDeflateBuf = new byte[8192];
+    }
+
+    private byte[] compressFromWriteBuffersLocked(int rx, int rz) {
         try {
-            ByteBuffer raw = ByteBuffer.allocate(RAW_BYTES_LEN).order(ByteOrder.BIG_ENDIAN);
-            for (int px : snap.pixels) raw.putInt(px);
-            for (short h : snap.heights) raw.putShort(h);
-            byte[] rawBytes = raw.array();
+            int pos = 0;
+            for (int i = 0; i < REGION_LEN; i++) {
+                int px = writePixels[i];
+                writeRawBytes[pos++] = (byte) (px >>> 24);
+                writeRawBytes[pos++] = (byte) (px >>> 16);
+                writeRawBytes[pos++] = (byte) (px >>> 8);
+                writeRawBytes[pos++] = (byte) px;
+            }
+            for (int i = 0; i < REGION_LEN; i++) {
+                short h = writeHeights[i];
+                writeRawBytes[pos++] = (byte) (h >>> 8);
+                writeRawBytes[pos++] = (byte) h;
+            }
             Deflater def = new Deflater(Deflater.BEST_SPEED);
-            def.setInput(rawBytes);
+            def.setInput(writeRawBytes);
             def.finish();
-            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(4096, rawBytes.length / 8));
-            byte[] buf = new byte[8192];
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(4096, RAW_BYTES_LEN / 10));
             while (!def.finished()) {
-                int n = def.deflate(buf);
-                if (n > 0) bos.write(buf, 0, n);
+                int n = def.deflate(writeDeflateBuf);
+                if (n > 0) bos.write(writeDeflateBuf, 0, n);
             }
             def.end();
             byte[] deflated = bos.toByteArray();
@@ -1035,16 +1020,89 @@ public final class FreedomWorldMapStore {
             DataOutputStream dos = new DataOutputStream(out);
             dos.writeInt(FILE_MAGIC);
             dos.writeByte(FILE_VERSION);
-            dos.writeInt(snap.rx);
-            dos.writeInt(snap.rz);
+            dos.writeInt(rx);
+            dos.writeInt(rz);
             dos.writeInt(deflated.length);
             dos.write(deflated);
             dos.flush();
             return out.toByteArray();
         } catch (Throwable t) {
-            Log.w(TAG, "compressSnapshot failed: " + t.getMessage());
+            Log.w(TAG, "compressFromWriteBuffers failed: " + t.getMessage());
             return null;
         }
+    }
+
+    private void writeRegionDirect(Region r, String sk) {
+        if (r == null || r.bmp.isRecycled()) return;
+        File dst = new File(new File(new File(appCtx.getFilesDir(), "worldmap"), sk),
+                r.layerKey + File.separator + "r." + r.rx + "." + r.rz + ".bin");
+        byte[] encoded;
+        synchronized (ioWriteLock) {
+            ensureWriteBuffersLocked();
+            r.bmp.getPixels(writePixels, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
+            System.arraycopy(r.heights, 0, writeHeights, 0, REGION_LEN);
+            encoded = compressFromWriteBuffersLocked(r.rx, r.rz);
+        }
+        if (encoded != null) writeAtomic(dst, encoded);
+    }
+
+    private void writeRegionByKeyDirect(String key, String sk) {
+        Region r;
+        long ver;
+        File dst;
+        byte[] encoded;
+        // Lock order is strictly ioWriteLock -> lock everywhere to prevent deadlocks.
+        synchronized (ioWriteLock) {
+            ensureWriteBuffersLocked();
+            synchronized (lock) {
+                if (!sk.equals(serverKey)) return;
+                r = lru.get(key);
+                if (r == null || !r.dirty || r.bmp.isRecycled()) return;
+                ver = r.dirtyVersion;
+                r.bmp.getPixels(writePixels, 0, REGION_SIZE, 0, 0, REGION_SIZE, REGION_SIZE);
+                System.arraycopy(r.heights, 0, writeHeights, 0, REGION_LEN);
+                dst = new File(layerDirLocked(r.layerKey), "r." + r.rx + "." + r.rz + ".bin");
+            }
+            encoded = compressFromWriteBuffersLocked(r.rx, r.rz);
+        }
+        if (encoded != null && writeAtomic(dst, encoded)) {
+            synchronized (lock) {
+                if (r.dirtyVersion == ver) {
+                    r.dirty = false;
+                }
+            }
+        }
+    }
+
+    public void destroy() {
+        List<Region> toFlush = null;
+        String sk;
+        synchronized (lock) {
+            sk = serverKey;
+            for (Region r : lru.values()) {
+                if (r.dirty && !r.bmp.isRecycled()) {
+                    if (toFlush == null) toFlush = new ArrayList<>(lru.size());
+                    toFlush.add(r);
+                } else if (!r.bmp.isRecycled()) {
+                    r.bmp.recycle();
+                }
+            }
+            lru.clear();
+            for (Bitmap iso : isoLru.values()) {
+                if (iso != null && !iso.isRecycled()) iso.recycle();
+            }
+            isoLru.clear();
+        }
+        if (toFlush != null) {
+            for (Region r : toFlush) {
+                writeRegionDirect(r, sk);
+                if (!r.bmp.isRecycled()) r.bmp.recycle();
+            }
+        }
+        try {
+            ioExec.shutdown();
+            ioExec.awaitTermination(1500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
     }
 
     private static Region readRegionFile(File file, String key, String layerKey, int rx, int rz) {

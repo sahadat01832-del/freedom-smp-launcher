@@ -230,7 +230,7 @@ public final class FreedomMapOverlay {
                 needsRedraw = false;
                 if (canvas != null) canvas.invalidate();
             }
-            if (visible && now - lastServerSyncMs >= 15000L) {
+            if (visible && inWorld && now - lastServerSyncMs >= 15000L) {
                 lastServerSyncMs = now;
                 store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
             }
@@ -324,20 +324,20 @@ public final class FreedomMapOverlay {
         visible = true;
         activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_VISIBLE, true).apply();
-        // Force fresh real-terrain pull and immediate server .pump/.mca sync.
+        // Force fresh real-terrain pull and immediate server .pump/.mca sync when in world.
         seenTerrainRev = -1;
         seenPlayerChunkX = Integer.MIN_VALUE;
         seenPlayerChunkZ = Integer.MIN_VALUE;
         hasRealTerrain = false;
-        lastServerSyncMs = System.currentTimeMillis();
         needsRedraw = true;
-        store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
         if (!wasVisible) {
             try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
         }
         if (!masterHidden) {
             readLocalPos();
             if (inWorld) {
+                lastServerSyncMs = System.currentTimeMillis();
+                store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
                 ensureAttached();
                 if (root != null) root.setVisibility(View.VISIBLE);
                 if (activeTargetWaypoint() != null && !fullscreen) {

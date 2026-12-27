@@ -83,6 +83,8 @@ impl Game<'_> {
                 self.yaw,
                 dim_str,
             );
+        } else if self.title.is_some() {
+            horizon_client::freedom_bridge::clear_map_snapshot();
         }
         self.update_minimap();
         // For mods (`render.frame-stats`, `native_frame_rate`).
