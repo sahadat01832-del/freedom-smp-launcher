@@ -58,10 +58,17 @@ public final class FreedomWorldMapStore {
     public static final int REGION_SHIFT = 9;
     public static final int REGION_LEN = REGION_SIZE * REGION_SIZE;
     public static final short HEIGHT_EMPTY = Short.MIN_VALUE;
-    private static final int DEFAULT_MAX_CACHED_REGIONS = 6;
-    private static final int DEFAULT_MAX_CACHED_ISO_TILES = 8;
+    private static final int DEFAULT_MAX_CACHED_REGIONS = 8;
+    private static final int DEFAULT_MAX_CACHED_ISO_TILES = 12;
+    private static final int THUMB_SIZE = 64;
+    private static final int MAX_CACHED_THUMBS = 256;
+    private static final float ZOOM_HD_SHARP = 1.40f;
+    private static final float ZOOM_FULL_MIN = 0.45f;
+    private static final int MAX_CONCURRENT_REGION_LOADS = 4;
+    private static final int MAX_CONCURRENT_ISO_BAKES = 2;
     private final int maxCachedRegions;
     private final int maxCachedIsoTiles;
+    private final boolean lowRamDevice;
     public static final int ISO_TILE_W = 512;
     public static final int ISO_TILE_H = 304;
     public static final float ISO_OX = 256f;
@@ -150,8 +157,10 @@ public final class FreedomWorldMapStore {
 
     private String serverKey = "freedom_smp";
     private final LinkedHashMap<String, Region> lru = new LinkedHashMap<>(16, 0.75f, true);
-    private final LinkedHashMap<String, Bitmap> isoLru = new LinkedHashMap<>(8, 0.75f, true);
+    private final LinkedHashMap<String, Bitmap> isoLru = new LinkedHashMap<>(12, 0.75f, true);
+    private final LinkedHashMap<String, Bitmap> thumbLru = new LinkedHashMap<>(64, 0.75f, true);
     private final Set<String> isoBaking = new HashSet<>();
+    private final Set<String> thumbLoadingKeys = new HashSet<>();
     private final Map<String, Set<Long>> diskIndex = new HashMap<>();
     private final Map<String, Integer> cachedRegionCounts = new HashMap<>();
     private final Set<String> indexedLayers = new HashSet<>();
@@ -159,6 +168,9 @@ public final class FreedomWorldMapStore {
     private final int[] stampScratch = new int[TEX_SIZE * TEX_SIZE];
     private final Rect srcRect = new Rect();
     private final RectF dstRect = new RectF();
+    private final android.graphics.Matrix isoMatrix = new android.graphics.Matrix();
+    private final float[] isoSrcPts = {0f, 0f, THUMB_SIZE, 0f, THUMB_SIZE, THUMB_SIZE, 0f, THUMB_SIZE};
+    private final float[] isoDstPts = new float[8];
     private volatile long lastSaveCheckMs = 0L;
     /** Revision per generated server region tile already merged into the cache. */
     private final SharedPreferences srvPrefs;
@@ -168,9 +180,9 @@ public final class FreedomWorldMapStore {
     public FreedomWorldMapStore(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
         this.srvPrefs = appCtx.getSharedPreferences("freedom_worldmap_server", Context.MODE_PRIVATE);
-        boolean lowRam = FreedomGraphicsProbe.isLowRamOrPowerVr(appCtx);
-        this.maxCachedRegions = lowRam ? 3 : DEFAULT_MAX_CACHED_REGIONS;
-        this.maxCachedIsoTiles = lowRam ? 4 : DEFAULT_MAX_CACHED_ISO_TILES;
+        this.lowRamDevice = FreedomGraphicsProbe.isLowRamOrPowerVr(appCtx);
+        this.maxCachedRegions = lowRamDevice ? 4 : DEFAULT_MAX_CACHED_REGIONS;
+        this.maxCachedIsoTiles = lowRamDevice ? 6 : DEFAULT_MAX_CACHED_ISO_TILES;
     }
 
     /**
@@ -200,7 +212,7 @@ public final class FreedomWorldMapStore {
                         JSONObject o = new JSONObject(idx);
                         JSONArray arr = o.optJSONArray("regions");
                         if (o.optBoolean("ok", false) && arr != null) {
-                            for (int i = 0; i < arr.length() && merged < 6; i++) {
+                            for (int i = 0; i < arr.length() && merged < 24; i++) {
                                 JSONObject r = arr.optJSONObject(i);
                                 if (r == null) continue;
                                 int rx = r.optInt("rx", Integer.MIN_VALUE);
@@ -409,6 +421,7 @@ public final class FreedomWorldMapStore {
             if (changed) {
                 reg.dirty = true;
                 reg.dirtyVersion++;
+                updateThumbnailLocked(k, reg.bmp);
                 // Invalidate cached 2.5D iso bitmap so it re-bakes once in background.
                 Bitmap stale = isoLru.remove(mapKey(layerKey, rx, rz));
                 if (stale != null && !stale.isRecycled()) stale.recycle();
@@ -423,7 +436,12 @@ public final class FreedomWorldMapStore {
         return changed;
     }
 
-    /** Hardware-accelerated 60 FPS cached 2.5D isometric tile compositor. */
+    /**
+     * Hardware-accelerated 60 FPS cached 2.5D isometric tile compositor with zoom-out LOD.
+     * Zoomed-out views project lightweight 64x64 thumbnails onto the isometric diamond
+     * (0 CPU bake lag, ALL generated regions visible). Unbaked tiles fall back to their
+     * projected thumbnail immediately instead of flickering black.
+     */
     public void drawCachedIsoRegions(
             Canvas c,
             String layerKey,
@@ -435,38 +453,70 @@ public final class FreedomWorldMapStore {
             Paint bmpPaint,
             final Runnable onReady) {
         ensureLayerIndexedAsync(layerKey);
-        float radius = (Math.max(viewW, viewH) * 0.8f) / Math.max(0.15f, zoom * ISO_KX);
+        float radius = (Math.max(viewW, viewH) * 0.85f) / Math.max(0.08f, zoom * ISO_KX);
         int rx0 = Math.floorDiv((int) Math.floor(camX - radius), REGION_SIZE);
         int rx1 = Math.floorDiv((int) Math.ceil(camX + radius), REGION_SIZE);
         int rz0 = Math.floorDiv((int) Math.floor(camZ - radius), REGION_SIZE);
         int rz1 = Math.floorDiv((int) Math.ceil(camZ + radius), REGION_SIZE);
+        // Clamp iteration window so extreme zoom-outs can never stall the UI thread.
+        if (rx1 - rx0 > 40) {
+            int crx = Math.floorDiv((int) Math.floor(camX), REGION_SIZE);
+            rx0 = crx - 20;
+            rx1 = crx + 20;
+        }
+        if (rz1 - rz0 > 40) {
+            int crz = Math.floorDiv((int) Math.floor(camZ), REGION_SIZE);
+            rz0 = crz - 20;
+            rz1 = crz + 20;
+        }
         float cx = viewW * 0.5f;
         float cy = viewH * 0.5f;
-        bmpPaint.setFilterBitmap(zoom < 1.25f);
+        boolean useFullIso = zoom >= ZOOM_FULL_MIN;
+        bmpPaint.setFilterBitmap(zoom < 1.25f || !useFullIso);
+
+        // Track nearest unbaked region for prioritized baking (max MAX_CONCURRENT_ISO_BAKES).
+        int bestBakeRx = 0, bestBakeRz = 0;
+        String bestBakeKey = null;
+        double bestBakeDist = Double.MAX_VALUE;
+        int bestThumbRx = 0, bestThumbRz = 0;
+        String bestThumbKey = null;
+        double bestThumbDist = Double.MAX_VALUE;
 
         for (int rz = rz0; rz <= rz1; rz++) {
             for (int rx = rx0; rx <= rx1; rx++) {
                 final String k = mapKey(layerKey, rx, rz);
-                Bitmap iso;
-                boolean needBake = false;
+                double rcx = (rx << REGION_SHIFT) + 256.0;
+                double rcz = (rz << REGION_SHIFT) + 256.0;
+                double distSq = (rcx - camX) * (rcx - camX) + (rcz - camZ) * (rcz - camZ);
+                Bitmap iso = null;
+                Bitmap thumb = null;
+                boolean hasRegion = false;
+                boolean canQueueBake = false;
+                boolean canQueueThumb = false;
                 synchronized (lock) {
-                    iso = isoLru.get(k);
+                    if (useFullIso) {
+                        iso = isoLru.get(k);
+                    }
                     if (iso == null || iso.isRecycled()) {
-                        // Check BOTH in-RAM live explored regions (`lru`) and persisted `diskIndex`.
-                        boolean hasRegion = lru.containsKey(k);
+                        thumb = thumbLru.get(k);
+                        hasRegion = lru.containsKey(k);
                         if (!hasRegion) {
                             Set<Long> idx = diskIndex.get(layerKey);
                             hasRegion = idx != null && idx.contains(packCoords(rx, rz));
                         }
-                        if (hasRegion && !isoBaking.contains(k)) {
-                            isoBaking.add(k);
-                            needBake = true;
+                        if (hasRegion) {
+                            if (useFullIso && !isoBaking.contains(k) && isoBaking.size() < MAX_CONCURRENT_ISO_BAKES) {
+                                canQueueBake = true;
+                            }
+                            if ((thumb == null || thumb.isRecycled())
+                                    && !thumbLoadingKeys.contains(k)
+                                    && thumbLoadingKeys.size() < MAX_CONCURRENT_REGION_LOADS) {
+                                canQueueThumb = true;
+                            }
                         }
                     }
                 }
                 if (iso != null && !iso.isRecycled()) {
-                    double rcx = (rx << REGION_SHIFT) + 256.0;
-                    double rcz = (rz << REGION_SHIFT) + 256.0;
                     float dx = (float) (rcx - camX);
                     float dz = (float) (rcz - camZ);
                     float dstCx = cx + (dx - dz) * ISO_KX * zoom;
@@ -478,38 +528,81 @@ public final class FreedomWorldMapStore {
                             dstCx + (ISO_TILE_W - ISO_OX) * zoom,
                             dstCy + (ISO_TILE_H - ISO_OY) * zoom);
                     c.drawBitmap(iso, srcRect, dstRect, bmpPaint);
-                } else if (needBake) {
-                    final String lk = layerKey;
-                    final int frx = rx;
-                    final int frz = rz;
-                    ioExec.execute(new Runnable() {
-                        @Override public void run() {
-                            try {
-                                Region reg = getOrLoadSync(lk, frx, frz);
-                                if (reg != null && !reg.bmp.isRecycled()) {
-                                    Bitmap baked = bakeIsoTile(reg);
-                                    if (baked != null) {
-                                        synchronized (lock) {
-                                            isoLru.put(k, baked);
-                                            while (isoLru.size() > maxCachedIsoTiles) {
-                                                Iterator<Map.Entry<String, Bitmap>> it = isoLru.entrySet().iterator();
-                                                if (!it.hasNext()) break;
-                                                Bitmap old = it.next().getValue();
-                                                it.remove();
-                                                if (old != null && !old.isRecycled()) old.recycle();
-                                            }
-                                        }
-                                        if (onReady != null) onReady.run();
-                                    }
-                                }
-                            } finally {
-                                synchronized (lock) { isoBaking.remove(k); }
-                            }
-                        }
-                    });
+                } else if (thumb != null && !thumb.isRecycled()) {
+                    // Instant hardware-accelerated isometric diamond projection of the 64x64 mipmap.
+                    drawIsoThumb(c, thumb, rx, rz, camX, camZ, zoom, cx, cy, bmpPaint);
+                }
+                if (canQueueBake && distSq < bestBakeDist) {
+                    bestBakeDist = distSq;
+                    bestBakeKey = k;
+                    bestBakeRx = rx;
+                    bestBakeRz = rz;
+                }
+                if (canQueueThumb && distSq < bestThumbDist) {
+                    bestThumbDist = distSq;
+                    bestThumbKey = k;
+                    bestThumbRx = rx;
+                    bestThumbRz = rz;
                 }
             }
         }
+        if (bestThumbKey != null) {
+            queueThumbLoadAsync(layerKey, bestThumbRx, bestThumbRz, bestThumbKey, onReady);
+        }
+        if (bestBakeKey != null) {
+            final String lk = layerKey;
+            final int frx = bestBakeRx;
+            final int frz = bestBakeRz;
+            final String fk = bestBakeKey;
+            synchronized (lock) {
+                if (isoBaking.contains(fk) || isoBaking.size() >= MAX_CONCURRENT_ISO_BAKES) return;
+                isoBaking.add(fk);
+            }
+            ioExec.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Region reg = getOrLoadSync(lk, frx, frz);
+                        if (reg != null && !reg.bmp.isRecycled()) {
+                            Bitmap baked = bakeIsoTile(reg);
+                            if (baked != null) {
+                                synchronized (lock) {
+                                    isoLru.put(fk, baked);
+                                    while (isoLru.size() > maxCachedIsoTiles) {
+                                        Iterator<Map.Entry<String, Bitmap>> it = isoLru.entrySet().iterator();
+                                        if (!it.hasNext()) break;
+                                        Bitmap old = it.next().getValue();
+                                        it.remove();
+                                        if (old != null && !old.isRecycled()) old.recycle();
+                                    }
+                                }
+                                if (onReady != null) onReady.run();
+                            }
+                        }
+                    } finally {
+                        synchronized (lock) { isoBaking.remove(fk); }
+                    }
+                }
+            });
+        }
+    }
+
+    private void drawIsoThumb(
+            Canvas c, Bitmap thumb, int rx, int rz,
+            double camX, double camZ, float zoom, float cx, float cy, Paint bmpPaint) {
+        float x0 = (float) ((rx << REGION_SHIFT) - camX);
+        float z0 = (float) ((rz << REGION_SHIFT) - camZ);
+        float x1 = x0 + REGION_SIZE;
+        float z1 = z0 + REGION_SIZE;
+        isoDstPts[0] = cx + (x0 - z0) * ISO_KX * zoom;
+        isoDstPts[1] = cy + (x0 + z0) * ISO_KY * zoom;
+        isoDstPts[2] = cx + (x1 - z0) * ISO_KX * zoom;
+        isoDstPts[3] = cy + (x1 + z0) * ISO_KY * zoom;
+        isoDstPts[4] = cx + (x1 - z1) * ISO_KX * zoom;
+        isoDstPts[5] = cy + (x1 + z1) * ISO_KY * zoom;
+        isoDstPts[6] = cx + (x0 - z1) * ISO_KX * zoom;
+        isoDstPts[7] = cy + (x0 + z1) * ISO_KY * zoom;
+        isoMatrix.setPolyToPoly(isoSrcPts, 0, isoDstPts, 0, 4);
+        c.drawBitmap(thumb, isoMatrix, bmpPaint);
     }
 
     private Bitmap bakeIsoTile(Region reg) {
@@ -526,7 +619,9 @@ public final class FreedomWorldMapStore {
             hs = writeHeights;
             if (isoBuf == null) isoBuf = new int[ISO_TILE_W * ISO_TILE_H];
             else java.util.Arrays.fill(isoBuf, 0);
-            final int step = 2;
+            // 4x faster baking on low-RAM / PowerVR devices (step=4 vs step=2) with no gaps.
+            final int step = lowRamDevice ? 4 : 2;
+            final int halfDot = step >= 4 ? 2 : 1;
             for (int lz = 0; lz < REGION_SIZE; lz += step) {
                 for (int lx = 0; lx < REGION_SIZE; lx += step) {
                     int idx = (lz << REGION_SHIFT) + lx;
@@ -536,7 +631,7 @@ public final class FreedomWorldMapStore {
                     if (((col >>> 24) & 0xFF) < 60) continue;
                     int sx = Math.round(ISO_OX + ((lx - 256) - (lz - 256)) * ISO_KX);
                     int sy = Math.round(ISO_OY + ((lx - 256) + (lz - 256)) * ISO_KY - (hv - 64f) * ISO_KZ);
-                    if (sx < -2 || sx >= ISO_TILE_W + 2 || sy < -16 || sy >= ISO_TILE_H + 2) continue;
+                    if (sx < -4 || sx >= ISO_TILE_W + 4 || sy < -16 || sy >= ISO_TILE_H + 4) continue;
                     int nwH = (lx >= step && lz >= step && hs[((lz - step) << REGION_SHIFT) + (lx - step)] != HEIGHT_EMPTY)
                             ? hs[((lz - step) << REGION_SHIFT) + (lx - step)] : hv;
                     float shade = Math.max(0.78f, Math.min(1.26f, 1.04f + (hv - nwH) * 0.048f));
@@ -546,8 +641,8 @@ public final class FreedomWorldMapStore {
                     if (drop > 1) {
                         int wallH = Math.min(14, Math.max(2, Math.round(drop * ISO_KZ)));
                         int wallCol = shadeRgb(col, 0.68f);
-                        int wx0 = Math.max(0, sx - 1);
-                        int wx1 = Math.min(ISO_TILE_W - 1, sx + 1);
+                        int wx0 = Math.max(0, sx - halfDot);
+                        int wx1 = Math.min(ISO_TILE_W - 1, sx + halfDot);
                         int wy0 = Math.max(0, sy + 1);
                         int wy1 = Math.min(ISO_TILE_H - 1, sy + wallH);
                         for (int py = wy0; py <= wy1; py++) {
@@ -558,17 +653,17 @@ public final class FreedomWorldMapStore {
                         }
                     }
                     int topCol = shadeRgb(col, shade);
-                    int tx0 = Math.max(0, sx - 1);
-                    int tx1 = Math.min(ISO_TILE_W - 1, sx + 1);
+                    int tx0 = Math.max(0, sx - halfDot);
+                    int tx1 = Math.min(ISO_TILE_W - 1, sx + halfDot);
                     int ty0 = Math.max(0, sy - 1);
-                    int ty1 = Math.min(ISO_TILE_H - 1, sy);
+                    int ty1 = Math.min(ISO_TILE_H - 1, sy + (step >= 4 ? 1 : 0));
                     for (int py = ty0; py <= ty1; py++) {
                         int row = py * ISO_TILE_W;
                         for (int px = tx0; px <= tx1; px++) {
                             isoBuf[row + px] = topCol;
                         }
                     }
-                    if (sx >= 0 && sx < ISO_TILE_W && sy + 1 >= 0 && sy + 1 < ISO_TILE_H) {
+                    if (step < 4 && sx >= 0 && sx < ISO_TILE_W && sy + 1 >= 0 && sy + 1 < ISO_TILE_H) {
                         isoBuf[(sy + 1) * ISO_TILE_W + sx] = topCol;
                     }
                 }
@@ -608,6 +703,15 @@ public final class FreedomWorldMapStore {
                 }
             }
             lru.clear();
+            for (Bitmap iso : isoLru.values()) {
+                if (iso != null && !iso.isRecycled()) iso.recycle();
+            }
+            isoLru.clear();
+            for (Bitmap th : thumbLru.values()) {
+                if (th != null && !th.isRecycled()) th.recycle();
+            }
+            thumbLru.clear();
+            thumbLoadingKeys.clear();
             diskIndex.clear();
             cachedRegionCounts.clear();
             indexedLayers.clear();
@@ -692,6 +796,54 @@ public final class FreedomWorldMapStore {
             Integer c = cachedRegionCounts.get(layerKey);
             return c != null ? c : 0;
         }
+    }
+
+    /**
+     * Returns `[minRx, minRz, maxRx, maxRz, count]` for all generated/rendered regions
+     * known in `layerKey` (disk + RAM), or `null` if none exist yet.
+     */
+    public int[] getGeneratedBounds(String layerKey) {
+        ensureLayerIndexedAsync(layerKey);
+        int minRx = Integer.MAX_VALUE, minRz = Integer.MAX_VALUE;
+        int maxRx = Integer.MIN_VALUE, maxRz = Integer.MIN_VALUE;
+        int count = 0;
+        synchronized (lock) {
+            Set<Long> seen = new HashSet<>();
+            Set<Long> disk = diskIndex.get(layerKey);
+            if (disk != null) {
+                for (long pk : disk) {
+                    int rx = (int) (pk >> 32);
+                    int rz = (int) pk;
+                    if (rx < minRx) minRx = rx;
+                    if (rx > maxRx) maxRx = rx;
+                    if (rz < minRz) minRz = rz;
+                    if (rz > maxRz) maxRz = rz;
+                    seen.add(pk);
+                    count++;
+                }
+            }
+            for (Region r : lru.values()) {
+                if (!r.layerKey.equals(layerKey)) continue;
+                long pk = packCoords(r.rx, r.rz);
+                if (seen.add(pk)) {
+                    if (r.rx < minRx) minRx = r.rx;
+                    if (r.rx > maxRx) maxRx = r.rx;
+                    if (r.rz < minRz) minRz = r.rz;
+                    if (r.rz > maxRz) maxRz = r.rz;
+                    count++;
+                }
+            }
+        }
+        return count > 0 ? new int[]{minRx, minRz, maxRx, maxRz, count} : null;
+    }
+
+    public static String currentLodLabel(float zoom, boolean mode3d) {
+        if (mode3d) {
+            return zoom >= ZOOM_FULL_MIN ? "3D ISO" : "3D LOW";
+        }
+        if (zoom >= ZOOM_HD_SHARP) return "HD 1:1";
+        if (zoom >= ZOOM_FULL_MIN) return "MID";
+        return "LOW";
     }
 
     /**
@@ -815,6 +967,7 @@ public final class FreedomWorldMapStore {
                         reg.bmp.setPixels(stampScratch, 0, w, lx0, lz0, w, h);
                         reg.dirty = true;
                         reg.dirtyVersion++;
+                        updateThumbnailLocked(mapKey(layerKey, rx, rz), reg.bmp);
                         Bitmap staleIso = isoLru.remove(mapKey(layerKey, rx, rz));
                         if (staleIso != null && !staleIso.isRecycled()) staleIso.recycle();
                         anyChanged = true;
@@ -840,8 +993,12 @@ public final class FreedomWorldMapStore {
     }
 
     /**
-     * Draws all intersecting regions for the viewport onto `c` (safe to call on UI thread;
-     * disk reads for uncached regions happen asynchronously via `ioExec`).
+     * Draws all intersecting regions for the viewport onto `c` using zoom-adaptive LOD:
+     * - zoom >= 1.40x: sharp 1:1 512x512 HD pixels (filterBitmap=false)
+     * - 0.45x <= zoom < 1.40x: filtered 512x512 (zero shimmering/flicker)
+     * - zoom < 0.45x: 64x64 overview thumbnails (16 KB each, zero LRU thrash,
+     *   ALL generated regions stay visible at once)
+     * Always falls back to the cached 64x64 thumbnail while full HD loads in the background.
      */
     public void drawVisibleRegions(
             Canvas c,
@@ -860,48 +1017,236 @@ public final class FreedomWorldMapStore {
         int rx1 = Math.floorDiv((int) Math.ceil(camX + halfW), REGION_SIZE);
         int rz0 = Math.floorDiv((int) Math.floor(camZ - halfH), REGION_SIZE);
         int rz1 = Math.floorDiv((int) Math.ceil(camZ + halfH), REGION_SIZE);
+        // Clamp extreme zoom-out loop window so UI thread draw time stays bounded.
+        if (rx1 - rx0 > 40) {
+            int crx = Math.floorDiv((int) Math.floor(camX), REGION_SIZE);
+            rx0 = crx - 20;
+            rx1 = crx + 20;
+        }
+        if (rz1 - rz0 > 40) {
+            int crz = Math.floorDiv((int) Math.floor(camZ), REGION_SIZE);
+            rz0 = crz - 20;
+            rz1 = crz + 20;
+        }
         float cx = viewW / 2f;
         float cy = viewH / 2f;
-        bmpPaint.setFilterBitmap(false);
+        boolean wantFull = zoom >= ZOOM_FULL_MIN;
+        // Sharp pixel-art when zoomed IN close; smooth filtered mip when zoomed OUT (prevents flicker).
+        bmpPaint.setFilterBitmap(zoom < ZOOM_HD_SHARP);
+        bmpPaint.setDither(false);
+
+        int bestFullRx = 0, bestFullRz = 0;
+        String bestFullKey = null;
+        double bestFullDist = Double.MAX_VALUE;
+        int bestThumbRx = 0, bestThumbRz = 0;
+        String bestThumbKey = null;
+        double bestThumbDist = Double.MAX_VALUE;
 
         for (int rz = rz0; rz <= rz1; rz++) {
             for (int rx = rx0; rx <= rx1; rx++) {
                 String k = mapKey(layerKey, rx, rz);
-                Region reg;
-                boolean shouldLoad = false;
+                float left = cx + (float) (((rx << REGION_SHIFT) - camX) * zoom);
+                float top = cy + (float) (((rz << REGION_SHIFT) - camZ) * zoom);
+                float right = cx + (float) ((((rx + 1) << REGION_SHIFT) - camX) * zoom);
+                float bottom = cy + (float) ((((rz + 1) << REGION_SHIFT) - camZ) * zoom);
+                double rcx = (rx << REGION_SHIFT) + 256.0;
+                double rcz = (rz << REGION_SHIFT) + 256.0;
+                double distSq = (rcx - camX) * (rcx - camX) + (rcz - camZ) * (rcz - camZ);
+                Region reg = null;
+                Bitmap thumb = null;
+                boolean onDisk = false;
+                boolean queueFull = false;
+                boolean queueThumb = false;
                 synchronized (lock) {
-                    reg = lru.get(k);
-                    if (reg != null && !reg.bmp.isRecycled()) {
-                        float left = cx + (float) (((rx << REGION_SHIFT) - camX) * zoom);
-                        float top = cy + (float) (((rz << REGION_SHIFT) - camZ) * zoom);
-                        srcRect.set(0, 0, REGION_SIZE, REGION_SIZE);
-                        dstRect.set(left, top, left + REGION_SIZE * zoom, top + REGION_SIZE * zoom);
-                        c.drawBitmap(reg.bmp, srcRect, dstRect, bmpPaint);
-                    } else {
+                    if (wantFull) {
+                        reg = lru.get(k);
+                    }
+                    if (reg == null || reg.bmp.isRecycled()) {
+                        thumb = thumbLru.get(k);
                         Set<Long> idx = diskIndex.get(layerKey);
-                        if (idx != null && idx.contains(packCoords(rx, rz)) && !loadingKeys.contains(k)) {
-                            loadingKeys.add(k);
-                            shouldLoad = true;
+                        onDisk = idx != null && idx.contains(packCoords(rx, rz));
+                        if (onDisk) {
+                            if (wantFull && !loadingKeys.contains(k) && loadingKeys.size() < MAX_CONCURRENT_REGION_LOADS) {
+                                queueFull = true;
+                            } else if ((thumb == null || thumb.isRecycled())
+                                    && !thumbLoadingKeys.contains(k)
+                                    && thumbLoadingKeys.size() < MAX_CONCURRENT_REGION_LOADS) {
+                                queueThumb = true;
+                            }
                         }
                     }
                 }
-                if (shouldLoad) {
-                    final String lk = layerKey;
-                    final int frx = rx;
-                    final int frz = rz;
-                    final String fk = k;
-                    ioExec.execute(new Runnable() {
-                        @Override public void run() {
-                            try {
-                                getOrLoadSync(lk, frx, frz);
-                            } finally {
-                                synchronized (lock) { loadingKeys.remove(fk); }
-                            }
-                            if (onAsyncLoaded != null) onAsyncLoaded.run();
-                        }
-                    });
+                if (reg != null && !reg.bmp.isRecycled()) {
+                    srcRect.set(0, 0, REGION_SIZE, REGION_SIZE);
+                    dstRect.set(left, top, right, bottom);
+                    c.drawBitmap(reg.bmp, srcRect, dstRect, bmpPaint);
+                } else if (thumb != null && !thumb.isRecycled()) {
+                    srcRect.set(0, 0, THUMB_SIZE, THUMB_SIZE);
+                    dstRect.set(left, top, right, bottom);
+                    c.drawBitmap(thumb, srcRect, dstRect, bmpPaint);
+                }
+                if (queueFull && distSq < bestFullDist) {
+                    bestFullDist = distSq;
+                    bestFullKey = k;
+                    bestFullRx = rx;
+                    bestFullRz = rz;
+                }
+                if (queueThumb && distSq < bestThumbDist) {
+                    bestThumbDist = distSq;
+                    bestThumbKey = k;
+                    bestThumbRx = rx;
+                    bestThumbRz = rz;
                 }
             }
+        }
+        if (bestFullKey != null) {
+            final String lk = layerKey;
+            final int frx = bestFullRx;
+            final int frz = bestFullRz;
+            final String fk = bestFullKey;
+            synchronized (lock) {
+                if (!loadingKeys.contains(fk) && loadingKeys.size() < MAX_CONCURRENT_REGION_LOADS) {
+                    loadingKeys.add(fk);
+                } else {
+                    return;
+                }
+            }
+            ioExec.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        getOrLoadSync(lk, frx, frz);
+                    } finally {
+                        synchronized (lock) { loadingKeys.remove(fk); }
+                    }
+                    if (onAsyncLoaded != null) onAsyncLoaded.run();
+                }
+            });
+        } else if (bestThumbKey != null) {
+            queueThumbLoadAsync(layerKey, bestThumbRx, bestThumbRz, bestThumbKey, onAsyncLoaded);
+        }
+    }
+
+    private void queueThumbLoadAsync(
+            final String layerKey, final int rx, final int rz, final String key, final Runnable onLoaded) {
+        final String sk;
+        synchronized (lock) {
+            if (thumbLru.containsKey(key) || thumbLoadingKeys.contains(key)
+                    || thumbLoadingKeys.size() >= MAX_CONCURRENT_REGION_LOADS) {
+                return;
+            }
+            thumbLoadingKeys.add(key);
+            sk = serverKey;
+        }
+        ioExec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    File dir = new File(new File(new File(appCtx.getFilesDir(), "worldmap"), sk), layerKey);
+                    File thumbFile = new File(dir, "r." + rx + "." + rz + ".t64");
+                    Bitmap tb = null;
+                    if (thumbFile.isFile() && thumbFile.length() > 32L && thumbFile.length() < 256_000L) {
+                        tb = android.graphics.BitmapFactory.decodeFile(thumbFile.getAbsolutePath());
+                    }
+                    if (tb == null) {
+                        // Generate thumbnail from disk region file without evicting active HD lru!
+                        File regFile = new File(dir, "r." + rx + "." + rz + ".bin");
+                        Region tmp = readRegionFile(regFile, key, layerKey, rx, rz);
+                        if (tmp != null) {
+                            tb = buildThumbnail(tmp.bmp);
+                            if (!tmp.bmp.isRecycled()) tmp.bmp.recycle();
+                            if (tb != null) saveThumbFile(thumbFile, tb);
+                        }
+                    }
+                    if (tb != null) {
+                        synchronized (lock) {
+                            if (sk.equals(serverKey)) {
+                                putThumbLocked(key, tb);
+                            } else if (!tb.isRecycled()) {
+                                tb.recycle();
+                                tb = null;
+                            }
+                        }
+                        if (tb != null && onLoaded != null) onLoaded.run();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "thumb load failed for " + key + ": " + t.getMessage());
+                } finally {
+                    synchronized (lock) { thumbLoadingKeys.remove(key); }
+                }
+            }
+        });
+    }
+
+    private void updateThumbnailLocked(String key, Bitmap fullBmp) {
+        if (fullBmp == null || fullBmp.isRecycled()) return;
+        Bitmap tb = buildThumbnail(fullBmp);
+        if (tb != null) {
+            putThumbLocked(key, tb);
+        }
+    }
+
+    private void putThumbLocked(String key, Bitmap tb) {
+        Bitmap prev = thumbLru.put(key, tb);
+        if (prev != null && prev != tb && !prev.isRecycled()) prev.recycle();
+        while (thumbLru.size() > MAX_CACHED_THUMBS) {
+            Iterator<Map.Entry<String, Bitmap>> it = thumbLru.entrySet().iterator();
+            if (!it.hasNext()) break;
+            Bitmap old = it.next().getValue();
+            it.remove();
+            if (old != null && !old.isRecycled()) old.recycle();
+        }
+    }
+
+    private Bitmap buildThumbnail(Bitmap fullBmp) {
+        if (fullBmp == null || fullBmp.isRecycled()) return null;
+        try {
+            // Fast box-average downsample from 512x512 -> 64x64 (ignoring transparent cells so edges stay clean).
+            int block = REGION_SIZE / THUMB_SIZE; // 8
+            Bitmap out = Bitmap.createBitmap(THUMB_SIZE, THUMB_SIZE, Bitmap.Config.ARGB_8888);
+            int[] rowBuf = new int[REGION_SIZE * block];
+            int[] outPx = new int[THUMB_SIZE * THUMB_SIZE];
+            for (int ty = 0; ty < THUMB_SIZE; ty++) {
+                fullBmp.getPixels(rowBuf, 0, REGION_SIZE, 0, ty * block, REGION_SIZE, block);
+                for (int tx = 0; tx < THUMB_SIZE; tx++) {
+                    int sumR = 0, sumG = 0, sumB = 0, cnt = 0;
+                    int x0 = tx * block;
+                    for (int dy = 0; dy < block; dy += 2) {
+                        int rowOff = dy * REGION_SIZE + x0;
+                        for (int dx = 0; dx < block; dx += 2) {
+                            int px = rowBuf[rowOff + dx];
+                            if (((px >>> 24) & 0xFF) < 80) continue;
+                            sumR += (px >>> 16) & 0xFF;
+                            sumG += (px >>> 8) & 0xFF;
+                            sumB += px & 0xFF;
+                            cnt++;
+                        }
+                    }
+                    outPx[ty * THUMB_SIZE + tx] = cnt > 0
+                            ? (0xFF000000 | ((sumR / cnt) << 16) | ((sumG / cnt) << 8) | (sumB / cnt))
+                            : 0x00000000;
+                }
+            }
+            out.setPixels(outPx, 0, THUMB_SIZE, 0, 0, THUMB_SIZE, THUMB_SIZE);
+            return out;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void saveThumbFile(File dst, Bitmap tb) {
+        if (dst == null || tb == null || tb.isRecycled()) return;
+        File tmp = new File(dst.getParentFile(), dst.getName() + ".tmp");
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                tb.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            }
+            if (!tmp.renameTo(dst)) {
+                dst.delete();
+                tmp.renameTo(dst);
+            }
+        } catch (Throwable ignored) {
+            tmp.delete();
         }
     }
 
@@ -935,6 +1280,7 @@ public final class FreedomWorldMapStore {
             }
             evictedDirty = evictIfNeededLocked();
             lru.put(k, loaded);
+            updateThumbnailLocked(k, loaded.bmp);
             recountLayerLocked(layerKey);
         }
         // Compress & write evicted dirty region off-lock using reusable buffers (zero queue pileup).
@@ -970,6 +1316,16 @@ public final class FreedomWorldMapStore {
                 Bitmap old = it.next().getValue();
                 it.remove();
                 if (old != null && !old.isRecycled()) old.recycle();
+            }
+            if (aggressive) {
+                // Only clear overview thumbnails on critical memory pressure (they are only 16 KB each).
+                while (thumbLru.size() > 16) {
+                    Iterator<Map.Entry<String, Bitmap>> it = thumbLru.entrySet().iterator();
+                    if (!it.hasNext()) break;
+                    Bitmap old = it.next().getValue();
+                    it.remove();
+                    if (old != null && !old.isRecycled()) old.recycle();
+                }
             }
             while (lru.size() > keepRegions) {
                 Iterator<Map.Entry<String, Region>> it = lru.entrySet().iterator();
@@ -1157,6 +1513,10 @@ public final class FreedomWorldMapStore {
                 if (iso != null && !iso.isRecycled()) iso.recycle();
             }
             isoLru.clear();
+            for (Bitmap th : thumbLru.values()) {
+                if (th != null && !th.isRecycled()) th.recycle();
+            }
+            thumbLru.clear();
         }
         if (toFlush != null) {
             for (Region r : toFlush) {

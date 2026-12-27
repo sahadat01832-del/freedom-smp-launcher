@@ -182,10 +182,23 @@ public final class FreedomMapOverlay {
     private int seenPlayerChunkX = Integer.MIN_VALUE, seenPlayerChunkZ = Integer.MIN_VALUE;
     private long lastServerSyncMs = 0L;
 
+    private long lastInvalidatePostMs = 0L;
+    private volatile boolean invalidateScheduled = false;
+    private final Runnable doInvalidateUi = new Runnable() {
+        @Override public void run() {
+            invalidateScheduled = false;
+            lastInvalidatePostMs = System.currentTimeMillis();
+            needsRedraw = true;
+            if (visible && !overlaySuppressed && canvas != null) canvas.invalidate();
+        }
+    };
     private final Runnable invalidateUi = new Runnable() {
         @Override public void run() {
-            needsRedraw = true;
-            if (visible && canvas != null) canvas.invalidate();
+            // Coalesce burst thumbnail/region loads to ~16 Hz max to prevent map flicker.
+            if (invalidateScheduled) return;
+            invalidateScheduled = true;
+            long delay = Math.max(0L, 60L - (System.currentTimeMillis() - lastInvalidatePostMs));
+            ui.postDelayed(doInvalidateUi, delay);
         }
     };
 
@@ -231,7 +244,8 @@ public final class FreedomMapOverlay {
                 needsRedraw = false;
                 if (canvas != null) canvas.invalidate();
             }
-            if (visible && inWorld && now - lastServerSyncMs >= 15000L) {
+            long syncIntervalMs = fullscreen ? 5000L : 15000L;
+            if (visible && inWorld && now - lastServerSyncMs >= syncIntervalMs) {
                 lastServerSyncMs = now;
                 store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
             }
@@ -800,8 +814,10 @@ public final class FreedomMapOverlay {
         scaleDetector = new ScaleGestureDetector(activity, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector det) {
                 if (!fullscreen) return false;
+                float sf = det.getScaleFactor();
+                if (Math.abs(sf - 1f) < 0.005f) return true;
                 float prev = fsZoom;
-                fsZoom = Math.max(0.15f, Math.min(8.0f, fsZoom * det.getScaleFactor()));
+                fsZoom = Math.max(0.08f, Math.min(8.0f, fsZoom * sf));
                 if (canvas != null && prev != fsZoom) {
                     float cx = canvas.getWidth() / 2f;
                     float cy = canvas.getHeight() / 2f;
@@ -1158,7 +1174,10 @@ public final class FreedomMapOverlay {
             @Override public void onClick(View v) { toggleFullscreen(); }
         });
 
-        for (TextView tv : new TextView[]{locBtn, modeBtn, layerBtn, gridBtn, wpBtn, playersBtn}) {
+        TextView fitBtn = makeTbBtn("FIT", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) { fitGeneratedWorld(); }
+        });
+        for (TextView tv : new TextView[]{locBtn, modeBtn, layerBtn, gridBtn, fitBtn, wpBtn, playersBtn}) {
             fsToolbar.addView(tv);
         }
         fsToolbar.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1f));
@@ -1181,7 +1200,7 @@ public final class FreedomMapOverlay {
         }));
         zCol.addView(makeRoundBtn("−", COL_CYAN, new View.OnClickListener() {
             @Override public void onClick(View v) {
-                fsZoom = Math.max(0.15f, fsZoom / 1.4f);
+                fsZoom = Math.max(0.08f, fsZoom / 1.4f);
                 if (canvas != null) canvas.invalidate();
             }
         }));
@@ -1205,6 +1224,30 @@ public final class FreedomMapOverlay {
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         updateToolbarLabels();
+    }
+
+    private void fitGeneratedWorld() {
+        int[] bounds = store.getGeneratedBounds(currentLayerKey());
+        if (bounds == null || canvas == null || canvas.getWidth() <= 0 || canvas.getHeight() <= 0) {
+            camX = selfX;
+            camZ = selfZ;
+            fsZoom = 0.5f;
+            if (canvas != null) canvas.invalidate();
+            return;
+        }
+        int minX = bounds[0] * FreedomWorldMapStore.REGION_SIZE;
+        int minZ = bounds[1] * FreedomWorldMapStore.REGION_SIZE;
+        int maxX = (bounds[2] + 1) * FreedomWorldMapStore.REGION_SIZE;
+        int maxZ = (bounds[3] + 1) * FreedomWorldMapStore.REGION_SIZE;
+        camX = (minX + maxX) * 0.5;
+        camZ = (minZ + maxZ) * 0.5;
+        float spanX = Math.max(FreedomWorldMapStore.REGION_SIZE, maxX - minX);
+        float spanZ = Math.max(FreedomWorldMapStore.REGION_SIZE, maxZ - minZ);
+        float zx = (canvas.getWidth() * 0.88f) / spanX;
+        float zz = (canvas.getHeight() * 0.82f) / spanZ;
+        fsZoom = Math.max(0.08f, Math.min(2.0f, Math.min(zx, zz)));
+        needsRedraw = true;
+        canvas.invalidate();
     }
 
     private void updateToolbarLabels() {
@@ -1770,13 +1813,15 @@ public final class FreedomMapOverlay {
                 paint.setColor(0xFFF8FAFC);
                 paint.setTextSize(dp(10));
                 int regs = store.regionCount(layerKey);
+                long chunks = regs * 1024L;
+                String lodLbl = FreedomWorldMapStore.currentLodLabel(fsZoom, mode3d);
                 c.drawText(
                         String.format(Locale.US,
-                                "%s  •  X:%d Y:%d Z:%d  •  %s  •  %.2fx  •  %d region%s  •  %s",
-                                mode3d ? "3D CACHED ISO" : "2D HD",
+                                "%s  •  X:%d Y:%d Z:%d  •  %s  •  %.2fx  •  Gen: %d reg (%,d chk)  •  %s",
+                                lodLbl,
                                 Math.round(selfX), Math.round(selfY), Math.round(selfZ),
                                 selfDim,
-                                fsZoom, regs, regs == 1 ? "" : "s",
+                                fsZoom, regs, chunks,
                                 showMyLocation ? "Loc: ON" : "Loc: HIDDEN"),
                         dp(10), h - dp(7), paint);
             }
