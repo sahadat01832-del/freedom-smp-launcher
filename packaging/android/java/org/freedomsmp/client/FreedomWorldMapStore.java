@@ -421,9 +421,10 @@ public final class FreedomWorldMapStore {
             if (changed) {
                 reg.dirty = true;
                 reg.dirtyVersion++;
-                updateThumbnailLocked(k, reg.bmp);
+                String mk = mapKey(layerKey, rx, rz);
+                updateThumbnailLocked(mk, reg.bmp);
                 // Invalidate cached 2.5D iso bitmap so it re-bakes once in background.
-                Bitmap stale = isoLru.remove(mapKey(layerKey, rx, rz));
+                Bitmap stale = isoLru.remove(mk);
                 if (stale != null && !stale.isRecycled()) stale.recycle();
                 Set<Long> set = diskIndex.get(layerKey);
                 if (set == null) {
