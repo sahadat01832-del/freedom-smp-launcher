@@ -1842,9 +1842,9 @@ impl Launcher {
                     let hdr_txt = format!("WHAT'S NEW IN v{}", crate::updater::current_version());
                     ui.text(Face::SemiBold, 10.8, deck_x + 14.0, nl_y + 10.0, emerald, &hdr_txt);
                     let notes = [
-                        "• Rich Cobalt Sky & Self-Shadowed Clouds",
-                        "• Gamma↔Linear ACES + Balanced Day/Fog",
-                        "• Instant Corner Minimap & Filled 3D Map",
+                        "• Official FreedomBridge Plugin & Admin Tab",
+                        "• Per-Server Isolation + Cross-Server 3D Voice",
+                        "• Smart Shop: 1x/16x/32x/64x/Max + Sell Hand",
                     ];
                     let max_n = ((nl_h - 32.0) / 17.0).floor().clamp(1.0, 3.0) as usize;
                     for (ni, note) in notes.iter().take(max_n).enumerate() {

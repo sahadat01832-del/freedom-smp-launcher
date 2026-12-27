@@ -1085,6 +1085,7 @@ impl Game<'_> {
             r.session.disconnect();
         }
         horizon_client::freedom_bridge::push_playtime_leave();
+        horizon_client::freedom_bridge::clear_active_server();
         super::lan::forget_sync_data();
         self.gui.atlas.object_skins.clear();
         self.server_packs_disconnect();
@@ -1802,6 +1803,7 @@ impl Game<'_> {
                         };
                         horizon_client::freedom_bridge::push_server_joined(&active_name);
                         let srv_addr = r.session.address.clone();
+                        horizon_client::freedom_bridge::set_active_server(&srv_addr, &srv_addr);
                         horizon_client::freedom_bridge::push_server_activity(&active_name, &srv_addr, &srv_addr);
                         horizon_client::freedom_bridge::push_playtime_join(
                             &active_name,
@@ -2939,6 +2941,9 @@ impl Game<'_> {
             // thread, after all preceding packets (especially teleports).
             C::Ping(p) => self.send(S::Pong(p)),
             // A native mod's server half to its client half.
+            C::CustomPayload(p) if p.channel == horizon_client::freedom_bridge::BRIDGE_CHANNEL => {
+                horizon_client::freedom_bridge::push_bridge_frame(&p.data);
+            }
             C::CustomPayload(p) if p.channel == "freedomsmp:voice_auth" => {
                 if let Ok(raw) = std::str::from_utf8(&p.data) {
                     horizon_client::freedom_bridge::push_voice_auth_raw(raw);
@@ -5543,6 +5548,14 @@ impl Game<'_> {
         // Minecraft.tick sends this even when the player cannot tick yet,
         // including while waiting for chunks. Keep it outside early returns.
         if self.remote.as_ref().is_some_and(|r| r.joined) {
+            for data in horizon_client::freedom_bridge::drain_bridge_outbox() {
+                self.send(S::CustomPayload(
+                    horizon_protocol::packets::configuration::CustomPayload {
+                        channel: horizon_client::freedom_bridge::BRIDGE_CHANNEL.into(),
+                        data,
+                    },
+                ));
+            }
             self.send(S::ClientTickEnd(Empty));
         }
         Ok(())

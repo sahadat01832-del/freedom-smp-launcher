@@ -180,7 +180,7 @@ public final class FreedomFloatingMenu {
     private static final int POLISH_WATER_SHIMMER = 2;
     private static final int POLISH_COLOR_GRADE = 4;
     private static final int POLISH_ALL = 7;
-    private int activeTab = 0; // 0=Play&TPA, 1=Shop&Trade, 2=Voice&Team, 3=Map&Skins, 4=Graphics&Boost
+    private int activeTab = 0; // 0=Play&TPA, 1=Shop&Trade, 2=Voice&Team, 3=Map&Skins, 4=Graphics&Boost, 5=Controls, 6=Admin
     private int visualPolishFlags = POLISH_ALL;
     private boolean nameplateHudEnabled = true;
     private boolean masterHudHidden = false;
@@ -188,6 +188,11 @@ public final class FreedomFloatingMenu {
     private WindowManager.LayoutParams restoreCornerParams;
     private boolean restoreCornerAttached = false;
     private final FreedomHubTabs.State hubState = new FreedomHubTabs.State();
+    private final FreedomServerSession serverSession = new FreedomServerSession();
+    private final FreedomExternalVoiceClient extVoice = new FreedomExternalVoiceClient();
+    private FreedomBridgeClient bridgeClient;
+    private final long[] extPosSnapBuf = new long[4];
+    private final short[] extMonoBuf = new short[FRAME_SAMPLES];
     private final FreedomMapOverlay mapOverlay;
     private final ExecutorService hubExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
@@ -236,7 +241,8 @@ public final class FreedomFloatingMenu {
             lastIncomingTradeCount = incomingCount;
             updateOrbAlertDot();
             if (tabShopBtn != null) {
-                tabShopBtn.setText(incomingCount > 0 ? ("Shop (" + incomingCount + ")") : "Shop");
+                boolean shopLocked = !serverSession.isFeatureUnlocked("shop");
+                tabShopBtn.setText(shopLocked ? "Shop 🔒" : (incomingCount > 0 ? ("Shop (" + incomingCount + ")") : "Shop"));
             }
         }
         @Override public void onTpaBadgeChanged(int incomingCount) {
@@ -424,7 +430,7 @@ public final class FreedomFloatingMenu {
     private FrameLayout panelScrim;
     private LinearLayout panelCard;
     private LinearLayout contentContainer;
-    private TextView tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn, mapToggleBtn, masterHudBtn;
+    private TextView tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn, tabAdminBtn, mapToggleBtn, masterHudBtn;
     private TextView headerStatusView;
     private TextView footerStatusView;
     private TextView footerMicBtn;
@@ -448,6 +454,22 @@ public final class FreedomFloatingMenu {
         @Override
         public void run() {
             if (destroyed) return;
+            if (!paused && inMultiplayerSession) {
+                if (bridgeClient != null) bridgeClient.pollIncoming();
+                if (extVoice.isRunning() && dev.horizon.android.HorizonActivity.readMapSnapshot(extPosSnapBuf)) {
+                    int dim = (int) (extPosSnapBuf[3] >> 32);
+                    extVoice.updatePosition(dim,
+                            (float) (extPosSnapBuf[0] / 1000.0),
+                            (float) (extPosSnapBuf[1] / 1000.0),
+                            (float) (extPosSnapBuf[2] / 1000.0));
+                }
+                if (serverSession.getMode() != FreedomServerSession.Mode.FREEDOM_SMP) {
+                    String activeJson = dev.horizon.android.HorizonActivity.getActiveServerJson();
+                    if (activeJson.isEmpty() && !serverSession.getServerAddress().isEmpty()) {
+                        teardownServerIsolation();
+                    }
+                }
+            }
             if (!paused && (inMultiplayerSession || (panelOpen && activeTab <= 2))) {
                 pollVoiceAsync();
             }
@@ -530,6 +552,51 @@ public final class FreedomFloatingMenu {
         }
         String initServerKey = resolveCurrentServerKey();
         this.mapOverlay.setServerKey(initServerKey);
+        this.bridgeClient = new FreedomBridgeClient(new FreedomBridgeClient.Listener() {
+            @Override public void onBridgeHandshake(org.json.JSONObject msg) {
+                serverSession.applyBridgeHandshake(msg);
+                if (mapOverlay != null) mapOverlay.setServerKey(serverSession.getServerId());
+                if (tabAdminBtn != null) {
+                    tabAdminBtn.setVisibility(serverSession.isAdmin() ? View.VISIBLE : View.GONE);
+                }
+                if (serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN
+                        && serverSession.isFeatureUnlocked("voice_3d")
+                        && !extVoice.isRunning()
+                        && !currentUsername.isEmpty()) {
+                    startExternalVoiceRoom();
+                }
+                styleTabs();
+                if (panelOpen) {
+                    lastTabRenderSig = "";
+                    refreshActiveTab(lastState);
+                }
+            }
+            @Override public void onBridgeResult(String action, boolean ok, String message, double balance, boolean hasBalance) {
+                if (hasBalance) serverSession.setBridgeBalance(balance);
+                if (message != null && !message.isEmpty() && !activity.isFinishing()) {
+                    Toast.makeText(activity, message, Toast.LENGTH_SHORT).show();
+                }
+                if (panelOpen && (activeTab == 1 || activeTab == 6)) {
+                    lastTabRenderSig = "";
+                    refreshActiveTab(lastState);
+                }
+            }
+            @Override public void onBridgeMapPrivacy(boolean showLocation, String message) {
+                serverSession.setShowLocation(showLocation);
+                if (message != null && !message.isEmpty() && !activity.isFinishing()) {
+                    Toast.makeText(activity, message, Toast.LENGTH_SHORT).show();
+                }
+            }
+            @Override public void onBridgeMapPlayers(java.util.List<org.json.JSONObject> players) {
+                serverSession.setBridgeMapPlayers(players);
+            }
+            @Override public void onBridgeBadgesPlayers(java.util.List<org.json.JSONObject> players) {
+                serverSession.setBridgePlayers(players);
+            }
+            @Override public void onBridgeTradeInbox(org.json.JSONArray incoming, org.json.JSONArray outgoing) {
+                serverSession.setBridgeTrades(incoming, outgoing);
+            }
+        });
     }
 
     public static boolean isOrbEnabledPref(Context ctx) {
@@ -969,6 +1036,7 @@ public final class FreedomFloatingMenu {
             restoreCornerAttached = false;
         }
         if (mapOverlay != null) mapOverlay.onDestroy();
+        extVoice.disconnect();
         final NativeVoiceEngine eng = voice;
         voice = null;
         if (eng != null) {
@@ -1028,13 +1096,58 @@ public final class FreedomFloatingMenu {
     }
 
     private String resolveCurrentServerKey() {
+        if (serverSession.isJoined() && !serverSession.getServerId().isEmpty() && !"none".equals(serverSession.getServerId())) {
+            return serverSession.getServerId();
+        }
+        try {
+            String raw = dev.horizon.android.HorizonActivity.getActiveServerJson();
+            if (raw != null && raw.length() > 5) {
+                org.json.JSONObject o = new org.json.JSONObject(raw);
+                String addr = o.optString("address", "").trim();
+                if (!addr.isEmpty()) {
+                    return FreedomServerSession.isFreedomSmpAddress(addr)
+                            ? "freedom_smp" : FreedomServerSession.computeExternalServerId(addr);
+                }
+            }
+        } catch (Throwable ignored) {}
         try {
             String addr = android.system.Os.getenv("FREEDOM_REMOTE_SERVER_ADDR");
             if (addr != null && !addr.trim().isEmpty()) {
-                return FreedomWorldMapStore.sanitizeServerKey(addr);
+                return FreedomServerSession.isFreedomSmpAddress(addr)
+                        ? "freedom_smp" : FreedomServerSession.computeExternalServerId(addr);
             }
         } catch (Throwable ignored) {}
         return "freedom_smp";
+    }
+
+    private void teardownServerIsolation() {
+        inMultiplayerSession = false;
+        extVoice.disconnect();
+        serverSession.leaveServer();
+        FreedomEconomyClient.clearCache();
+        hubState.incomingTrades.clear();
+        hubState.outgoingTrades.clear();
+        hubState.economyBalance = 0L;
+        if (tabAdminBtn != null) tabAdminBtn.setVisibility(View.GONE);
+        if (activeTab == 6) activeTab = 0;
+        styleTabs();
+    }
+
+    private void startExternalVoiceRoom() {
+        final String roomId = serverSession.getServerId();
+        final String user = currentUsername;
+        if (roomId.isEmpty() || "freedom_smp".equals(roomId) || "none".equals(roomId) || user.isEmpty()) return;
+        int dim = 0;
+        float x = 0f, y = 64f, z = 0f;
+        if (dev.horizon.android.HorizonActivity.readMapSnapshot(extPosSnapBuf)) {
+            dim = (int) (extPosSnapBuf[3] >> 32);
+            x = (float) (extPosSnapBuf[0] / 1000.0);
+            y = (float) (extPosSnapBuf[1] / 1000.0);
+            z = (float) (extPosSnapBuf[2] / 1000.0);
+        }
+        extVoice.connect(resolveVoiceHost(null), resolveVoicePort(0), roomId, user, dim, x, y, z);
+        voiceDiagStatus = "Isolated Voice (" + roomId + ")";
+        if (hasMicPermission() && !audioRunning) startAudioLoops();
     }
 
     public void onServerJoined(final String username) {
@@ -1044,14 +1157,75 @@ public final class FreedomFloatingMenu {
         if (!userMutedThisSession) {
             micMuted = false;
         }
+        String srvAddr = "";
+        String srvName = "";
+        try {
+            String raw = dev.horizon.android.HorizonActivity.getActiveServerJson();
+            if (raw != null && raw.length() > 5) {
+                org.json.JSONObject o = new org.json.JSONObject(raw);
+                srvAddr = o.optString("address", "").trim();
+                srvName = o.optString("name", "").trim();
+            }
+        } catch (Throwable ignored) {}
+        if (srvAddr.isEmpty()) {
+            try {
+                String env = android.system.Os.getenv("FREEDOM_REMOTE_SERVER_ADDR");
+                if (env != null) srvAddr = env.trim();
+            } catch (Throwable ignored) {}
+        }
+        if (srvAddr.isEmpty()) srvAddr = "stalling-indication.tun.ply.gg:39519";
+
+        // Strict per-server isolation: tear down previous server state before entering new server.
+        extVoice.disconnect();
+        FreedomEconomyClient.clearCache();
+        hubState.incomingTrades.clear();
+        hubState.outgoingTrades.clear();
+        hubState.economyBalance = 0L;
+        hubState.catalogFetchFailed = false;
+        hubState.lastCatalogAutoFetchMs = 0L;
+        serverSession.enterServer(srvAddr, srvName);
+        if (tabAdminBtn != null) tabAdminBtn.setVisibility(View.GONE);
+        styleTabs();
+
         voiceDiagStatus = "Connecting UDP (" + resolveVoiceHost(null) + ":" + resolveVoicePort(0) + ")...";
         if (username != null && !username.isEmpty()) {
             currentUsername = username;
             prefs.setUsername(username);
             if (mapOverlay != null) {
                 mapOverlay.setUsername(username);
-                mapOverlay.setServerKey(resolveCurrentServerKey());
+                mapOverlay.setServerKey(serverSession.getServerId());
             }
+        }
+
+        // External server (Mode B/C): never touch Freedom SMP native voice token or shop API.
+        if (serverSession.getMode() != FreedomServerSession.Mode.FREEDOM_SMP) {
+            final NativeVoiceEngine oldNative = voice;
+            if (oldNative != null) {
+                runVoiceTask(new Runnable() {
+                    @Override public void run() {
+                        try { oldNative.disconnect(); } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            FreedomBridgeClient.sendHello();
+            voiceDiagStatus = "Isolated room: " + serverSession.getServerId();
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (destroyed || !inMultiplayerSession) return;
+                    if (serverSession.getMode() != FreedomServerSession.Mode.FREEDOM_SMP) {
+                        if (serverSession.isFeatureUnlocked("voice_3d")) {
+                            startExternalVoiceRoom();
+                        }
+                        if (panelOpen) {
+                            lastTabRenderSig = "";
+                            refreshActiveTab(lastState);
+                        }
+                    }
+                }
+            }, 1500L);
+            ui.removeCallbacks(pollScheduleTask);
+            ui.postDelayed(pollScheduleTask, panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS);
+            return;
         }
         // Do NOT trigger a system permission dialog inside NativeActivity (it pauses/kills the game).
         // FreedomLauncherActivity requests RECORD_AUDIO upfront; if denied, keep a safe in-panel retry.
@@ -1370,7 +1544,13 @@ public final class FreedomFloatingMenu {
                             int pct = tx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
                             micRmsPercent = pct;
                             selfSpeaking = tx && (rms > 420.0);
-                            try { eng.pushMicPcm(buf, tx, pttMode && pttHeld); } catch (Throwable ignored) {}
+                            try {
+                                if (extVoice.isConnected()) {
+                                    if (tx) extVoice.sendPcmFrame(buf, currentRange);
+                                } else {
+                                    eng.pushMicPcm(buf, tx, pttMode && pttHeld);
+                                }
+                            } catch (Throwable ignored) {}
                             long nowMs = System.currentTimeMillis();
                             if (panelOpen && activeTab == 2 && "voice".equals(hubState.voiceSubTab) && (nowMs - lastUiMeterMs) >= 110L) {
                                 lastUiMeterMs = nowMs;
@@ -1437,7 +1617,19 @@ public final class FreedomFloatingMenu {
                     int consecutiveErrors = 0;
                     while (audioRunning && audioGeneration.get() == gen && !Thread.currentThread().isInterrupted()) {
                         NativeVoiceEngine eng = voice;
-                        if (eng != null && !deafened) {
+                        if (extVoice.isConnected() && !deafened) {
+                            if (extVoice.pollDecodedAudio(extMonoBuf)) {
+                                for (int i = 0; i < FRAME_SAMPLES; i++) {
+                                    short s = extMonoBuf[i];
+                                    stereo[i * 2] = s;
+                                    stereo[i * 2 + 1] = s;
+                                }
+                                int wrote = track.write(stereo, 0, stereo.length);
+                                if (wrote <= 0) Thread.sleep(20L);
+                            } else {
+                                Thread.sleep(15L);
+                            }
+                        } else if (eng != null && !deafened) {
                             try { eng.mixStereoPcm(stereo); } catch (Throwable ignored) {}
                             int wrote = track.write(stereo, 0, stereo.length);
                             if (wrote <= 0) {
@@ -1739,12 +1931,15 @@ public final class FreedomFloatingMenu {
         tabSkinsBtn = makeTabButton("Map", 3);
         tabGfxBtn = makeTabButton("Gfx", 4);
         tabCtrlBtn = makeTabButton("Controls", 5);
+        tabAdminBtn = makeTabButton("Admin", 6);
+        tabAdminBtn.setVisibility(serverSession.isAdmin() ? View.VISIBLE : View.GONE);
         navBar.addView(tabPlayBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        navBar.addView(tabShopBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        navBar.addView(tabShopBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
         navBar.addView(tabVoiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f));
         navBar.addView(tabSkinsBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.85f));
         navBar.addView(tabGfxBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
-        navBar.addView(tabCtrlBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
+        navBar.addView(tabCtrlBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f));
+        navBar.addView(tabAdminBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         navWrap.addView(navBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panelCard.addView(navWrap, new LinearLayout.LayoutParams(
@@ -1809,15 +2004,22 @@ public final class FreedomFloatingMenu {
         tv.setPadding(dp(6), dp(7), dp(6), dp(7));
         tv.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (idx == 1 && !serverSession.isFeatureUnlocked("shop")) {
+                    FreedomLockDialog.show(activity, "Smart Shop, Trade & Pay",
+                            serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN);
+                    return;
+                }
                 activeTab = idx;
                 lastTabRenderSig = "";
                 styleTabs();
                 if (idx == 2 && !hasMicPermission() && !micPermRequested) {
                     micPermRequested = true;
                     ensureMicPermission();
-                } else if (idx == 0 || idx == 1 || idx == 2) {
+                } else if (serverSession.getMode() == FreedomServerSession.Mode.FREEDOM_SMP && (idx == 0 || idx == 1 || idx == 2)) {
                     FreedomHubTabs.refreshEconomyDataAsync(
                             activity, currentUsername, hubState, hubExec, ui, hubHost, false);
+                } else if (serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN && idx == 1) {
+                    FreedomBridgeClient.sendHello();
                 }
                 refreshActiveTab(lastState);
                 pollVoiceAsync();
@@ -1838,7 +2040,15 @@ public final class FreedomFloatingMenu {
     }
 
     private void styleTabs() {
-        TextView[] arr = {tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn};
+        if (tabShopBtn != null) {
+            boolean shopLocked = !serverSession.isFeatureUnlocked("shop");
+            int inc = hubState.incomingTrades.size();
+            tabShopBtn.setText(shopLocked ? "Shop 🔒" : (inc > 0 ? ("Shop (" + inc + ")") : "Shop"));
+        }
+        if (tabAdminBtn != null) {
+            tabAdminBtn.setVisibility(serverSession.isAdmin() ? View.VISIBLE : View.GONE);
+        }
+        TextView[] arr = {tabPlayBtn, tabShopBtn, tabVoiceBtn, tabSkinsBtn, tabGfxBtn, tabCtrlBtn, tabAdminBtn};
         for (int i = 0; i < arr.length; i++) {
             if (arr[i] == null) continue;
             boolean sel = (i == activeTab);
@@ -1852,7 +2062,7 @@ public final class FreedomFloatingMenu {
 
     public void openTabDirectly(int idx) {
         closeMiniDock();
-        activeTab = Math.max(0, Math.min(5, idx));
+        activeTab = Math.max(0, Math.min(6, idx));
         lastTabRenderSig = "";
         styleTabs();
         if (!panelOpen) openPanelAnimated();
@@ -2191,6 +2401,25 @@ public final class FreedomFloatingMenu {
             FreedomHubTabs.renderPlayAndTpaTab(activity, contentContainer, currentUsername, hubState, hubExec, ui, hubHost,
                     new FreedomHubTabs.QuickCmdSender() {
                         @Override public void send(String cmd) {
+                            String trimmed = cmd != null ? cmd.trim() : "";
+                            if (trimmed.startsWith("/")) trimmed = trimmed.substring(1);
+                            String first = trimmed.split("\\s+")[0].toLowerCase(java.util.Locale.ROOT);
+                            String arg = trimmed.contains(" ") ? trimmed.substring(trimmed.indexOf(' ') + 1).trim() : "";
+                            if (serverSession.getMode() != FreedomServerSession.Mode.FREEDOM_SMP) {
+                                boolean known = false;
+                                for (String c : FreedomServerSession.ALL_COMMANDS) {
+                                    if (c.equals(first)) { known = true; break; }
+                                }
+                                if (known && !serverSession.isCommandUnlocked(first)) {
+                                    FreedomLockDialog.show(activity, "Quick Command /" + first,
+                                            serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN);
+                                    return;
+                                }
+                                if (known && serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN) {
+                                    FreedomBridgeClient.sendQuickCmd(first, arg);
+                                    return;
+                                }
+                            }
                             try { callbacks.onSendQuickCommand(cmd); } catch (Throwable ignored) {}
                         }
                     }, status);
@@ -2252,6 +2481,13 @@ public final class FreedomFloatingMenu {
             renderMapAndSkinsHub();
         } else if (activeTab == 4) {
             renderGraphicsTab();
+        } else if (activeTab == 6) {
+            FreedomAdminTab.render(activity, contentContainer, serverSession, new Runnable() {
+                @Override public void run() {
+                    lastTabRenderSig = "";
+                    refreshActiveTab(lastState);
+                }
+            });
         } else {
             contentContainer.removeAllViews();
             FreedomControlsManager.renderUnifiedControllerTab(
@@ -2280,10 +2516,15 @@ public final class FreedomFloatingMenu {
         int inc = hubState.incomingTrades.size();
         LinearLayout seg = FreedomGlassKit.makeSegmentedBar(
                 activity,
-                new String[]{"Items (112) & Pay", inc > 0 ? ("Trade (" + inc + ")") : "Trade"},
+                new String[]{"Smart Shop", inc > 0 ? ("Trade (" + inc + ")") : "Trade"},
                 isTrade ? 1 : 0,
                 new FreedomGlassKit.SegmentCallback() {
                     @Override public void onSelect(int index) {
+                        if (index == 1 && !serverSession.isFeatureUnlocked("fair_trade")) {
+                            FreedomLockDialog.show(activity, "Fair Trade",
+                                    serverSession.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN);
+                            return;
+                        }
                         hubState.shopSubTab = (index == 1) ? "trade" : "shop";
                         lastTabRenderSig = "";
                         renderShopAndTradeHub();
@@ -2294,7 +2535,7 @@ public final class FreedomFloatingMenu {
         if (isTrade) {
             FreedomHubTabs.renderTradeTab(activity, body, currentUsername, hubState, hubExec, ui, hubHost);
         } else {
-            FreedomHubTabs.renderShopTab(activity, body, currentUsername, hubState, hubExec, ui, hubHost);
+            FreedomHubTabs.renderShopTab(activity, body, currentUsername, hubState, hubExec, ui, hubHost, serverSession);
         }
     }
 
@@ -2404,7 +2645,10 @@ public final class FreedomFloatingMenu {
         String micBadge = hasMicPermission() ? (micMuted ? " • Mic Muted" : " • Mic: LIVE") : " • Mic Blocked";
         String statusStr;
         int statusCol;
-        if (st.connected) {
+        if (extVoice.isConnected()) {
+            statusStr = "🟢 Isolated Voice • " + extVoice.getActiveRoom() + " (" + extVoice.getRoster().size() + "p)" + micBadge;
+            statusCol = COL_EMERALD;
+        } else if (st.connected) {
             statusStr = "🟢 Connected (" + st.rttMs + "ms)" + micBadge;
             statusCol = COL_EMERALD;
         } else if (!inMultiplayerSession) {

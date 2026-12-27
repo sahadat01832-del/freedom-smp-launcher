@@ -85,6 +85,7 @@ impl Game<'_> {
             );
         } else if self.title.is_some() {
             horizon_client::freedom_bridge::clear_map_snapshot();
+            horizon_client::freedom_bridge::clear_active_server();
         }
         self.update_minimap();
         // For mods (`render.frame-stats`, `native_frame_rate`).

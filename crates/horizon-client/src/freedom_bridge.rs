@@ -1763,3 +1763,200 @@ pub fn live_controller_layout_json() -> String {
         .map(|g| g.clone())
         .unwrap_or_default()
 }
+
+// ===== v2.5.0: Per-Server Identity + Chunked `freedom:bridge` Plugin Channel =====
+
+pub const BRIDGE_CHANNEL: &str = "freedom:bridge";
+const BRIDGE_VER: u8 = 1;
+const BRIDGE_HEADER_LEN: usize = 11;
+const BRIDGE_MAX_CHUNK: usize = 24_000;
+const BRIDGE_MAX_TOTAL: usize = 256 * 1024;
+
+static SELECTED_HOTBAR_SLOT: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_SERVER_INFO: Mutex<Option<(String, String)>> = Mutex::new(None);
+static BRIDGE_NEXT_REQ_ID: AtomicU32 = AtomicU32::new(1);
+static BRIDGE_INBOX: Mutex<std::collections::VecDeque<String>> =
+    Mutex::new(std::collections::VecDeque::new());
+static BRIDGE_OUTBOX: Mutex<std::collections::VecDeque<Vec<u8>>> =
+    Mutex::new(std::collections::VecDeque::new());
+static BRIDGE_INFLIGHT: Mutex<
+    Option<std::collections::HashMap<u32, (usize, usize, Vec<Option<Vec<u8>>>, std::time::Instant)>>,
+> = Mutex::new(None);
+
+pub fn set_selected_hotbar_slot(slot: u32) {
+    SELECTED_HOTBAR_SLOT.store(slot.min(8), Ordering::Relaxed);
+}
+
+pub fn selected_hotbar_slot() -> u32 {
+    SELECTED_HOTBAR_SLOT.load(Ordering::Relaxed).min(8)
+}
+
+pub fn set_active_server(address: &str, name: &str) {
+    let addr = address.trim().to_owned();
+    let nm = if name.trim().is_empty() {
+        addr.clone()
+    } else {
+        name.trim().to_owned()
+    };
+    if let Ok(mut g) = ACTIVE_SERVER_INFO.lock() {
+        *g = if addr.is_empty() {
+            None
+        } else {
+            Some((addr, nm))
+        };
+    }
+}
+
+pub fn clear_active_server() {
+    if let Ok(mut g) = ACTIVE_SERVER_INFO.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = BRIDGE_INBOX.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = BRIDGE_OUTBOX.lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = BRIDGE_INFLIGHT.lock() {
+        *g = None;
+    }
+}
+
+pub fn active_server_json() -> String {
+    let Ok(g) = ACTIVE_SERVER_INFO.lock() else {
+        return String::new();
+    };
+    let Some((addr, name)) = g.as_ref() else {
+        return String::new();
+    };
+    serde_json::json!({ "address": addr, "name": name }).to_string()
+}
+
+pub fn encode_bridge_frames(json: &str) -> Vec<Vec<u8>> {
+    let raw = json.as_bytes();
+    let total = raw.len().div_ceil(BRIDGE_MAX_CHUNK).max(1).min(32);
+    let req_id = BRIDGE_NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let mut frames = Vec::with_capacity(total);
+    for idx in 0..total {
+        let start = idx * BRIDGE_MAX_CHUNK;
+        if start > raw.len() {
+            break;
+        }
+        let end = (start + BRIDGE_MAX_CHUNK).min(raw.len());
+        let len = end - start;
+        let mut frame = Vec::with_capacity(BRIDGE_HEADER_LEN + len);
+        frame.push(BRIDGE_VER);
+        frame.extend_from_slice(&req_id.to_be_bytes());
+        frame.extend_from_slice(&(idx as u16).to_be_bytes());
+        frame.extend_from_slice(&(total as u16).to_be_bytes());
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.extend_from_slice(&raw[start..end]);
+        frames.push(frame);
+    }
+    frames
+}
+
+pub fn queue_bridge_send_json(json: &str) {
+    if json.is_empty() || json.len() > BRIDGE_MAX_TOTAL {
+        return;
+    }
+    let frames = encode_bridge_frames(json);
+    if let Ok(mut out) = BRIDGE_OUTBOX.lock() {
+        for f in frames {
+            if out.len() < 128 {
+                out.push_back(f);
+            }
+        }
+    }
+}
+
+pub fn drain_bridge_outbox() -> Vec<Vec<u8>> {
+    let Ok(mut out) = BRIDGE_OUTBOX.lock() else {
+        return Vec::new();
+    };
+    out.drain(..).collect()
+}
+
+pub fn decode_bridge_frame(data: &[u8]) -> Option<String> {
+    if data.len() < BRIDGE_HEADER_LEN || data[0] != BRIDGE_VER {
+        return None;
+    }
+    let req_id = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let idx = u16::from_be_bytes([data[5], data[6]]) as usize;
+    let total = u16::from_be_bytes([data[7], data[8]]) as usize;
+    let len = u16::from_be_bytes([data[9], data[10]]) as usize;
+    if total == 0
+        || total > 32
+        || idx >= total
+        || len > BRIDGE_MAX_CHUNK
+        || data.len() < BRIDGE_HEADER_LEN + len
+    {
+        return None;
+    }
+    let slice = &data[BRIDGE_HEADER_LEN..BRIDGE_HEADER_LEN + len];
+    if total == 1 {
+        return std::str::from_utf8(slice).ok().map(ToOwned::to_owned);
+    }
+    let mut g = BRIDGE_INFLIGHT.lock().ok()?;
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, _, _, ts)| now.duration_since(*ts) < std::time::Duration::from_secs(10));
+    if !map.contains_key(&req_id) && map.len() >= 32 {
+        return None;
+    }
+    let entry = map
+        .entry(req_id)
+        .or_insert_with(|| (total, 0usize, vec![None; total], now));
+    if entry.0 != total || entry.2[idx].is_some() || entry.1 + len > BRIDGE_MAX_TOTAL {
+        map.remove(&req_id);
+        return None;
+    }
+    entry.2[idx] = Some(slice.to_vec());
+    entry.1 += len;
+    if entry.2.iter().any(Option::is_none) {
+        return None;
+    }
+    let (_, cap, parts, _) = map.remove(&req_id)?;
+    let mut full = Vec::with_capacity(cap);
+    for p in parts.into_iter().flatten() {
+        full.extend_from_slice(&p);
+    }
+    String::from_utf8(full).ok()
+}
+
+pub fn push_bridge_frame(data: &[u8]) {
+    if let Some(json) = decode_bridge_frame(data)
+        && let Ok(mut inbox) = BRIDGE_INBOX.lock()
+    {
+        while inbox.len() >= 64 {
+            inbox.pop_front();
+        }
+        inbox.push_back(json);
+    }
+}
+
+pub fn take_bridge_messages_json() -> String {
+    let Ok(mut inbox) = BRIDGE_INBOX.lock() else {
+        return "[]".to_owned();
+    };
+    if inbox.is_empty() {
+        return "[]".to_owned();
+    }
+    let items: Vec<String> = inbox.drain(..).collect();
+    format!("[{}]", items.join(","))
+}
+
+#[cfg(test)]
+mod bridge_codec_tests {
+    use super::*;
+
+    #[test]
+    fn chunked_bridge_roundtrip_out_of_order() {
+        let big = format!("{{\"t\":\"handshake\",\"pad\":\"{}\"}}", "x".repeat(55_000));
+        let frames = encode_bridge_frames(&big);
+        assert_eq!(frames.len(), 3);
+        assert!(decode_bridge_frame(&frames[2]).is_none());
+        assert!(decode_bridge_frame(&frames[0]).is_none());
+        assert_eq!(decode_bridge_frame(&frames[1]).as_deref(), Some(big.as_str()));
+    }
+}

@@ -45,6 +45,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSetAutoFpsTuner(boolean enabled);
     private native String nativeGetGpuDebugInfo();
     private native String nativeGetInventoryJson();
+    private static native int nativeGetSelectedHotbarSlot();
+    private static native String nativeGetActiveServerJson();
+    private static native String nativePollBridgeMessages();
+    private static native void nativeSendBridgeJson(String json);
     private native void nativeSyncPlayerBadges(String json);
     private native void nativeSetMapWaypoint(String name, double x, double z, boolean clear);
     private native String nativeGetPlayerPosJson();
@@ -142,6 +146,39 @@ public final class HorizonActivity extends android.app.NativeActivity {
         } catch (Throwable ignored) {
             return 0;
         }
+    }
+
+    public static int readSelectedHotbarSlot() {
+        try {
+            return nativeGetSelectedHotbarSlot();
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    public static String getActiveServerJson() {
+        try {
+            String s = nativeGetActiveServerJson();
+            return s != null ? s : "";
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static String pollBridgeMessages() {
+        try {
+            String s = nativePollBridgeMessages();
+            return s != null ? s : "[]";
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+    }
+
+    public static void sendBridgeJson(String json) {
+        if (json == null || json.isEmpty()) return;
+        try {
+            nativeSendBridgeJson(json);
+        } catch (Throwable ignored) {}
     }
 
     public static void cancelFolderCopy() {

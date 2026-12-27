@@ -1,0 +1,12 @@
+[package]
+name = "pumpkin-voice-relay"
+version = "1.0.0"
+edition = "2021"
+description = "Ultra-lightweight 3D proximity UDP voice relay server for PumpkinPocket SMP"
+
+[[bin]]
+name = "pumpkin-voice-relay"
+path = "src/main.rs"
+
+[dependencies]
+pumpkin-voice-core = { path = "../pumpkin-voice-core" }

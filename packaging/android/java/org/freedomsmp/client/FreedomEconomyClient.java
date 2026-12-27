@@ -36,8 +36,17 @@ public final class FreedomEconomyClient {
         public final int qty;
         public final long price;
         public final long sellPrice;
+        public final long unitBuy;
+        public final long unitSell;
 
         public CatalogItem(int id, String itemKey, String name, String category, int qty, long price, long sellPrice) {
+            this(id, itemKey, name, category, qty, price, sellPrice,
+                    price > 0L ? Math.max(1L, Math.round((double) price / Math.max(1, qty))) : 0L,
+                    sellPrice > 0L ? Math.max(1L, Math.round((double) sellPrice / Math.max(1, qty))) : 0L);
+        }
+
+        public CatalogItem(int id, String itemKey, String name, String category, int qty,
+                           long price, long sellPrice, long unitBuy, long unitSell) {
             this.id = id;
             this.itemKey = itemKey;
             this.name = name;
@@ -45,6 +54,8 @@ public final class FreedomEconomyClient {
             this.qty = qty;
             this.price = price;
             this.sellPrice = sellPrice;
+            this.unitBuy = unitBuy;
+            this.unitSell = unitSell;
         }
     }
 
@@ -263,14 +274,19 @@ public final class FreedomEconomyClient {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject it = arr.optJSONObject(i);
                     if (it == null || !it.optBoolean("enabled", true)) continue;
+                    int pQty = Math.max(1, it.optInt("qty", 1));
+                    long pBuy = Math.max(0L, it.optLong("price", 0L));
+                    long pSell = Math.max(0L, it.optLong("sell_price", 0L));
+                    long uBuy = it.has("unit_buy") ? Math.max(0L, it.optLong("unit_buy", 0L))
+                            : (pBuy > 0L ? Math.max(1L, Math.round((double) pBuy / pQty)) : 0L);
+                    long uSell = it.has("unit_sell") ? Math.max(0L, it.optLong("unit_sell", 0L))
+                            : (pSell > 0L ? Math.max(1L, Math.round((double) pSell / pQty)) : 0L);
                     list.add(new CatalogItem(
                             it.optInt("id", i + 1),
                             it.optString("item_key", ""),
                             it.optString("name", it.optString("item_key", "Item")),
-                            it.optString("category", "Utility & Rare"),
-                            Math.max(1, it.optInt("qty", 1)),
-                            Math.max(0L, it.optLong("price", 0L)),
-                            Math.max(0L, it.optLong("sell_price", 0L))));
+                            it.optString("category", "Blocks"),
+                            pQty, pBuy, pSell, uBuy, uSell));
                 }
                 sCachedCatalog = list;
                 sCatalogFetchedAtMs = now;
@@ -290,11 +306,16 @@ public final class FreedomEconomyClient {
         return -1L;
     }
 
-    public static ApiResult buyItem(Context ctx, String username, int itemId, int qtyMult) {
+    public static void clearCache() {
+        sCachedCatalog = new ArrayList<>();
+        sCatalogFetchedAtMs = 0L;
+    }
+
+    public static ApiResult buyItem(Context ctx, String username, int itemId, int qty) {
         try {
             JSONObject req = baseAuthPayload(ctx, username);
             req.put("item_id", itemId);
-            req.put("qty_mult", qtyMult);
+            req.put("qty", Math.max(1, Math.min(2304, qty)));
             return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/buy", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
@@ -305,8 +326,19 @@ public final class FreedomEconomyClient {
         try {
             JSONObject req = baseAuthPayload(ctx, username);
             req.put("item_id", itemId);
-            req.put("qty", qty);
+            req.put("qty", Math.max(1, Math.min(2304, qty)));
             return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/sell", req, TIMEOUT_MS));
+        } catch (Throwable t) {
+            return new ApiResult(false, "Network error", -1L, null);
+        }
+    }
+
+    public static ApiResult sellHand(Context ctx, String username, String itemKey, int qty) {
+        try {
+            JSONObject req = baseAuthPayload(ctx, username);
+            req.put("item_key", itemKey != null ? itemKey : "");
+            req.put("qty", Math.max(1, Math.min(64, qty)));
+            return parseApiResult(FreedomSecurityManager.apiPost(ctx, "/api/economy/sell-hand", req, TIMEOUT_MS));
         } catch (Throwable t) {
             return new ApiResult(false, "Network error", -1L, null);
         }

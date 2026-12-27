@@ -160,7 +160,218 @@ public final class FreedomHubTabs {
         });
     }
 
-    // ==================== PRO 112-ITEM SHOP (BUY / SELL / PAY) ====================
+    // ==================== SMART SHOP v2.5 (UNIFIED MODE A + MODE B) ====================
+    public static final class ShopCard {
+        public final boolean isBridge;
+        public final int nativeId;
+        public final String bridgeId;
+        public final String itemKey;
+        public final String name;
+        public final String category;
+        public final double unitBuy;
+        public final double unitSell;
+        public final int maxStack;
+
+        public ShopCard(boolean isBridge, int nativeId, String bridgeId, String itemKey,
+                        String name, String category, double unitBuy, double unitSell, int maxStack) {
+            this.isBridge = isBridge;
+            this.nativeId = nativeId;
+            this.bridgeId = bridgeId;
+            this.itemKey = itemKey;
+            this.name = name;
+            this.category = category;
+            this.unitBuy = Math.max(0.0, unitBuy);
+            this.unitSell = Math.max(0.0, unitSell);
+            this.maxStack = Math.max(1, maxStack);
+        }
+    }
+
+    private static String fmtShopMoney(double val, String sym) {
+        String s = (sym == null || sym.isEmpty()) ? "c" : sym;
+        String num = (Math.abs(val - Math.rint(val)) < 0.005)
+                ? String.valueOf(Math.round(val))
+                : String.format(Locale.US, "%.2f", val);
+        return "c".equals(s) ? (num + "c") : (s + num);
+    }
+
+    private static int countHeldInInventory(List<InvSlot> inv, String itemKey) {
+        if (inv == null || itemKey == null || itemKey.isEmpty()) return 0;
+        String target = itemKey.toLowerCase(Locale.ROOT).replace("minecraft:", "");
+        int total = 0;
+        for (InvSlot sl : inv) {
+            if (sl == null || sl.key == null) continue;
+            if (sl.key.toLowerCase(Locale.ROOT).replace("minecraft:", "").equals(target)) {
+                total += sl.count;
+            }
+        }
+        return total;
+    }
+
+    private static void showSmartQtySheet(
+            final Activity activity,
+            final ShopCard card,
+            final FreedomServerSession session,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host,
+            final Runnable rerender) {
+        final boolean bridge = card.isBridge;
+        final String sym = (bridge && session != null) ? session.getEconomySymbol() : "c";
+        final double bal = (bridge && session != null) ? session.getBridgeBalance() : st.economyBalance;
+        final int invHave = countHeldInInventory(parseInventory(host.getInventoryJson()), card.itemKey);
+        final int[] qtyRef = {Math.min(card.maxStack, 1)};
+
+        LinearLayout sheet = new LinearLayout(activity);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setPadding(dp(activity, 16), dp(activity, 14), dp(activity, 16), dp(activity, 14));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF0E131D);
+        bg.setCornerRadius(dp(activity, 14));
+        bg.setStroke(dp(activity, 1), 0xFF334155);
+        sheet.setBackground(bg);
+
+        LinearLayout hdr = makeRow(activity, 0);
+        TextView icon = makeCategoryBadge(activity, card.category);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34));
+        ilp.rightMargin = dp(activity, 10);
+        hdr.addView(icon, ilp);
+        LinearLayout titleCol = new LinearLayout(activity);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        TextView title = makeInfo(activity, card.name, COL_TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(14f);
+        TextView sub = makeInfo(activity, card.category + "  •  1x Buy " + fmtShopMoney(card.unitBuy, sym)
+                + " | Sell " + fmtShopMoney(card.unitSell, sym) + "  •  In bag: " + invHave, COL_MUTED);
+        sub.setTextSize(10f);
+        titleCol.addView(title);
+        titleCol.addView(sub);
+        hdr.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sheet.addView(hdr);
+
+        final TextView summary = makeInfo(activity, "", COL_GOLD_BRIGHT);
+        summary.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        summary.setTextSize(12f);
+        summary.setGravity(Gravity.CENTER);
+        summary.setPadding(0, dp(activity, 10), 0, dp(activity, 8));
+        sheet.addView(summary);
+
+        final android.app.AlertDialog dlg = new android.app.AlertDialog.Builder(activity)
+                .setView(sheet).setCancelable(true).create();
+
+        final Button buyBtn = makePillBtn(activity, "BUY", COL_EMERALD, null);
+        final Button sellBtn = makePillBtn(activity, "SELL", COL_GOLD, null);
+        final Runnable refreshSheet = new Runnable() {
+            @Override public void run() {
+                int q = Math.max(1, Math.min(2304, qtyRef[0]));
+                qtyRef[0] = q;
+                double bTot = card.unitBuy * q;
+                double sTot = card.unitSell * q;
+                summary.setText(q + "× " + card.name + "  •  Buy: " + fmtShopMoney(bTot, sym)
+                        + "  |  Sell: " + fmtShopMoney(sTot, sym));
+                buyBtn.setEnabled(card.unitBuy > 0.0);
+                buyBtn.setAlpha(card.unitBuy > 0.0 ? 1f : 0.4f);
+                buyBtn.setText(card.unitBuy > 0.0 ? ("BUY " + fmtShopMoney(bTot, sym)) : "SELL ONLY");
+                sellBtn.setEnabled(card.unitSell > 0.0);
+                sellBtn.setAlpha(card.unitSell > 0.0 ? 1f : 0.4f);
+                sellBtn.setText(card.unitSell > 0.0 ? ("SELL +" + fmtShopMoney(sTot, sym)) : "BUY ONLY");
+            }
+        };
+
+        // Quick pills: 1x | 16x | 32x | 64x | Max + - / + stepper
+        LinearLayout pills = makeRow(activity, 4);
+        int[] presets = {1, 16, 32, 64};
+        for (final int pq : presets) {
+            Button pb = makeSmallBtn(activity, pq + "x", COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) { qtyRef[0] = pq; refreshSheet.run(); }
+            });
+            pills.addView(pb, weightLp(activity, 1f));
+        }
+        Button maxBtn = makeSmallBtn(activity, "Max", COL_CYAN, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                int afford = (card.unitBuy > 0.0) ? (int) Math.floor(bal / card.unitBuy) : 0;
+                int maxQ = Math.max(invHave, Math.min(card.maxStack, afford));
+                qtyRef[0] = Math.max(1, Math.min(2304, maxQ > 0 ? maxQ : card.maxStack));
+                refreshSheet.run();
+            }
+        });
+        pills.addView(maxBtn, weightLp(activity, 1f));
+        sheet.addView(pills);
+
+        LinearLayout stepper = makeRow(activity, 6);
+        stepper.addView(makeSmallBtn(activity, "−1", COL_BORDER, new View.OnClickListener() {
+            @Override public void onClick(View v) { qtyRef[0] = Math.max(1, qtyRef[0] - 1); refreshSheet.run(); }
+        }), weightLp(activity, 1f));
+        stepper.addView(makeSmallBtn(activity, "+1", COL_BORDER, new View.OnClickListener() {
+            @Override public void onClick(View v) { qtyRef[0] = Math.min(2304, qtyRef[0] + 1); refreshSheet.run(); }
+        }), weightLp(activity, 1f));
+        sheet.addView(stepper);
+
+        LinearLayout actions = makeRow(activity, 10);
+        buyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (card.unitBuy <= 0.0) return;
+                final int q = qtyRef[0];
+                dlg.dismiss();
+                if (bridge) {
+                    FreedomBridgeClient.sendShopBuy(card.bridgeId, q);
+                    Toast.makeText(activity, "Buying " + q + "× " + card.name + "...", Toast.LENGTH_SHORT).show();
+                } else {
+                    st.busy = true;
+                    exec.execute(new Runnable() {
+                        @Override public void run() {
+                            final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.buyItem(activity, username, card.nativeId, q);
+                            if (res.balance >= 0L) st.economyBalance = res.balance;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    st.busy = false;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                    rerender.run();
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+        sellBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (card.unitSell <= 0.0) return;
+                final int q = qtyRef[0];
+                dlg.dismiss();
+                if (bridge) {
+                    FreedomBridgeClient.sendShopSell(card.bridgeId, q);
+                    Toast.makeText(activity, "Selling " + q + "× " + card.name + "...", Toast.LENGTH_SHORT).show();
+                } else {
+                    st.busy = true;
+                    exec.execute(new Runnable() {
+                        @Override public void run() {
+                            final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sellItem(activity, username, card.nativeId, q);
+                            if (res.balance >= 0L) st.economyBalance = res.balance;
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    st.busy = false;
+                                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                    rerender.run();
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+        });
+        actions.addView(buyBtn, weightLp(activity, 1f));
+        actions.addView(sellBtn, weightLp(activity, 1f));
+        sheet.addView(actions);
+
+        refreshSheet.run();
+        if (dlg.getWindow() != null) dlg.getWindow().setBackgroundDrawableResource(android.R.color.transparent);
+        dlg.show();
+    }
+
     public static void renderShopTab(
             final Activity activity,
             final LinearLayout container,
@@ -169,14 +380,34 @@ public final class FreedomHubTabs {
             final ExecutorService exec,
             final Handler ui,
             final Host host) {
-        container.removeAllViews();
+        renderShopTab(activity, container, username, st, exec, ui, host, null);
+    }
 
-        // Top Balance + Refresh Bar
+    public static void renderShopTab(
+            final Activity activity,
+            final LinearLayout container,
+            final String username,
+            final State st,
+            final ExecutorService exec,
+            final Handler ui,
+            final Host host,
+            final FreedomServerSession session) {
+        container.removeAllViews();
+        final boolean isBridge = session != null && session.getMode() == FreedomServerSession.Mode.BRIDGE_PLUGIN;
+        final String sym = isBridge ? session.getEconomySymbol() : "c";
+        final double displayBal = isBridge ? session.getBridgeBalance() : st.economyBalance;
+        final Runnable rerender = new Runnable() {
+            @Override public void run() {
+                renderShopTab(activity, container, username, st, exec, ui, host, session);
+            }
+        };
+
+        // Top Bar: Balance Pill + Sell Hand + Refresh
         LinearLayout top = makeRow(activity, 2);
         TextView balPill = new TextView(activity);
-        balPill.setText("💰 " + st.economyBalance + " Coins");
+        balPill.setText("💰 " + fmtShopMoney(displayBal, sym));
         balPill.setTextColor(COL_GOLD_BRIGHT);
-        balPill.setTextSize(12.5f);
+        balPill.setTextSize(12f);
         balPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         balPill.setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 10), dp(activity, 6));
         GradientDrawable bpBg = new GradientDrawable();
@@ -185,213 +416,236 @@ public final class FreedomHubTabs {
         bpBg.setStroke(dp(activity, 1), 0x88F59E0B);
         balPill.setBackground(bpBg);
         top.addView(balPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        top.addView(makeSmallBtn(activity, "Sell Hand", COL_GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (isBridge) {
+                    FreedomBridgeClient.sendSellHand();
+                    Toast.makeText(activity, "Selling held item...", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                List<InvSlot> inv = parseInventory(host.getInventoryJson());
+                int selSlot = 0;
+                try { selSlot = dev.horizon.android.HorizonActivity.readSelectedHotbarSlot(); } catch (Throwable ignored) {}
+                InvSlot held = null;
+                for (InvSlot sl : inv) {
+                    if (sl != null && sl.slot == selSlot) { held = sl; break; }
+                }
+                if (held == null || held.count <= 0) {
+                    Toast.makeText(activity, "Hold an item in your hand first", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                final InvSlot fHeld = held;
+                exec.execute(new Runnable() {
+                    @Override public void run() {
+                        final FreedomEconomyClient.ApiResult res = FreedomEconomyClient.sellHand(
+                                activity, username, fHeld.key, fHeld.count);
+                        if (res.balance >= 0L) st.economyBalance = res.balance;
+                        ui.post(new Runnable() {
+                            @Override public void run() {
+                                if (activity.isFinishing() || activity.isDestroyed()) return;
+                                Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
+                                rerender.run();
+                            }
+                        });
+                    }
+                });
+            }
+        }));
         top.addView(makeSmallBtn(activity, "↻", COL_CYAN, new View.OnClickListener() {
             @Override public void onClick(View v) {
-                refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
-                Toast.makeText(activity, "Syncing 112-item Shop...", Toast.LENGTH_SHORT).show();
+                if (isBridge) {
+                    FreedomBridgeClient.sendHello();
+                    Toast.makeText(activity, "Syncing server shop.yml...", Toast.LENGTH_SHORT).show();
+                } else {
+                    refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                    Toast.makeText(activity, "Syncing Smart Shop...", Toast.LENGTH_SHORT).show();
+                }
             }
         }));
         container.addView(top);
 
-        // Mode Switcher: BUY | SELL | PAY
+        // Mode Switcher: SHOP | PAY
         LinearLayout modeRow = makeRow(activity, 4);
-        String[] modes = {"buy", "sell", "pay"};
-        String[] mLabels = {"Buy", "Sell", "Pay Player"};
-        int[] mCols = {COL_EMERALD, COL_GOLD, COL_CYAN};
-        for (int i = 0; i < modes.length; i++) {
-            final String m = modes[i];
-            boolean sel = m.equals(st.shopMode);
-            Button b = makePillBtn(activity, mLabels[i], sel ? mCols[i] : COL_CARD, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    st.shopMode = m;
-                    renderShopTab(activity, container, username, st, exec, ui, host);
+        boolean payMode = "pay".equals(st.shopMode);
+        modeRow.addView(makePillBtn(activity, "Catalog", !payMode ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) { st.shopMode = "buy"; rerender.run(); }
+        }), weightLp(activity, 1f));
+        modeRow.addView(makePillBtn(activity, "Pay Player", payMode ? COL_CYAN : COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (isBridge && !session.isFeatureUnlocked("pay")) {
+                    FreedomLockDialog.show(activity, "Pay Player", true);
+                    return;
                 }
-            });
-            modeRow.addView(b, weightLp(activity, 1f));
-        }
+                st.shopMode = "pay";
+                rerender.run();
+            }
+        }), weightLp(activity, 1f));
         container.addView(modeRow);
 
-        if ("pay".equals(st.shopMode)) {
+        if (payMode) {
             renderPayPanel(activity, container, username, st, exec, ui, host);
             return;
         }
 
-        // Instant Search + Sort Toggle
+        // Instant Search + Sort
         LinearLayout searchRow = makeRow(activity, 4);
-        final EditText searchBox = makeInput(activity, "Search 112+ items...", InputType.TYPE_CLASS_TEXT, host);
+        final EditText searchBox = makeInput(activity, "Search items...", InputType.TYPE_CLASS_TEXT, host);
         if (!st.shopSearch.isEmpty()) searchBox.setText(st.shopSearch);
         searchBox.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) {
-                String next = s != null ? s.toString().trim() : "";
-                if (!next.equals(st.shopSearch)) {
-                    st.shopSearch = next;
-                }
+                st.shopSearch = s != null ? s.toString().trim() : "";
             }
         });
-        searchRow.addView(searchBox, weightLp(activity, 1.5f));
+        searchRow.addView(searchBox, weightLp(activity, 1.6f));
         searchRow.addView(makeSmallBtn(activity, "Go", COL_CYAN, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 st.shopSearch = searchBox.getText().toString().trim();
-                renderShopTab(activity, container, username, st, exec, ui, host);
+                rerender.run();
             }
         }));
-        searchRow.addView(makeSmallBtn(activity, st.shopSortAsc ? "↑ Low" : "↓ High", COL_BORDER, new View.OnClickListener() {
+        searchRow.addView(makeSmallBtn(activity, st.shopSortAsc ? "↑$" : "↓$", COL_BORDER, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 st.shopSortAsc = !st.shopSortAsc;
-                renderShopTab(activity, container, username, st, exec, ui, host);
+                rerender.run();
             }
         }));
         container.addView(searchRow);
 
-        // Quick Quantity Multiplier Pills (x1 | x8 | x16 | x64)
-        LinearLayout qtyRow = makeRow(activity, 3);
-        int[] qtys = {1, 8, 16, 64};
-        for (final int q : qtys) {
-            boolean sel = (st.shopQtyMult == q);
-            Button qb = makePillBtn(activity, "x" + q, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    st.shopQtyMult = q;
-                    renderShopTab(activity, container, username, st, exec, ui, host);
-                }
-            });
-            qb.setTextSize(10f);
-            qb.setPadding(dp(activity, 4), dp(activity, 4), dp(activity, 4), dp(activity, 4));
-            qtyRow.addView(qb, weightLp(activity, 1f));
-        }
-        container.addView(qtyRow);
-
-        // 8-Category Filter Chips
-        HorizontalScrollView catScroll = new HorizontalScrollView(activity);
-        catScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout catRow = new LinearLayout(activity);
-        catRow.setOrientation(LinearLayout.HORIZONTAL);
-        for (final String cat : FreedomEconomyClient.CATEGORIES) {
-            boolean sel = cat.equalsIgnoreCase(st.shopCategory);
-            Button chip = makeSmallBtn(activity, cat, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    st.shopCategory = cat;
-                    renderShopTab(activity, container, username, st, exec, ui, host);
-                }
-            });
-            catRow.addView(chip);
-        }
-        catScroll.addView(catRow);
-        container.addView(catScroll, fullLp(activity, 4));
-
-        // Filter & Sort Catalog
-        List<FreedomEconomyClient.CatalogItem> source = FreedomEconomyClient.getCachedCatalog();
-        if (source.isEmpty()) {
-            long now = System.currentTimeMillis();
-            if (!st.catalogFetchFailed && (now - st.lastCatalogAutoFetchMs) >= 15_000L) {
-                st.lastCatalogAutoFetchMs = now;
-                container.addView(makeInfo(activity, "Syncing 112-item catalog...", COL_MUTED));
-                exec.execute(new Runnable() {
-                    @Override public void run() {
-                        List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, false);
-                        st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
-                        ui.post(new Runnable() {
-                            @Override public void run() {
-                                if (activity.isFinishing() || activity.isDestroyed()) return;
-                                host.onRefreshActiveTab();
-                            }
-                        });
-                    }
-                });
-            } else {
-                container.addView(makeInfo(activity,
-                        "Shop catalog offline right now. Check server connection and retry.", COL_MUTED));
-                container.addView(makePillBtn(activity, "↻ Retry Shop Sync", COL_CYAN, new View.OnClickListener() {
-                    @Override public void onClick(View v) {
-                        st.catalogFetchFailed = false;
-                        st.lastCatalogAutoFetchMs = 0L;
-                        refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
-                    }
-                }), fullLp(activity, 4));
+        // Unified Catalog Items + Dynamic Category Tabs
+        List<ShopCard> allCards = new ArrayList<>();
+        List<String> catList = new ArrayList<>();
+        catList.add("All");
+        if (isBridge) {
+            for (String c : session.getCategories()) if (!catList.contains(c)) catList.add(c);
+            for (FreedomServerSession.BridgeShopItem b : session.getShopItems()) {
+                if (!catList.contains(b.category)) catList.add(b.category);
+                allCards.add(new ShopCard(true, 0, b.id, b.key, b.name, b.category, b.buy, b.sell, b.maxStack));
             }
-            return;
-        }
-        boolean selling = "sell".equals(st.shopMode);
-        String qLow = st.shopSearch.toLowerCase(Locale.ROOT);
-        List<FreedomEconomyClient.CatalogItem> filtered = new ArrayList<>();
-        for (FreedomEconomyClient.CatalogItem it : source) {
-            if (!"All".equalsIgnoreCase(st.shopCategory) && !it.category.equalsIgnoreCase(st.shopCategory)) continue;
-            if (selling && it.sellPrice <= 0) continue;
-            if (!selling && it.price <= 0) continue;
-            if (!qLow.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(qLow)
-                    && !it.itemKey.toLowerCase(Locale.ROOT).contains(qLow)) continue;
-            filtered.add(it);
-        }
-        final boolean asc = st.shopSortAsc;
-        final boolean isSellSort = selling;
-        Collections.sort(filtered, new Comparator<FreedomEconomyClient.CatalogItem>() {
-            @Override public int compare(FreedomEconomyClient.CatalogItem a, FreedomEconomyClient.CatalogItem b) {
-                long pa = isSellSort ? a.sellPrice : a.price;
-                long pb = isSellSort ? b.sellPrice : b.price;
-                int cmp = Long.compare(pa, pb);
-                return asc ? cmp : -cmp;
-            }
-        });
-
-        container.addView(makeSection(activity, filtered.size() + " ITEMS • " + (asc ? "LOW → HIGH" : "HIGH → LOW")));
-        int limit = Math.min(filtered.size(), 60); // Keep low-RAM UI silky smooth
-        for (int i = 0; i < limit; i++) {
-            final FreedomEconomyClient.CatalogItem it = filtered.get(i);
-            // Backend multiplies unitQty * qty (pack count) for both BUY and SELL.
-            final int packCount = Math.max(1, Math.min(64, st.shopQtyMult));
-            final int totalQty = it.qty * packCount;
-            final long unitPrice = selling ? it.sellPrice : it.price;
-            final long totalPrice = Math.max(1L, unitPrice * packCount);
-
-            LinearLayout row = makeCardRow(activity, 3);
-            TextView icon = makeCategoryBadge(activity, it.category);
-            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 28));
-            iconLp.rightMargin = dp(activity, 8);
-            row.addView(icon, iconLp);
-
-            LinearLayout meta = new LinearLayout(activity);
-            meta.setOrientation(LinearLayout.VERTICAL);
-            TextView nm = makeInfo(activity, it.name + "  ×" + totalQty, COL_TEXT);
-            nm.setTypeface(Typeface.DEFAULT_BOLD);
-            nm.setTextSize(11f);
-            TextView sub = makeInfo(activity, it.category + "  •  " + (selling ? ("+" + totalPrice) : totalPrice) + "c",
-                    selling ? COL_GOLD_BRIGHT : COL_MUTED);
-            sub.setTextSize(9.5f);
-            meta.addView(nm);
-            meta.addView(sub);
-            row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            Button act = makeSmallBtn(activity, selling ? ("Sell +" + totalPrice + "c") : ("Buy " + totalPrice + "c"),
-                    st.busy ? COL_BORDER : (selling ? COL_GOLD : COL_EMERALD), new View.OnClickListener() {
-                @Override public void onClick(View v) {
-                    if (st.busy) return;
-                    st.busy = true;
+        } else {
+            List<FreedomEconomyClient.CatalogItem> source = FreedomEconomyClient.getCachedCatalog();
+            if (source.isEmpty()) {
+                long now = System.currentTimeMillis();
+                if (!st.catalogFetchFailed && (now - st.lastCatalogAutoFetchMs) >= 15_000L) {
+                    st.lastCatalogAutoFetchMs = now;
+                    container.addView(makeInfo(activity, "Syncing Smart Shop...", COL_MUTED));
                     exec.execute(new Runnable() {
                         @Override public void run() {
-                            final FreedomEconomyClient.ApiResult res = selling
-                                    ? FreedomEconomyClient.sellItem(activity, username, it.id, packCount)
-                                    : FreedomEconomyClient.buyItem(activity, username, it.id, packCount);
-                            if (res.balance >= 0L) st.economyBalance = res.balance;
+                            List<FreedomEconomyClient.CatalogItem> loaded = FreedomEconomyClient.fetchCatalog(activity, false);
+                            st.catalogFetchFailed = (loaded == null || loaded.isEmpty());
                             ui.post(new Runnable() {
                                 @Override public void run() {
-                                    st.busy = false;
-                                    if (activity.isFinishing() || activity.isDestroyed()) return;
-                                    Toast.makeText(activity, res.message, Toast.LENGTH_SHORT).show();
-                                    renderShopTab(activity, container, username, st, exec, ui, host);
+                                    if (!activity.isFinishing() && !activity.isDestroyed()) host.onRefreshActiveTab();
                                 }
                             });
                         }
                     });
+                } else {
+                    container.addView(makeInfo(activity, "Shop catalog offline right now. Check connection and retry.", COL_MUTED));
+                    container.addView(makePillBtn(activity, "↻ Retry Shop Sync", COL_CYAN, new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            st.catalogFetchFailed = false;
+                            st.lastCatalogAutoFetchMs = 0L;
+                            refreshEconomyDataAsync(activity, username, st, exec, ui, host, true);
+                        }
+                    }), fullLp(activity, 4));
                 }
-            });
-            row.addView(act);
-            container.addView(row);
+                return;
+            }
+            for (FreedomEconomyClient.CatalogItem it : source) {
+                if (!catList.contains(it.category)) catList.add(it.category);
+                allCards.add(new ShopCard(false, it.id, "", it.itemKey, it.name, it.category,
+                        it.unitBuy, it.unitSell, 64));
+            }
+        }
+
+        HorizontalScrollView catScroll = new HorizontalScrollView(activity);
+        catScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout catRow = new LinearLayout(activity);
+        catRow.setOrientation(LinearLayout.HORIZONTAL);
+        for (final String cat : catList) {
+            boolean sel = cat.equalsIgnoreCase(st.shopCategory);
+            catRow.addView(makeSmallBtn(activity, cat, sel ? COL_GOLD : COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) { st.shopCategory = cat; rerender.run(); }
+            }));
+        }
+        catScroll.addView(catRow);
+        container.addView(catScroll, fullLp(activity, 4));
+
+        String qLow = st.shopSearch.toLowerCase(Locale.ROOT);
+        List<ShopCard> filtered = new ArrayList<>();
+        for (ShopCard c : allCards) {
+            if (!"All".equalsIgnoreCase(st.shopCategory) && !c.category.equalsIgnoreCase(st.shopCategory)) continue;
+            if (!qLow.isEmpty() && !c.name.toLowerCase(Locale.ROOT).contains(qLow)
+                    && !c.itemKey.toLowerCase(Locale.ROOT).contains(qLow)) continue;
+            filtered.add(c);
+        }
+        final boolean asc = st.shopSortAsc;
+        Collections.sort(filtered, new Comparator<ShopCard>() {
+            @Override public int compare(ShopCard a, ShopCard b) {
+                int cmp = Double.compare(a.unitBuy > 0 ? a.unitBuy : a.unitSell, b.unitBuy > 0 ? b.unitBuy : b.unitSell);
+                return asc ? cmp : -cmp;
+            }
+        });
+
+        container.addView(makeSection(activity, filtered.size() + " ITEMS • TAP ANY CARD FOR 1x / 16x / 32x / 64x / MAX"));
+        int limit = Math.min(filtered.size(), 90);
+        // Clean 2-column responsive Card Grid (per-unit 1x Buy/Sell)
+        for (int i = 0; i < limit; i += 2) {
+            LinearLayout gridRow = new LinearLayout(activity);
+            gridRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < 2; col++) {
+                int idx = i + col;
+                if (idx >= limit) {
+                    gridRow.addView(new View(activity), weightLp(activity, 1f));
+                    continue;
+                }
+                final ShopCard card = filtered.get(idx);
+                LinearLayout tile = new LinearLayout(activity);
+                tile.setOrientation(LinearLayout.VERTICAL);
+                tile.setPadding(dp(activity, 8), dp(activity, 7), dp(activity, 8), dp(activity, 7));
+                GradientDrawable tg = new GradientDrawable();
+                tg.setColor(COL_CARD);
+                tg.setCornerRadius(dp(activity, 10));
+                tg.setStroke(dp(activity, 1), COL_BORDER);
+                tile.setBackground(tg);
+
+                LinearLayout head = new LinearLayout(activity);
+                head.setOrientation(LinearLayout.HORIZONTAL);
+                head.setGravity(Gravity.CENTER_VERTICAL);
+                TextView badge = makeCategoryBadge(activity, card.category);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(activity, 24), dp(activity, 24));
+                blp.rightMargin = dp(activity, 6);
+                head.addView(badge, blp);
+                TextView nm = makeInfo(activity, card.name, COL_TEXT);
+                nm.setTypeface(Typeface.DEFAULT_BOLD);
+                nm.setTextSize(10.8f);
+                nm.setSingleLine(true);
+                head.addView(nm, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                tile.addView(head);
+
+                String buyStr = card.unitBuy > 0 ? ("B " + fmtShopMoney(card.unitBuy, sym)) : "Sell Only";
+                String sellStr = card.unitSell > 0 ? ("S " + fmtShopMoney(card.unitSell, sym)) : "Buy Only";
+                TextView price = makeInfo(activity, buyStr + "  |  " + sellStr + "  (1x)", COL_GOLD_BRIGHT);
+                price.setTextSize(9.5f);
+                price.setPadding(0, dp(activity, 4), 0, 0);
+                tile.addView(price);
+
+                tile.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showSmartQtySheet(activity, card, session, username, st, exec, ui, host, rerender);
+                    }
+                });
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                tlp.setMargins(col == 0 ? 0 : dp(activity, 4), dp(activity, 3), col == 0 ? dp(activity, 4) : 0, dp(activity, 3));
+                gridRow.addView(tile, tlp);
+            }
+            container.addView(gridRow);
         }
         if (filtered.isEmpty()) {
             container.addView(makeInfo(activity, "No matching items found.", COL_MUTED));
-        } else if (filtered.size() > limit) {
-            container.addView(makeInfo(activity, "Showing top " + limit + " of " + filtered.size() + " — filter by category or search.", COL_MUTED));
         }
     }
 

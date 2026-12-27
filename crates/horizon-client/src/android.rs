@@ -298,6 +298,48 @@ pub extern "system" fn freedom_native_get_inventory_json<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetSelectedHotbarSlot")]
+pub extern "system" fn freedom_native_get_selected_hotbar_slot(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+) -> jni::sys::jint {
+    horizon_client::freedom_bridge::selected_hotbar_slot() as jni::sys::jint
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetActiveServerJson")]
+pub extern "system" fn freedom_native_get_active_server_json<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_bridge::active_server_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativePollBridgeMessages")]
+pub extern "system" fn freedom_native_poll_bridge_messages<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::freedom_bridge::take_bridge_messages_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSendBridgeJson")]
+pub extern "system" fn freedom_native_send_bridge_json(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    json: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&json) {
+        let rust_s: String = s.into();
+        horizon_client::freedom_bridge::queue_bridge_send_json(&rust_s);
+    }
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSyncPlayerBadges")]
 pub extern "system" fn freedom_native_sync_player_badges(
     mut env: jni::JNIEnv<'_>,

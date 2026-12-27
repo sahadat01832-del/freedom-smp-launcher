@@ -37,6 +37,11 @@ pub const PKT_SHOP_SYNC_V2_RES: u8 = 0x65; // S -> C: [i64 balance][u8 page][u8 
 pub const PKT_SHOP_SELL_REQ: u8 = 0x66;    // C -> S: [u32 req_id][u16 item_id_num] — never price/qty/item string
 pub const PKT_SHOP_SELL_RES: u8 = 0x67;    // S -> C: [u32 req_id][u8 ok][i64 new_balance][u8 msg_len][message]
 
+// --- Cross-server isolated external room packets (v2.5.0, additive only) ---
+pub const PKT_EXT_JOIN: u8 = 0x70;         // C -> S: [u8 room_len][room_id][u8 name_len][name][u8 dim][f32 x][f32 y][f32 z]
+pub const PKT_EXT_OK: u8 = 0x71;           // S -> C: [32B token][u8 room_len][room_id][u8 name_len][name]
+pub const PKT_EXT_POS: u8 = 0x72;          // C -> S: [u8 dim][f32 x][f32 y][f32 z] (ignored for freedom_smp)
+
 pub const FLAG_MEGAPHONE: u8 = 1 << 0;
 pub const FLAG_TEAM: u8 = 1 << 1;
 

@@ -809,6 +809,11 @@ fn receive_play(
             }
             play::Clientbound::Disconnect(d) => return Ok(Reason::tag(&d.reason, lang)),
             play::Clientbound::CustomPayload(p)
+                if p.channel == crate::freedom_bridge::BRIDGE_CHANNEL =>
+            {
+                crate::freedom_bridge::push_bridge_frame(&p.data);
+            }
+            play::Clientbound::CustomPayload(p)
                 if p.channel == "minecraft:brand" || p.channel == "freedomsmp:voice_auth" =>
             {
                 receive_brand(&p, send);

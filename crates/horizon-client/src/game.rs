@@ -22820,6 +22820,7 @@ impl Game<'_> {
                 ));
             }
         }
+        horizon_client::freedom_bridge::set_selected_hotbar_slot(self.selected as u32);
         horizon_client::freedom_bridge::set_inventory_json(format!("[{}]", items.join(",")));
     }
 }
