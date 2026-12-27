@@ -4767,6 +4767,18 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             &self.lightmap_sampler,
             &emission_stats.view,
         );
+        if let Some(native) = &mut self.native
+            && let Some(mat) = &mut native.material
+        {
+            mat.rebuild_globals_group(
+                &self.device,
+                &self.globals,
+                &sprite_views,
+                &self.sprite_sampler,
+                &self.lightmap_view,
+                &self.lightmap_sampler,
+            );
+        }
         let forcefield_size = forcefield.1;
         let (forcefield_mips, forcefield_levels) = prepared.forcefield;
         let forcefield_texture = self.device.create_texture_with_data(
@@ -6092,8 +6104,19 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             self.native = None;
             return Ok(Vec::new());
         };
+        let sprite_views = sprite_views(
+            &self.sprite_textures,
+            &self.sprite_unused,
+            Some(self.mipmaps + 1),
+        );
         let terrain = native_material::TerrainShape {
             globals: &self.terrain_layout,
+            globals_buffer: &self.globals,
+            mirror_globals_buffer: &self.mirror_globals,
+            sprite_views: &sprite_views,
+            sprite_sampler: &self.sprite_sampler,
+            lightmap_view: &self.lightmap_view,
+            lightmap_sampler: &self.lightmap_sampler,
             flat: self.flat.as_ref().map(|f| &f.draw_layout),
             sprites: self.terrain_sprites,
             format: self.config.format.remove_srgb_suffix(),
@@ -6297,6 +6320,18 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             &self.lightmap_sampler,
             &self.emission_stats.view,
         );
+        if let Some(native) = &mut self.native
+            && let Some(mat) = &mut native.material
+        {
+            mat.rebuild_globals_group(
+                &self.device,
+                &self.globals,
+                &views,
+                &self.sprite_sampler,
+                &self.lightmap_view,
+                &self.lightmap_sampler,
+            );
+        }
     }
     /// The Mipmap Levels option: block textures sample at most `levels`
     /// reduced copies (0: none).
@@ -8236,8 +8271,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 timestamp_writes: native.timing.as_mut().and_then(|t| t.writes(&sky.label)),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.group, &[]);
-            sky.draw(&mut pass, &native.frame);
+            sky.draw(&mut pass, &native.frame, false);
         }
         // Unbind any prior frame's `mirror.color` before opening the `Water mirror` pass
         // (zero-allocation swap to cached `blank_group`) so `sky.draw()` can never alias
@@ -8338,7 +8372,10 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                         .as_ref()
                         .and_then(|n| Some((n.sky.as_ref()?, &n.frame)))
                     {
-                        Some((sky, native)) => sky.draw(&mut pass, native),
+                        Some((sky, native)) => {
+                            sky.draw(&mut pass, native, true);
+                            pass.set_bind_group(0, &self.mirror_group, &[]);
+                        }
                         None => {
                             pass.set_pipeline(&self.sky);
                             pass.draw(0..3, 0..1);
@@ -8452,7 +8489,10 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                         .as_ref()
                         .and_then(|n| Some((n.sky.as_ref()?, &n.frame)))
                     {
-                        Some((sky, native)) => sky.draw(&mut pass, native),
+                        Some((sky, native)) => {
+                            sky.draw(&mut pass, native, false);
+                            pass.set_bind_group(0, &self.group, &[]);
+                        }
                         None => {
                             pass.set_pipeline(&self.sky);
                             pass.draw(0..3, 0..1);
@@ -8505,6 +8545,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 Some(flat) => {
+                    if let Some((m, _)) = material {
+                        pass.set_bind_group(0, &m.globals_group, &[]);
+                    }
                     pass.set_pipeline(pack_flat.map_or(&flat.solid, |p| &p.0));
                     let vertices = |p| self.arena.buffer(p);
                     match cull {
@@ -8522,7 +8565,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                                 world_depth,
                                 keep_depth,
                             );
-                            pass.set_bind_group(0, &self.group, &[]);
+                            if let Some((m, _)) = material {
+                                pass.set_bind_group(0, &m.globals_group, &[]);
+                            } else {
+                                pass.set_bind_group(0, &self.group, &[]);
+                            }
                             pack_frame(&mut pass);
                             pass.set_pipeline(pack_flat.map_or(&flat.solid, |p| &p.0));
                             flat.draw_phase2(&mut pass, vertices);
@@ -8533,6 +8580,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 None => {
+                    if let Some((m, _)) = material {
+                        pass.set_bind_group(0, &m.globals_group, &[]);
+                    }
                     pass.set_pipeline(solid_pipeline);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.set_vertex_buffer(1, self.instances.slice(..));
@@ -8564,7 +8614,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                                 world_depth,
                                 keep_depth,
                             );
-                            pass.set_bind_group(0, &self.group, &[]);
+                            if let Some((m, _)) = material {
+                                pass.set_bind_group(0, &m.globals_group, &[]);
+                            } else {
+                                pass.set_bind_group(0, &self.group, &[]);
+                            }
                             pack_frame(&mut pass);
                             pass.set_pipeline(solid_pipeline);
                             pass.set_index_buffer(
@@ -8595,6 +8649,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                                 self.draw_sections(&mut pass, &self.indirect, 0, 0, solid_draws);
                             }
                         }
+                    }
+                    if material.is_some() {
+                        pass.set_bind_group(0, &self.group, &[]);
                     }
                 }
             }
@@ -8947,6 +9004,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     }
                 }
                 Some(flat) => {
+                    if let Some((m, _)) = material {
+                        pass.set_bind_group(0, &m.globals_group, &[]);
+                    }
                     pass.set_pipeline(pack_flat.map_or(&flat.translucent, |p| &p.1));
                     flat.draw(&mut pass, flat.translucent_calls(), |p| {
                         self.arena.buffer(p)
@@ -8955,6 +9015,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 None => {
+                    if let Some((m, _)) = material {
+                        pass.set_bind_group(0, &m.globals_group, &[]);
+                    }
                     pass.set_pipeline(translucent_pipeline);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.set_vertex_buffer(1, self.instances.slice(..));
@@ -8965,6 +9028,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                         solid_draws,
                         translucent_draws,
                     );
+                    if material.is_some() {
+                        pass.set_bind_group(0, &self.group, &[]);
+                    }
                 }
             }
             // LevelRenderer.executeTranslucentAfterTerrain: vanilla's

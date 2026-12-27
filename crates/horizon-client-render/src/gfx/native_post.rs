@@ -126,8 +126,10 @@ pub struct NativeFrame {
     /// with it; 1×1 while the world draws straight to the window.
     pub opaque_color: wgpu::Texture,
     /// The resource packs' LabPBR maps (bindings 12 and 13: normals, specular), a blank 1x1
-    /// without them.
+    /// without them. `has_pbr` tracks whether bindings 12 & 13 are exposed in `layout`
+    /// (omitted when no LabPBR pack is loaded to save 2 fragment sampled-texture slots on GLES).
     pbr: [wgpu::TextureView; 2],
+    pub has_pbr: bool,
     /// The material stage's `reflection` (binding 1): this frame's water mirror, else
     /// `blank`; and its sampler (binding 2).
     reflection: wgpu::TextureView,
@@ -237,6 +239,7 @@ impl NativeFrame {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let has_pbr = pbr.is_some();
         let mut entries = vec![
             frame_entry(wgpu::ShaderStages::VERTEX_FRAGMENT),
             texture_entry(1, wgpu::TextureSampleType::Float { filterable: true }),
@@ -247,9 +250,11 @@ impl NativeFrame {
             texture_entry(7, wgpu::TextureSampleType::Depth),
             texture_entry(8, wgpu::TextureSampleType::Float { filterable: true }),
             texture_entry(11, wgpu::TextureSampleType::Float { filterable: false }),
-            pbr_entry(12),
-            pbr_entry(13),
         ];
+        if has_pbr {
+            entries.push(pbr_entry(12));
+            entries.push(pbr_entry(13));
+        }
         let block_light_entries = [
             wgpu::BindGroupLayoutEntry {
                 binding: 9,
@@ -332,6 +337,7 @@ impl NativeFrame {
             &textures,
             &block_light,
             &pbr,
+            has_pbr,
         );
         let group = blank_group.clone();
         let reflection_group = blank_group.clone();
@@ -339,6 +345,7 @@ impl NativeFrame {
             textures,
             block_light,
             pbr,
+            has_pbr,
             buffer,
             layout,
             group,
@@ -385,6 +392,7 @@ impl NativeFrame {
         textures: &[(wgpu::TextureView, wgpu::Sampler)],
         block_light: &super::block_light::BlockLight,
         pbr: &[wgpu::TextureView; 2],
+        has_pbr: bool,
     ) -> wgpu::BindGroup {
         let opaque_depth = opaque_depth.create_view(&Default::default());
         let opaque_color = opaque_color.create_view(&Default::default());
@@ -425,15 +433,17 @@ impl NativeFrame {
                 binding: 11,
                 resource: wgpu::BindingResource::TextureView(&opaque_color),
             },
-            wgpu::BindGroupEntry {
+        ];
+        if has_pbr {
+            entries.push(wgpu::BindGroupEntry {
                 binding: 12,
                 resource: wgpu::BindingResource::TextureView(&pbr[0]),
-            },
-            wgpu::BindGroupEntry {
+            });
+            entries.push(wgpu::BindGroupEntry {
                 binding: 13,
                 resource: wgpu::BindingResource::TextureView(&pbr[1]),
-            },
-        ];
+            });
+        }
         entries.extend([
             wgpu::BindGroupEntry {
                 binding: 9,
@@ -506,6 +516,7 @@ impl NativeFrame {
                         &self.textures,
                         &self.block_light,
                         &self.pbr,
+                        self.has_pbr,
                     );
                 }
                 if !self.reflection_active {
@@ -547,6 +558,7 @@ impl NativeFrame {
             &self.textures,
             &self.block_light,
             &self.pbr,
+            self.has_pbr,
         );
         if self.reflection != self.blank {
             self.reflection_group = Self::group(
@@ -559,6 +571,7 @@ impl NativeFrame {
                 &self.textures,
                 &self.block_light,
                 &self.pbr,
+                self.has_pbr,
             );
         } else {
             self.reflection_group = self.blank_group.clone();

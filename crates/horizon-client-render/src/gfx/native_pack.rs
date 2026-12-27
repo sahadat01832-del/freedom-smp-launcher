@@ -94,7 +94,7 @@ impl NativePack {
         constants: &[(String, f64)],
         lights: super::block_light::LightTable,
     ) -> Result<(Self, Vec<String>), String> {
-        let (globals, format) = (terrain.globals, terrain.format);
+        let format = terrain.format;
         let textures = super::native_post::pack_textures(device, queue, &report);
         let settings = resolve_shadow_settings(&report, constants)
             .map(|s| super::native_shadow::fitted(device, &s));
@@ -151,7 +151,17 @@ impl NativePack {
         let sky = others
             .iter()
             .find(|s| s.kind == StageKind::Sky)
-            .map(|stage| NativeSky::new(device, globals, &frame, stage, constants, format))
+            .map(|stage| {
+                NativeSky::new(
+                    device,
+                    terrain.globals_buffer,
+                    terrain.mirror_globals_buffer,
+                    &frame,
+                    stage,
+                    constants,
+                    format,
+                )
+            })
             .transpose()?;
         let vertex_stage = others.iter().find(|s| s.kind == StageKind::Vertex);
         let material = others

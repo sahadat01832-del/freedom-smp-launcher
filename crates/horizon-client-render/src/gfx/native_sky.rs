@@ -23,6 +23,10 @@ const PACK_ENTRY: &str = "
 
 pub struct NativeSky {
     pipeline: wgpu::RenderPipeline,
+    /// Uniform-only (`@binding(0)`) group 0 so the sky pass binds 0 terrain textures
+    /// and stays well under OpenGL ES's 16-texture fragment limit (fixes PowerVR GE8320).
+    globals_group: wgpu::BindGroup,
+    mirror_globals_group: wgpu::BindGroup,
     pub label: String,
 }
 
@@ -113,18 +117,52 @@ fn build(
     Ok((module, layout))
 }
 
+fn sky_globals_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Native shader pack sky globals"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn sky_globals_group(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: buffer.as_entire_binding(),
+        }],
+    })
+}
+
 impl NativeSky {
     /// The pipeline of the pack's sky `stage` with the option values `constants`, drawing
-    /// onto the world's target of `format`; `globals` is the terrain's group 0.
+    /// onto the world's target of `format`; group 0 binds only the `Globals` uniform buffer.
     pub fn new(
         device: &wgpu::Device,
-        globals: &wgpu::BindGroupLayout,
+        globals_buffer: &wgpu::Buffer,
+        mirror_globals_buffer: &wgpu::Buffer,
         frame: &NativeFrame,
         stage: &CheckedStage,
         constants: &[(String, f64)],
         format: wgpu::TextureFormat,
     ) -> Result<Self, String> {
-        let (module, layout) = build(device, globals, frame, stage)?;
+        let globals_layout = sky_globals_layout(device);
+        let (module, layout) = build(device, &globals_layout, frame, stage)?;
         let present = present_constants(&module, constants);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -142,14 +180,37 @@ impl NativeSky {
         if let Some(e) = pollster::block_on(scope.pop()) {
             return Err(format!("{}: {e}", stage.file));
         }
+        let globals_group = sky_globals_group(
+            device,
+            "Native shader pack sky globals",
+            &globals_layout,
+            globals_buffer,
+        );
+        let mirror_globals_group = sky_globals_group(
+            device,
+            "Native shader pack sky mirror globals",
+            &globals_layout,
+            mirror_globals_buffer,
+        );
         Ok(Self {
             pipeline,
+            globals_group,
+            mirror_globals_group,
             label: stage.label.clone(),
         })
     }
 
-    /// Draws the sky in a pass whose group 0 is the terrain's.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &NativeFrame) {
+    /// Draws the sky using its uniform-only group 0 (`mirror` selects the mirrored camera globals).
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &NativeFrame, mirror: bool) {
+        pass.set_bind_group(
+            0,
+            if mirror {
+                &self.mirror_globals_group
+            } else {
+                &self.globals_group
+            },
+            &[],
+        );
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(GROUP, &frame.group, &[]);
         pass.draw(0..3, 0..1);
@@ -196,6 +257,10 @@ mod tests {
         let own = "override gain: f32;\nconst PI: f32 = 3.0;\nfn view_ray() -> f32 { return PI; }\n\
             fn sky(input: SkyInput) -> vec4<f32> { return input.color * gain * view_ray(); }\n";
         let text = shader_source(&stage(own).source);
+        assert!(
+            !text.contains("@group(0) @binding(1)"),
+            "sky stage must not bind terrain textures in group 0"
+        );
         let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| {
             panic!("{}", e.emit_to_string(&text));
         });
@@ -261,8 +326,16 @@ mod tests {
 
         let gain = [("gain".to_owned(), 1.0)];
         let draw = |stage: &CheckedStage, vanilla: bool| -> Vec<u8> {
-            let sky =
-                NativeSky::new(&device, &globals_layout, &frame, stage, &gain, format).unwrap();
+            let sky = NativeSky::new(
+                &device,
+                &globals_buffer,
+                &globals_buffer,
+                &frame,
+                stage,
+                &gain,
+                format,
+            )
+            .unwrap();
             let pipeline = if vanilla {
                 let (module, layout) = build(&device, &globals_layout, &frame, stage).unwrap();
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

@@ -84,25 +84,10 @@ fn horizon_material_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color
     return horizon_material_vertex(position, horizon_terrain_terrain_uv(uv, origin.w, color), layer,
         color, light, origin.xyz);
 }
-// The prelude's `block_normal_map` and `block_specular_map`: the resource packs' LabPBR maps
-// in the pack's frame group (3), one array each, a blank 1x1 without them.
-@group(3) @binding(12) var horizon_pbr_normals: texture_2d_array<f32>;
-@group(3) @binding(13) var horizon_pbr_specular: texture_2d_array<f32>;
-fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
-    let s = horizon_terrain_sprite_sampler;
-    let idx = layer & 0x7fffu;
-    let l = i32(idx % horizon_terrain_SPRITE_SPLIT);
-    switch idx / horizon_terrain_SPRITE_SPLIT {
-        case 0u: { return textureSampleLevel(horizon_terrain_sprites, s, uv, l, lod); }
-        case 1u: { return textureSampleLevel(horizon_terrain_sprites_1, s, uv, l, lod); }
-        case 2u: { return textureSampleLevel(horizon_terrain_sprites_2, s, uv, l, lod); }
-        case 3u: { return textureSampleLevel(horizon_terrain_sprites_3, s, uv, l, lod); }
-        case 4u: { return textureSampleLevel(horizon_terrain_sprites_4, s, uv, l, lod); }
-        case 5u: { return textureSampleLevel(horizon_terrain_sprites_5, s, uv, l, lod); }
-        case 6u: { return textureSampleLevel(horizon_terrain_sprites_6, s, uv, l, lod); }
-        default: { return textureSampleLevel(horizon_terrain_sprites_7, s, uv, l, lod); }
-    }
-}
+// The prelude's `block_normal_map` and `block_specular_map`: bound only when LabPBR maps exist
+// so GLES devices (16 fragment sampled-texture limit) keep 2 spare slots.
+__HORIZON_PBR_HELPERS__
+__HORIZON_BLOCK_SPRITE__
 fn horizon_block_sprite_size() -> vec2<f32> {
     return vec2<f32>(textureDimensions(horizon_terrain_sprites).xy);
 }
@@ -112,25 +97,6 @@ fn horizon_block_sample(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
 }
 fn horizon_block_size() -> vec2<f32> {
     return horizon_block_sprite_size();
-}
-fn horizon_block_pbr_present() -> bool {
-    return textureDimensions(horizon_pbr_normals).x > 1u;
-}
-fn horizon_block_pbr_size() -> vec2<f32> {
-    return vec2<f32>(textureDimensions(horizon_pbr_normals).xy);
-}
-fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {
-    if !horizon_block_pbr_present() || layer >= textureNumLayers(horizon_pbr_normals) {
-        return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);
-    }
-    let s = horizon_terrain_sprite_sampler;
-    let scale = f32(textureDimensions(horizon_terrain_sprites).x)
-        / f32(max(textureDimensions(horizon_pbr_normals).x, 1u));
-    let l = max(lod - log2(max(scale, 1e-4)), 0.0);
-    if map == 0u {
-        return textureSampleLevel(horizon_pbr_normals, s, uv, i32(layer), l);
-    }
-    return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);
 }
 fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32> {
     let albedo = horizon_terrain_sprite(in.uv, in.layer & 0x7fffu);
@@ -166,6 +132,14 @@ fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32
 pub struct TerrainShape<'a> {
     /// The terrain's group 0.
     pub globals: &'a wgpu::BindGroupLayout,
+    /// Buffers & views for the sky's uniform-only group 0 and the material's compact group 0
+    /// (keeps fragment sampled textures within OpenGL ES's 16-texture limit).
+    pub globals_buffer: &'a wgpu::Buffer,
+    pub mirror_globals_buffer: &'a wgpu::Buffer,
+    pub sprite_views: &'a [wgpu::TextureView],
+    pub sprite_sampler: &'a wgpu::Sampler,
+    pub lightmap_view: &'a wgpu::TextureView,
+    pub lightmap_sampler: &'a wgpu::Sampler,
     /// The flat draws' group 1, where they run (`flat.rs`).
     pub flat: Option<&'a wgpu::BindGroupLayout>,
     /// terrain.wgsl's `SPRITE_ARRAYS` and `SPRITE_SPLIT`.
@@ -193,15 +167,219 @@ pub struct NativeMaterial {
     pub solid: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
     pub flat: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    pub globals_group: wgpu::BindGroup,
+    globals_layout: wgpu::BindGroupLayout,
+    sprite_arrays: usize,
+}
+
+fn compact_terrain_layout(device: &wgpu::Device, sprite_arrays: usize) -> wgpu::BindGroupLayout {
+    let vf = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let sprite_array = wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D2Array,
+        multisampled: false,
+    };
+    let mut entries = vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: vf,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: vf,
+            ty: sprite_array,
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: vf,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: vf,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: vf,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+    for k in 1..sprite_arrays.clamp(1, 8) {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 4 + k as u32,
+            visibility: vf,
+            ty: sprite_array,
+            count: None,
+        });
+    }
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Native shader pack terrain globals"),
+        entries: &entries,
+    })
+}
+
+fn compact_terrain_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    sprites: &[wgpu::TextureView],
+    sprite_sampler: &wgpu::Sampler,
+    lightmap: &wgpu::TextureView,
+    lightmap_sampler: &wgpu::Sampler,
+    sprite_arrays: usize,
+) -> wgpu::BindGroup {
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: globals.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::TextureView(&sprites[0]),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::Sampler(sprite_sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(lightmap),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: wgpu::BindingResource::Sampler(lightmap_sampler),
+        },
+    ];
+    for k in 1..sprite_arrays.clamp(1, 8) {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4 + k as u32,
+            resource: wgpu::BindingResource::TextureView(&sprites[k]),
+        });
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Native shader pack terrain globals"),
+        layout,
+        entries: &entries,
+    })
+}
+
+fn pbr_helpers_wgsl(has_pbr: bool) -> &'static str {
+    if has_pbr {
+        "@group(3) @binding(12) var horizon_pbr_normals: texture_2d_array<f32>;\n\
+@group(3) @binding(13) var horizon_pbr_specular: texture_2d_array<f32>;\n\
+fn horizon_block_pbr_present() -> bool {\n\
+    return textureDimensions(horizon_pbr_normals).x > 1u;\n\
+}\n\
+fn horizon_block_pbr_size() -> vec2<f32> {\n\
+    return vec2<f32>(textureDimensions(horizon_pbr_normals).xy);\n\
+}\n\
+fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {\n\
+    if !horizon_block_pbr_present() || layer >= textureNumLayers(horizon_pbr_normals) {\n\
+        return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);\n\
+    }\n\
+    let s = horizon_terrain_sprite_sampler;\n\
+    let scale = f32(textureDimensions(horizon_terrain_sprites).x)\n\
+        / f32(max(textureDimensions(horizon_pbr_normals).x, 1u));\n\
+    let l = max(lod - log2(max(scale, 1e-4)), 0.0);\n\
+    if map == 0u {\n\
+        return textureSampleLevel(horizon_pbr_normals, s, uv, i32(layer), l);\n\
+    }\n\
+    return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);\n\
+}"
+    } else {
+        "fn horizon_block_pbr_present() -> bool { return false; }\n\
+fn horizon_block_pbr_size() -> vec2<f32> { return vec2<f32>(1.0); }\n\
+fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {\n\
+    return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);\n\
+}"
+    }
+}
+
+fn block_sprite_wgsl(sprite_arrays: usize) -> String {
+    let arrays = sprite_arrays.clamp(1, 8);
+    if arrays == 1 {
+        return "fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {\n\
+    let idx = layer & 0x7fffu;\n\
+    let l = i32(idx % horizon_terrain_SPRITE_SPLIT);\n\
+    return textureSampleLevel(horizon_terrain_sprites, horizon_terrain_sprite_sampler, uv, l, lod);\n\
+}".to_owned();
+    }
+    let mut s = "fn horizon_block_sprite(uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {\n\
+    let s = horizon_terrain_sprite_sampler;\n\
+    let idx = layer & 0x7fffu;\n\
+    let l = i32(idx % horizon_terrain_SPRITE_SPLIT);\n\
+    switch idx / horizon_terrain_SPRITE_SPLIT {\n\
+        case 0u: { return textureSampleLevel(horizon_terrain_sprites, s, uv, l, lod); }\n".to_owned();
+    for k in 1..arrays - 1 {
+        s += &format!(
+            "        case {k}u: {{ return textureSampleLevel(horizon_terrain_sprites_{k}, s, uv, l, lod); }}\n"
+        );
+    }
+    let last = arrays - 1;
+    s += &format!(
+        "        default: {{ return textureSampleLevel(horizon_terrain_sprites_{last}, s, uv, l, lod); }}\n    }}\n}}"
+    );
+    s
 }
 
 /// terrain.wgsl's terrain section (its globals, bindings, sampling, lighting and fog), with
-/// every name it declares prefixed.
-fn vanilla_terrain() -> String {
-    prefixed(
+/// every name it declares prefixed, unused extra `sprites_k` arrays removed, and unused
+/// `emission_thresholds` stripped so GLES stays within 16 fragment sampled textures.
+fn vanilla_terrain(sprite_arrays: usize) -> String {
+    let arrays = sprite_arrays.clamp(1, 8);
+    let raw = prefixed(
         section(TERRAIN, "struct Globals {", "// Sky (SkyRenderer)"),
         PREFIX,
-    )
+    );
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("@group(0) @binding(12) var horizon_terrain_emission_thresholds:") {
+            continue;
+        }
+        if trimmed.contains("textureLoad(horizon_terrain_emission_thresholds,") {
+            out += "        let t = vec4<f32>(0.0);\n";
+            continue;
+        }
+        let mut drop_decl = false;
+        for k in arrays..8 {
+            let needle = format!(
+                "@group(0) @binding({}) var {PREFIX}sprites_{k}:",
+                4 + k
+            );
+            if trimmed.starts_with(&needle) {
+                drop_decl = true;
+                break;
+            }
+        }
+        if drop_decl {
+            continue;
+        }
+        let mut patched = line.to_owned();
+        for k in arrays..8 {
+            let from = format!("{PREFIX}sprites_{k}");
+            if patched.contains(&from) {
+                patched = patched.replace(&from, &format!("{PREFIX}sprites"));
+            }
+        }
+        out += &patched;
+    }
+    out
 }
 
 /// The function `name(layer)`, the value of each sprite layer in `table` and 0 for the rest:
@@ -299,15 +477,22 @@ fn vertex_shim(material_source: &str, vertex_stage: Option<&CheckedStage>) -> St
 }
 
 fn shader_source(
-    source: &str, vertex: Option<&CheckedStage>, tags: &[(u32, u32)],
+    source: &str,
+    vertex: Option<&CheckedStage>,
+    tags: &[(u32, u32)],
     materials: &[(u32, u32)],
     fog: bool,
+    sprite_arrays: usize,
+    has_pbr: bool,
 ) -> String {
-    let entries = ENTRIES.replace("__HORIZON_MATERIAL_FOG__", if fog { "true" } else { "false" });
+    let entries = ENTRIES
+        .replace("__HORIZON_MATERIAL_FOG__", if fog { "true" } else { "false" })
+        .replace("__HORIZON_PBR_HELPERS__", pbr_helpers_wgsl(has_pbr))
+        .replace("__HORIZON_BLOCK_SPRITE__", &block_sprite_wgsl(sprite_arrays));
     format!(
         "{source}\n{}\n// Horizon's terrain (terrain.wgsl)\n{}{}{}{entries}",
         vertex_shim(source, vertex),
-        vanilla_terrain(),
+        vanilla_terrain(sprite_arrays),
         layer_table("horizon_sprite_tags", tags),
         layer_table("horizon_sprite_material", materials)
     )
@@ -315,11 +500,23 @@ fn shader_source(
 
 /// The material's naga module, its errors in the stage's file.
 fn module(
-    stage: &CheckedStage, vertex: Option<&CheckedStage>, tags: &[(u32, u32)],
+    stage: &CheckedStage,
+    vertex: Option<&CheckedStage>,
+    tags: &[(u32, u32)],
     materials: &[(u32, u32)],
     fog: bool,
+    sprite_arrays: usize,
+    has_pbr: bool,
 ) -> Result<naga::Module, String> {
-    let text = shader_source(&stage.source, vertex, tags, materials, fog);
+    let text = shader_source(
+        &stage.source,
+        vertex,
+        tags,
+        materials,
+        fog,
+        sprite_arrays,
+        has_pbr,
+    );
     naga::front::wgsl::parse_str(&text)
         .map_err(|e| format!("{}: {}", stage.file, e.emit_to_string(&text)))
 }
@@ -335,7 +532,27 @@ impl NativeMaterial {
         constants: &[(String, f64)],
         fog: bool,
     ) -> Result<Self, String> {
-        let module = module(stage, vertex_stage, shape.sprite_tags, shape.sprite_materials, fog)?;
+        let sprite_arrays = (shape.sprites[0].round() as usize).clamp(1, 8);
+        let module = module(
+            stage,
+            vertex_stage,
+            shape.sprite_tags,
+            shape.sprite_materials,
+            fog,
+            sprite_arrays,
+            frame.has_pbr,
+        )?;
+        let globals_layout = compact_terrain_layout(device, sprite_arrays);
+        let globals_group = compact_terrain_group(
+            device,
+            &globals_layout,
+            shape.globals_buffer,
+            shape.sprite_views,
+            shape.sprite_sampler,
+            shape.lightmap_view,
+            shape.lightmap_sampler,
+            sprite_arrays,
+        );
         let mut constants = present_constants(&module, constants);
         let sprite_names = [
             "horizon_terrain_SPRITE_ARRAYS",
@@ -350,7 +567,7 @@ impl NativeMaterial {
         let layout = |flat: Option<&wgpu::BindGroupLayout>| {
             let mut groups: [Option<&wgpu::BindGroupLayout>; GROUP as usize + 1] =
                 Default::default();
-            groups[0] = Some(shape.globals);
+            groups[0] = Some(&globals_layout);
             groups[1] = flat;
             groups[GROUP as usize] = Some(&frame.layout);
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -454,7 +671,31 @@ impl NativeMaterial {
             solid,
             translucent,
             flat,
+            globals_group,
+            globals_layout,
+            sprite_arrays,
         })
+    }
+
+    pub fn rebuild_globals_group(
+        &mut self,
+        device: &wgpu::Device,
+        globals: &wgpu::Buffer,
+        sprites: &[wgpu::TextureView],
+        sprite_sampler: &wgpu::Sampler,
+        lightmap: &wgpu::TextureView,
+        lightmap_sampler: &wgpu::Sampler,
+    ) {
+        self.globals_group = compact_terrain_group(
+            device,
+            &self.globals_layout,
+            globals,
+            sprites,
+            sprite_sampler,
+            lightmap,
+            lightmap_sampler,
+            self.sprite_arrays,
+        );
     }
 }
 
@@ -555,7 +796,7 @@ mod tests {
         let tags = [(7, 1), (3, 1), (9, 2)];
         let materials = [(5, 1000)];
         assert!(layer_table("t", &tags).contains("case 3u, 7u: { return 1u; }"));
-        let module = module(&stage, None, &tags, &materials, true).unwrap();
+        let module = module(&stage, None, &tags, &materials, true, 1, false).unwrap();
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
@@ -564,7 +805,7 @@ mod tests {
         .unwrap_or_else(|e| {
             panic!(
                 "{}",
-                e.emit_to_string(&shader_source(&stage.source, None, &tags, &materials, true))
+                e.emit_to_string(&shader_source(&stage.source, None, &tags, &materials, true, 1, false))
             )
         });
         let entries: Vec<&str> = module
@@ -739,7 +980,7 @@ mod tests {
             let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
             let tags = pack.manifest.sprite_tags(std::iter::empty());
             let materials = pack.manifest.sprite_materials(std::iter::empty());
-            let m = module(mat, vertex, &tags, &materials, report.material_fog)
+            let m = module(mat, vertex, &tags, &materials, report.material_fog, 1, false)
                 .unwrap_or_else(|e| panic!("{label} material module failed: {e}"));
             let info = naga::valid::Validator::new(
                 naga::valid::ValidationFlags::all(),
@@ -747,6 +988,43 @@ mod tests {
             )
             .validate(&m)
             .unwrap_or_else(|e| panic!("{label} material naga validate failed: {e:?}"));
+            // Verify GLES 16-sampled-texture budget for PowerVR/GLES array splits (1, 4, 8 without PBR; 1, 4, 6 with PBR).
+            for (arrays, has_pbr) in [(1usize, false), (4, false), (8, false), (1, true), (4, true), (6, true)] {
+                let g0_textures = arrays + 1; // sprites_0..k + lightmap (no emission_thresholds)
+                let g3_textures = if has_pbr { 9 } else { 7 }; // omit blank LabPBR slots when absent
+                assert!(
+                    g0_textures + g3_textures <= 16,
+                    "{label}: fragment sampled textures {} > 16 (arrays={arrays}, pbr={has_pbr})",
+                    g0_textures + g3_textures
+                );
+                let mm = module(mat, vertex, &tags, &materials, report.material_fog, arrays, has_pbr)
+                    .unwrap_or_else(|e| panic!("{label} arrays={arrays} pbr={has_pbr} parse failed: {e}"));
+                let mi = naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&mm)
+                .unwrap_or_else(|e| panic!("{label} arrays={arrays} pbr={has_pbr} validate failed: {e:?}"));
+                let mut pc = naga::back::PipelineConstants::default();
+                pc.insert("horizon_terrain_SPRITE_ARRAYS".into(), arrays as f64);
+                pc.insert("horizon_terrain_SPRITE_SPLIT".into(), 256.0);
+                for (_, ov) in mm.overrides.iter() {
+                    if let Some(name) = &ov.name {
+                        match name.as_str() {
+                            "perf_tier" | "visual_style" => { pc.insert(name.clone(), 0.0); }
+                            "waving_world" => { pc.insert(name.clone(), 1.0); }
+                            _ => {}
+                        }
+                    }
+                }
+                check_spirv_and_gles(
+                    &format!("{label}[arrays={arrays},pbr={has_pbr}]"),
+                    &mm,
+                    &mi,
+                    &pc,
+                    true,
+                );
+            }
             for tier in [0.0f64, 1.0, 2.0] {
                 for style in [0.0f64, 1.0, 2.0] {
                     let mut pc = naga::back::PipelineConstants::default();
