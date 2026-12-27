@@ -2995,7 +2995,7 @@ public final class FreedomFloatingMenu {
                 }), weightLp(1f));
         hdrRow.addView(makePillBtn(
                 fnActive ? "✓ Freedom Native ON" : "Enable Freedom Native",
-                fnActive ? COL_CYAN : COL_PANEL,
+                fnActive ? COL_CYAN : COL_CARD,
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         writeFreedomNativeShaderOptions(curTier, curStyle);
