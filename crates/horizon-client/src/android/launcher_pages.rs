@@ -1842,9 +1842,9 @@ impl Launcher {
                     let hdr_txt = format!("WHAT'S NEW IN v{}", crate::updater::current_version());
                     ui.text(Face::SemiBold, 10.8, deck_x + 14.0, nl_y + 10.0, emerald, &hdr_txt);
                     let notes = [
-                        "• Dual Vulkan + GLES 3.0 Engine & JNI Pacing",
-                        "• Freedom Native Shader (3 Tiers • 3 Styles)",
-                        "• 13 Presets, 60 FPS 2D/3D Map & XYZ HUD",
+                        "• Rich Cobalt Sky & Self-Shadowed Clouds",
+                        "• Gamma↔Linear ACES + Balanced Day/Fog",
+                        "• Instant Corner Minimap & Filled 3D Map",
                     ];
                     let max_n = ((nl_h - 32.0) / 17.0).floor().clamp(1.0, 3.0) as usize;
                     for (ni, note) in notes.iter().take(max_n).enumerate() {

@@ -2232,7 +2232,7 @@ public final class FreedomFloatingMenu {
                     new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             closePanelImmediate();
-                            if (mapOverlay != null && !mapOverlay.isFullscreen()) mapOverlay.toggleFullscreen();
+                            if (mapOverlay != null) mapOverlay.openFullscreen();
                         }
                     }), weightLp(1f));
             toolRow.addView(FreedomGlassKit.makeActionTile(
@@ -2338,7 +2338,7 @@ public final class FreedomFloatingMenu {
                 FreedomGlassKit.GOLD, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 closePanelImmediate();
-                if (mapOverlay != null && !mapOverlay.isFullscreen()) mapOverlay.toggleFullscreen();
+                if (mapOverlay != null) mapOverlay.openFullscreen();
             }
         }), weightLp(1f));
         quick.addView(FreedomGlassKit.makeButton(activity, nameplateHudEnabled ? "Badges: On" : "Badges: Off",

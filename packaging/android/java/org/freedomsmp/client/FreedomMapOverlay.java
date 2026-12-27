@@ -62,6 +62,7 @@ public final class FreedomMapOverlay {
     private static final String KEY_MM_SIZE = "mm_size"; // 0=S(110dp), 1=M(145dp), 2=L(185dp)
     private static final String KEY_MODE_3D = "mode_3d";
     private static final String KEY_SHOW_MY_LOCATION = "show_my_location";
+    private static final String KEY_VISIBLE = "visible";
     private static final int[] MM_SIZES_DP = {110, 145, 185};
     private static final String[] MM_SIZE_LABELS = {"S", "M", "L"};
     private static final int ISO_GRID = 96;
@@ -192,7 +193,11 @@ public final class FreedomMapOverlay {
             if (masterHidden) return;
             readLocalPos();
             boolean hasTarget = inWorld && activeTargetWaypoint() != null;
-            if (visible && !attached) ensureAttached();
+            if (visible && inWorld && !attached) ensureAttached();
+            if (root != null) {
+                int wantVis = (visible && inWorld && !masterHidden) ? View.VISIBLE : View.GONE;
+                if (root.getVisibility() != wantVis) root.setVisibility(wantVis);
+            }
             if (hasTarget && !compassAttached && !fullscreen) ensureCompassAttached();
             if (compassPill != null) {
                 compassPill.setVisibility((hasTarget && !fullscreen) ? View.VISIBLE : View.GONE);
@@ -201,19 +206,16 @@ public final class FreedomMapOverlay {
             long now = System.currentTimeMillis();
             // Terrain refresh is event-driven: pull only when Rust recorded new
             // surface data (new chunk / block edit) or the player crossed a
-            // chunk border. This also records explored chunks while the map
-            // HUD is hidden so the world map fills in automatically.
+            // chunk border. Do NOT advance seenTerrainRev until pullRealTerrainAsync
+            // receives a real non-zero snapshot (tag != 0).
             int rev = dev.horizon.android.HorizonActivity.readMinimapRevision();
             int pcx = ((int) Math.floor(selfX)) >> 4;
             int pcz = ((int) Math.floor(selfZ)) >> 4;
             boolean newTerrain = rev != seenTerrainRev
                     || pcx != seenPlayerChunkX || pcz != seenPlayerChunkZ;
-            if (newTerrain && !terrainPullInFlight && (now - lastTerrainPullMs) >= 300L) {
+            if (inWorld && newTerrain && !terrainPullInFlight && (now - lastTerrainPullMs) >= 300L) {
                 lastTerrainPullMs = now;
-                seenTerrainRev = rev;
-                seenPlayerChunkX = pcx;
-                seenPlayerChunkZ = pcz;
-                pullRealTerrainAsync();
+                pullRealTerrainAsync(rev, pcx, pcz);
             }
             // Redraw only when the player marker moved > 0.25 blocks or turned
             // > 2 degrees, a tile changed, or the user panned / zoomed / tapped.
@@ -221,14 +223,14 @@ public final class FreedomMapOverlay {
                     || Math.hypot(selfX - drawnX, selfZ - drawnZ) > 0.25;
             float yawDiff = Math.abs(((selfYaw - drawnYaw) % 360f + 540f) % 360f - 180f);
             if (!moved && yawDiff > 2f) moved = true;
-            if (visible && (needsRedraw || moved)) {
+            if (visible && inWorld && (needsRedraw || moved)) {
                 drawnX = selfX;
                 drawnZ = selfZ;
                 drawnYaw = selfYaw;
                 needsRedraw = false;
                 if (canvas != null) canvas.invalidate();
             }
-            if (visible && fullscreen && now - lastServerSyncMs >= 15000L) {
+            if (visible && now - lastServerSyncMs >= 15000L) {
                 lastServerSyncMs = now;
                 store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
             }
@@ -258,6 +260,7 @@ public final class FreedomMapOverlay {
         this.mmRound = sp.getBoolean(KEY_MM_ROUND, false);
         this.mode3d = sp.getBoolean(KEY_MODE_3D, false);
         this.showMyLocation = sp.getBoolean(KEY_SHOW_MY_LOCATION, true);
+        this.visible = sp.getBoolean(KEY_VISIBLE, true);
         this.mmSizeIdx = Math.max(0, Math.min(2, sp.getInt(KEY_MM_SIZE, 1)));
         this.waypoints = store.loadWaypoints();
         pushTargetWaypointToRust();
@@ -291,11 +294,12 @@ public final class FreedomMapOverlay {
             if (compassPill != null) compassPill.setVisibility(View.GONE);
             ui.removeCallbacks(tickTask);
         } else {
-            if (visible) {
-                if (root != null) root.setVisibility(View.VISIBLE);
+            readLocalPos();
+            if (visible && inWorld) {
                 ensureAttached();
+                if (root != null) root.setVisibility(View.VISIBLE);
             }
-            if (activeTargetWaypoint() != null && !fullscreen) {
+            if (activeTargetWaypoint() != null && inWorld && !fullscreen) {
                 if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
                 ensureCompassAttached();
             }
@@ -315,15 +319,31 @@ public final class FreedomMapOverlay {
     }
 
     public void show() {
-        if (visible || activity.isFinishing() || activity.isDestroyed()) return;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        boolean wasVisible = visible;
         visible = true;
-        try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
+        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_VISIBLE, true).apply();
+        // Force fresh real-terrain pull and immediate server .pump/.mca sync.
+        seenTerrainRev = -1;
+        seenPlayerChunkX = Integer.MIN_VALUE;
+        seenPlayerChunkZ = Integer.MIN_VALUE;
+        hasRealTerrain = false;
+        lastServerSyncMs = System.currentTimeMillis();
+        needsRedraw = true;
+        store.syncServerWorldAsync(activity, currentLayerKey(), selfDimCode, invalidateUi);
+        if (!wasVisible) {
+            try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
+        }
         if (!masterHidden) {
-            ensureAttached();
-            if (root != null) root.setVisibility(View.VISIBLE);
-            if (activeTargetWaypoint() != null && !fullscreen) {
-                ensureCompassAttached();
-                if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
+            readLocalPos();
+            if (inWorld) {
+                ensureAttached();
+                if (root != null) root.setVisibility(View.VISIBLE);
+                if (activeTargetWaypoint() != null && !fullscreen) {
+                    ensureCompassAttached();
+                    if (compassPill != null) compassPill.setVisibility(View.VISIBLE);
+                }
             }
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
@@ -333,6 +353,8 @@ public final class FreedomMapOverlay {
     public void hide() {
         visible = false;
         fullscreen = false;
+        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_VISIBLE, false).apply();
         try { host.onSetMinimapActive(false); } catch (Throwable ignored) {}
         store.flushDirtyAsync();
         if (root != null && attached) root.setVisibility(View.GONE);
@@ -357,10 +379,13 @@ public final class FreedomMapOverlay {
     public void onResume() {
         if (masterHidden) return;
         if (visible) {
+            readLocalPos();
             try { host.onSetMinimapActive(true); } catch (Throwable ignored) {}
-            ensureAttached();
-            if (root != null) root.setVisibility(View.VISIBLE);
-            if (activeTargetWaypoint() != null && !fullscreen) ensureCompassAttached();
+            if (inWorld) {
+                ensureAttached();
+                if (root != null) root.setVisibility(View.VISIBLE);
+                if (activeTargetWaypoint() != null && !fullscreen) ensureCompassAttached();
+            }
             ui.removeCallbacks(tickTask);
             ui.post(tickTask);
         } else if (activeTargetWaypoint() != null) {
@@ -421,7 +446,7 @@ public final class FreedomMapOverlay {
         }
     }
 
-    private void pullRealTerrainAsync() {
+    private void pullRealTerrainAsync(final int reqRev, final int reqPcx, final int reqPcz) {
         terrainPullInFlight = true;
         terrainExec.execute(new Runnable() {
             @Override public void run() {
@@ -436,11 +461,20 @@ public final class FreedomMapOverlay {
                         dimCode = (int) metaBuf[2];
                     } else {
                         tag = host.copyMinimapPixels(rawArgb, rawHeight);
-                        if (tag == 0) return;
+                        if (tag == 0) {
+                            // No real terrain ready yet — keep seenTerrainRev unset so next tick retries.
+                            seenTerrainRev = -1;
+                            seenPlayerChunkX = Integer.MIN_VALUE;
+                            seenPlayerChunkZ = Integer.MIN_VALUE;
+                            return;
+                        }
                         originX = (int) Math.floor(selfX + 0.5 - TEX_SIZE / 2.0);
                         originZ = (int) Math.floor(selfZ + 0.5 - TEX_SIZE / 2.0);
                         dimCode = selfDimCode;
                     }
+                    seenTerrainRev = reqRev;
+                    seenPlayerChunkX = reqPcx;
+                    seenPlayerChunkZ = reqPcz;
                     int seq = tag & 0x3fffffff;
                     boolean cave = (tag & 0x40000000) != 0;
                     if (seq == lastTerrainSeq && hasRealTerrain) return;
@@ -948,12 +982,17 @@ public final class FreedomMapOverlay {
     }
 
     public void toggleFullscreen() {
+        if (!fullscreen && !visible) {
+            show();
+        }
         fullscreen = !fullscreen;
         if (fullscreen) {
             camX = selfX;
             camZ = selfZ;
             detachCompass();
-        } else if (activeTargetWaypoint() != null && !masterHidden) {
+            readLocalPos();
+            if (!attached && !masterHidden) ensureAttached();
+        } else if (activeTargetWaypoint() != null && !masterHidden && inWorld) {
             ensureCompassAttached();
         }
         if (root != null && wm != null && attached) {
@@ -961,6 +1000,7 @@ public final class FreedomMapOverlay {
             try { wm.updateViewLayout(root, params); } catch (Throwable ignored) {}
         }
         updateToolbarLabels();
+        needsRedraw = true;
         if (canvas != null) canvas.invalidate();
     }
 
@@ -1012,6 +1052,8 @@ public final class FreedomMapOverlay {
                         showMyLocation ? "Location visible to everyone" : "Location hidden (teammates only)",
                         Toast.LENGTH_SHORT).show();
                 updateToolbarLabels();
+                needsRedraw = true;
+                if (canvas != null) canvas.invalidate();
             }
         });
         layerBtn = makeTbBtn("Surface", COL_GOLD, new View.OnClickListener() {

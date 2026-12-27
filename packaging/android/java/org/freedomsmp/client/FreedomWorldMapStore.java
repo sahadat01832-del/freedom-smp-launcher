@@ -58,7 +58,7 @@ public final class FreedomWorldMapStore {
     public static final int REGION_LEN = REGION_SIZE * REGION_SIZE;
     public static final short HEIGHT_EMPTY = Short.MIN_VALUE;
     private static final int MAX_CACHED_REGIONS = 6;
-    private static final int MAX_CACHED_ISO_TILES = 4;
+    private static final int MAX_CACHED_ISO_TILES = 8;
     public static final int ISO_TILE_W = 512;
     public static final int ISO_TILE_H = 304;
     public static final float ISO_OX = 256f;
@@ -304,7 +304,16 @@ public final class FreedomWorldMapStore {
     }
 
     private static byte[] inflateBytes(byte[] src, int expectedLen) {
-        Inflater inf = new Inflater();
+        // Matches FreedomWorldMapServer.kt Deflater(BEST_SPEED) (zlib header, nowrap=false).
+        byte[] out = inflateWithMode(src, expectedLen, false);
+        if (out.length == 0 && src != null && src.length > 0) {
+            out = inflateWithMode(src, expectedLen, true);
+        }
+        return out;
+    }
+
+    private static byte[] inflateWithMode(byte[] src, int expectedLen, boolean nowrap) {
+        Inflater inf = new Inflater(nowrap);
         inf.setInput(src);
         byte[] out = new byte[expectedLen];
         int pos = 0;
@@ -322,7 +331,7 @@ public final class FreedomWorldMapStore {
         } finally {
             inf.end();
         }
-        return out;
+        return pos > 0 ? out : new byte[0];
     }
 
     private static int shadeRgb(int argb, float factor) {
@@ -445,8 +454,13 @@ public final class FreedomWorldMapStore {
                 synchronized (lock) {
                     iso = isoLru.get(k);
                     if (iso == null || iso.isRecycled()) {
-                        Set<Long> idx = diskIndex.get(layerKey);
-                        if (idx != null && idx.contains(packCoords(rx, rz)) && !isoBaking.contains(k)) {
+                        // Check BOTH in-RAM live explored regions (`lru`) and persisted `diskIndex`.
+                        boolean hasRegion = lru.containsKey(k);
+                        if (!hasRegion) {
+                            Set<Long> idx = diskIndex.get(layerKey);
+                            hasRegion = idx != null && idx.contains(packCoords(rx, rz));
+                        }
+                        if (hasRegion && !isoBaking.contains(k)) {
                             isoBaking.add(k);
                             needBake = true;
                         }
@@ -512,9 +526,9 @@ public final class FreedomWorldMapStore {
         Canvas c = new Canvas(out);
         Paint p = new Paint();
         p.setStyle(Paint.Style.FILL);
-        final int step = 4;
-        final float hw = 1.9f;
-        final float hh = 0.95f;
+        final int step = 2;
+        final float hw = 1.65f;
+        final float hh = 0.98f;
         android.graphics.Path quad = new android.graphics.Path();
         for (int lz = 0; lz < REGION_SIZE; lz += step) {
             for (int lx = 0; lx < REGION_SIZE; lx += step) {
@@ -522,26 +536,26 @@ public final class FreedomWorldMapStore {
                 short hv = hs[idx];
                 if (hv == HEIGHT_EMPTY) continue;
                 int col = pix[idx];
-                if (((col >>> 24) & 0xFF) < 80) continue;
+                if (((col >>> 24) & 0xFF) < 60) continue;
                 float sx = ISO_OX + ((lx - 256) - (lz - 256)) * ISO_KX;
                 float sy = ISO_OY + ((lx - 256) + (lz - 256)) * ISO_KY - (hv - 64f) * ISO_KZ;
-                // NW slope shading for crisp 3D relief
+                // NW slope shading for crisp bright 3D relief
                 int nwH = (lx >= step && lz >= step && hs[(lz - step) * REGION_SIZE + (lx - step)] != HEIGHT_EMPTY)
                         ? hs[(lz - step) * REGION_SIZE + (lx - step)] : hv;
-                float shade = Math.max(0.72f, Math.min(1.25f, 1.0f + (hv - nwH) * 0.042f));
+                float shade = Math.max(0.76f, Math.min(1.28f, 1.04f + (hv - nwH) * 0.048f));
                 int hS = (lz + step < REGION_SIZE && hs[(lz + step) * REGION_SIZE + lx] != HEIGHT_EMPTY)
-                        ? hs[(lz + step) * REGION_SIZE + lx] : (hv - 6);
+                        ? hs[(lz + step) * REGION_SIZE + lx] : (hv - 4);
                 int drop = hv - hS;
                 if (drop > 1) {
-                    float wallH = Math.min(16f, Math.max(2f, drop * ISO_KZ));
-                    p.setColor(shadeRgb(col, 0.54f));
-                    c.drawRect(sx - hw, sy + hh * 0.3f, sx + hw, sy + hh * 0.3f + wallH, p);
+                    float wallH = Math.min(14f, Math.max(2f, drop * ISO_KZ));
+                    p.setColor(shadeRgb(col, 0.68f));
+                    c.drawRect(sx - hw * 0.9f, sy + hh * 0.25f, sx + hw * 0.9f, sy + hh * 0.25f + wallH, p);
                 }
                 quad.reset();
                 quad.moveTo(sx, sy - hh);
-                quad.lineTo(sx + hw + 0.5f, sy);
-                quad.lineTo(sx, sy + hh + 0.5f);
-                quad.lineTo(sx - hw - 0.5f, sy);
+                quad.lineTo(sx + hw, sy);
+                quad.lineTo(sx, sy + hh);
+                quad.lineTo(sx - hw, sy);
                 quad.close();
                 p.setColor(shadeRgb(col, shade));
                 c.drawPath(quad, p);

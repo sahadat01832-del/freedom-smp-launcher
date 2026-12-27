@@ -282,7 +282,7 @@ pub fn builtin_shader_pack(id: &str) -> Option<Pack> {
         r#"schema = 1
 id = "freedom_native"
 name = "Freedom Native Shader"
-version = "2.4.0"
+version = "2.4.1"
 api = "0.1"
 description = "Mobile TBDR-tuned WGSL shader with 3 tiers (Fast, Balanced, Ultra) and 3 styles (Reimagined, Unbound, Spooky)."
 authors = ["Freedom SMP"]
@@ -599,49 +599,55 @@ fn sky(input: SkyInput) -> vec4<f32> {
         return vec4<f32>(mix(input.color.rgb, dim_tint + input.color.rgb * 0.55, 0.5), 1.0);
     }
 
-    // Time-of-day Rayleigh gradient palettes.
-    var day_zen = vec3<f32>(0.18, 0.45, 0.88);
-    var day_hor = vec3<f32>(0.68, 0.84, 0.99);
-    var twi_zen = vec3<f32>(0.24, 0.25, 0.54);
-    var twi_hor = vec3<f32>(0.98, 0.56, 0.34);
-    var nit_zen = vec3<f32>(0.025, 0.042, 0.098);
-    var nit_hor = vec3<f32>(0.072, 0.112, 0.215);
+    // Deep vibrant Rayleigh sky gradient palettes (sRGB / gamma api = 0.1).
+    var day_zen = vec3<f32>(0.07, 0.28, 0.78);
+    var day_mid = vec3<f32>(0.22, 0.54, 0.94);
+    var day_hor = vec3<f32>(0.58, 0.80, 0.98);
+    var twi_zen = vec3<f32>(0.14, 0.14, 0.40);
+    var twi_hor = vec3<f32>(0.98, 0.44, 0.20);
+    var nit_zen = vec3<f32>(0.020, 0.036, 0.095);
+    var nit_hor = vec3<f32>(0.062, 0.102, 0.210);
 
     if is_unbound {
-        day_zen = vec3<f32>(0.11, 0.39, 0.90);
-        day_hor = vec3<f32>(0.72, 0.87, 1.0);
-        twi_hor = vec3<f32>(1.0, 0.48, 0.28);
-        nit_zen = vec3<f32>(0.018, 0.036, 0.092);
+        day_zen = vec3<f32>(0.05, 0.22, 0.74);
+        day_mid = vec3<f32>(0.18, 0.50, 0.95);
+        day_hor = vec3<f32>(0.52, 0.76, 0.98);
+        twi_zen = vec3<f32>(0.14, 0.12, 0.36);
+        twi_hor = vec3<f32>(1.0, 0.38, 0.16);
+        nit_zen = vec3<f32>(0.015, 0.032, 0.088);
     } else if is_spooky {
-        day_zen = vec3<f32>(0.15, 0.18, 0.22);
-        day_hor = vec3<f32>(0.34, 0.31, 0.35);
-        twi_zen = vec3<f32>(0.16, 0.08, 0.12);
-        twi_hor = vec3<f32>(0.46, 0.16, 0.15);
-        nit_zen = vec3<f32>(0.035, 0.015, 0.028);
-        nit_hor = vec3<f32>(0.14, 0.055, 0.068);
+        day_zen = vec3<f32>(0.14, 0.17, 0.22);
+        day_mid = vec3<f32>(0.22, 0.24, 0.29);
+        day_hor = vec3<f32>(0.34, 0.30, 0.34);
+        twi_zen = vec3<f32>(0.15, 0.07, 0.11);
+        twi_hor = vec3<f32>(0.46, 0.14, 0.14);
+        nit_zen = vec3<f32>(0.032, 0.014, 0.026);
+        nit_hor = vec3<f32>(0.14, 0.052, 0.064);
     }
 
-    let grad = pow(max(up, 0.0001), 0.58);
-    let day_sky = mix(day_hor, day_zen, grad);
-    let twi_sky = mix(twi_hor, twi_zen, grad);
-    let nit_sky = mix(nit_hor, nit_zen, grad);
+    let g_lo = smoothstep(0.0, 0.36, up);
+    let g_hi = pow(max(smoothstep(0.20, 1.0, up), 0.0001), 0.78);
+    let day_sky = mix(mix(day_hor, day_mid, g_lo), day_zen, g_hi);
+    let twi_grad = pow(max(up, 0.0001), 0.52);
+    let twi_sky = mix(twi_hor, twi_zen, twi_grad);
+    let nit_sky = mix(nit_hor, nit_zen, twi_grad);
     var col = mix(day_sky, twi_sky, twilight);
     col = mix(col, nit_sky, night);
-    col = mix(col, vec3<f32>(0.34, 0.39, 0.46) * mix(1.0, 0.25, night), rain * 0.72);
+    col = mix(col, vec3<f32>(0.28, 0.34, 0.42) * mix(1.0, 0.22, night), rain * 0.74);
 
-    // Sun Mie glare halo & twilight horizon bloom.
+    // Tight crisp sun disc + controlled warm Mie halo (zero milky sky wash).
     let sun_dot = max(dot(d, sun_dir), 0.0);
-    let glare = (pow(max(sun_dot, 0.0001), 7.0) * 0.34 + pow(max(sun_dot, 0.0001), 42.0) * 0.52)
-        * (1.0 - night) * (1.0 - rain * 0.8);
-    let sun_col = select(vec3<f32>(1.0, 0.86, 0.62), vec3<f32>(0.92, 0.38, 0.28), is_spooky);
-    col = col + sun_col * (glare + horizon * twilight * 0.16);
+    let sun_halo = pow(max(sun_dot, 0.0001), 24.0) * 0.34 + pow(max(sun_dot, 0.0001), 180.0) * 1.15;
+    let sun_pow = sun_halo * (1.0 - night) * (1.0 - rain * 0.82);
+    let sun_col = select(vec3<f32>(1.0, 0.88, 0.64), vec3<f32>(0.92, 0.36, 0.26), is_spooky);
+    col = col + sun_col * (sun_pow + horizon * twilight * 0.22);
 
-    // Spooky blood-moon crimson halo.
+    // Crisp moon halo / Spooky blood-moon crimson glow.
     let moon_dot = max(dot(d, moon_dir), 0.0);
     if is_spooky && night > 0.05 {
-        col = col + vec3<f32>(0.92, 0.16, 0.14) * pow(max(moon_dot, 0.0001), 14.0) * night * 0.65;
+        col = col + vec3<f32>(0.92, 0.14, 0.12) * pow(max(moon_dot, 0.0001), 18.0) * night * 0.68;
     } else if night > 0.05 {
-        col = col + vec3<f32>(0.52, 0.68, 0.98) * pow(max(moon_dot, 0.0001), 22.0) * night * 0.26;
+        col = col + vec3<f32>(0.48, 0.66, 0.98) * pow(max(moon_dot, 0.0001), 30.0) * night * 0.26;
     }
 
     // Procedural starfield (sharp, twinkle-modulated, hidden behind horizon & rain).
@@ -662,34 +668,53 @@ fn sky(input: SkyInput) -> vec4<f32> {
         let ribbon = smoothstep(0.25, 0.92, wave) * smoothstep(0.06, 0.26, d.y) * (1.0 - smoothstep(0.45, 0.9, d.y));
         let aurora_mix = 0.5 + 0.5 * sin(ap.x * 1.3 - frame.time * 0.12);
         let aurora_col = mix(vec3<f32>(0.16, 0.92, 0.64), vec3<f32>(0.34, 0.52, 1.0), aurora_mix);
-        let strength = select(0.14, 0.36, is_unbound);
+        let strength = select(0.16, 0.38, is_unbound);
         col = col + aurora_col * (ribbon * night * (1.0 - rain) * strength);
     }
 
-    // Procedural multi-layer sky clouds (`clouds = false` replaces vanilla flat quads).
-    if d.y > 0.025 {
-        let plane = d.xz / (d.y + 0.16);
-        let drift = vec2<f32>(frame.time * 0.018, frame.time * 0.008);
-        let uv = plane * 1.4 + drift;
+    // Self-shadowed procedural clouds with sunlit tops, cool undersides, and silver-lining rims.
+    if d.y > 0.03 {
+        let plane = d.xz / (d.y + 0.18);
+        let drift = vec2<f32>(frame.time * 0.016, frame.time * 0.007);
+        let uv = plane * 1.45 + drift;
+        let sun_step = sun_dir.xz * 0.085;
         var dens = 0.0;
+        var dens_sun = 0.0;
         if visual_style == 0u {
-            // Reimagined: stylized blocky crisp clouds.
-            let cell = floor(uv * 3.2) / 3.2;
-            dens = smoothstep(0.48, 0.62, fn_noise2(cell * 1.65) * 0.72 + fn_noise2(cell * 3.1) * 0.28);
+            // Reimagined: stylized crisp 2-layer blocky clouds.
+            let cell = floor(uv * 3.1) / 3.1;
+            let cell_s = floor((uv + sun_step) * 3.1) / 3.1;
+            let base_d = smoothstep(0.47, 0.59, fn_noise2(cell * 1.65) * 0.72 + fn_noise2(cell * 3.1) * 0.28);
+            let base_ds = smoothstep(0.47, 0.59, fn_noise2(cell_s * 1.65) * 0.72 + fn_noise2(cell_s * 3.1) * 0.28);
+            let hi_cell = floor((uv * 1.9 + vec2<f32>(3.7, -2.1)) * 3.1) / 3.1;
+            let hi_d = smoothstep(0.58, 0.68, fn_noise2(hi_cell * 2.1)) * 0.45;
+            dens = clamp(base_d + hi_d * (1.0 - base_d), 0.0, 1.0);
+            dens_sun = base_ds;
         } else if is_unbound {
-            // Unbound: fluffy multi-octave volumetric-style clouds.
-            dens = smoothstep(0.40, 0.76, fn_fbm2(uv * 1.8));
+            // Unbound: fluffy multi-octave FBM volumetric-style clouds.
+            dens = smoothstep(0.41, 0.74, fn_fbm2(uv * 1.85));
+            dens_sun = smoothstep(0.41, 0.74, fn_fbm2((uv + sun_step * 1.15) * 1.85));
         } else {
-            // Spooky: brooding rolling overcast deck.
-            dens = smoothstep(0.28, 0.72, fn_fbm2(uv * 1.55 + vec2<f32>(frame.time * 0.01, 0.0)));
+            // Spooky: moody rolling storm cloud deck.
+            let suv = uv * 1.6 + vec2<f32>(frame.time * 0.01, 0.0);
+            dens = smoothstep(0.30, 0.72, fn_fbm2(suv));
+            dens_sun = smoothstep(0.30, 0.72, fn_fbm2(suv + sun_step));
         }
-        let edge = smoothstep(0.025, 0.22, d.y);
-        let cloud_alpha = dens * edge * mix(0.68, 0.88, rain);
-        let lit_day = select(vec3<f32>(1.0, 0.98, 0.95), vec3<f32>(0.55, 0.56, 0.60), is_spooky);
-        let lit_twi = select(vec3<f32>(1.0, 0.68, 0.48), vec3<f32>(0.58, 0.22, 0.22), is_spooky);
-        let lit_nit = select(vec3<f32>(0.18, 0.24, 0.36), vec3<f32>(0.24, 0.10, 0.12), is_spooky);
-        let cloud_col = mix(mix(lit_day, lit_twi, twilight), lit_nit, night)
-            * (1.0 + pow(max(sun_dot, 0.0001), 6.0) * 0.22 * (1.0 - night));
+        let lit_raw = clamp(0.62 + (dens - dens_sun) * 1.35 + (1.0 - dens) * 0.28, 0.0, 1.0);
+        let top_day = select(vec3<f32>(0.98, 0.97, 0.94), vec3<f32>(0.50, 0.52, 0.56), is_spooky);
+        let bot_day = select(vec3<f32>(0.48, 0.58, 0.74), vec3<f32>(0.22, 0.24, 0.29), is_spooky);
+        let top_twi = select(vec3<f32>(1.0, 0.80, 0.56), vec3<f32>(0.58, 0.22, 0.20), is_spooky);
+        let bot_twi = select(vec3<f32>(0.86, 0.42, 0.34), vec3<f32>(0.28, 0.11, 0.13), is_spooky);
+        let top_nit = select(vec3<f32>(0.22, 0.29, 0.44), vec3<f32>(0.25, 0.10, 0.12), is_spooky);
+        let bot_nit = select(vec3<f32>(0.08, 0.11, 0.20), vec3<f32>(0.09, 0.04, 0.06), is_spooky);
+
+        let top_c = mix(mix(top_day, top_twi, twilight), top_nit, night);
+        let bot_c = mix(mix(bot_day, bot_twi, twilight), bot_nit, night);
+        let silver = pow(max(sun_dot, 0.0001), 16.0) * (1.0 - dens * 0.55) * (1.0 - night) * select(0.28, 0.46, is_unbound);
+        let cloud_col = mix(bot_c, top_c, lit_raw) + sun_col * silver;
+
+        let edge = smoothstep(0.03, 0.24, d.y);
+        let cloud_alpha = dens * edge * mix(0.76, 0.90, rain);
         col = mix(col, cloud_col, cloud_alpha);
     }
 
@@ -813,8 +838,8 @@ fn material(input: MaterialInput) -> Surface {
 
         // Sky reflection (uses planar Water mirror only in Ultra when active).
         var refl_col = mix(
-            mix(vec3<f32>(0.42, 0.68, 0.96), vec3<f32>(0.94, 0.56, 0.36), twilight),
-            vec3<f32>(0.06, 0.10, 0.22),
+            mix(vec3<f32>(0.22, 0.52, 0.92), vec3<f32>(0.96, 0.46, 0.24), twilight),
+            vec3<f32>(0.04, 0.08, 0.20),
             night
         );
         if is_spooky {
@@ -848,25 +873,25 @@ fn material(input: MaterialInput) -> Surface {
     let sky_occ = smoothstep(0.28, 0.65, input.light.y);
     let shadow = fn_sample_shadow(input.position, input.normal, ndotl);
 
-    // Day/twilight/night directional & ambient palettes.
-    var amb_day = vec3<f32>(0.56, 0.70, 0.92) * (0.62 + 0.24 * input.normal.y);
-    var amb_twi = vec3<f32>(0.48, 0.38, 0.56) * (0.58 + 0.22 * input.normal.y);
-    var amb_nit = vec3<f32>(0.14, 0.21, 0.39) * (0.58 + 0.22 * input.normal.y);
-    var key_day = vec3<f32>(1.26, 1.15, 0.96);
-    var key_twi = vec3<f32>(1.36, 0.72, 0.38);
-    var key_nit = vec3<f32>(0.36, 0.52, 0.88);
+    // Natural balanced day/twilight/night directional & shadow palettes (total_light ~0.95-1.18 sunlit).
+    var amb_day = vec3<f32>(0.26, 0.36, 0.56) * (0.68 + 0.22 * input.normal.y);
+    var amb_twi = vec3<f32>(0.30, 0.24, 0.40) * (0.62 + 0.20 * input.normal.y);
+    var amb_nit = vec3<f32>(0.10, 0.16, 0.30) * (0.60 + 0.20 * input.normal.y);
+    var key_day = vec3<f32>(0.88, 0.80, 0.66);
+    var key_twi = vec3<f32>(1.04, 0.54, 0.28);
+    var key_nit = vec3<f32>(0.30, 0.44, 0.78);
     if is_spooky {
-        amb_day = vec3<f32>(0.34, 0.36, 0.42) * (0.60 + 0.22 * input.normal.y);
-        amb_twi = vec3<f32>(0.32, 0.20, 0.26);
-        amb_nit = vec3<f32>(0.11, 0.14, 0.22);
-        key_day = vec3<f32>(0.78, 0.76, 0.80);
-        key_twi = vec3<f32>(0.92, 0.36, 0.32);
-        key_nit = vec3<f32>(0.34, 0.42, 0.64);
+        amb_day = vec3<f32>(0.24, 0.26, 0.32) * (0.64 + 0.20 * input.normal.y);
+        amb_twi = vec3<f32>(0.26, 0.16, 0.21);
+        amb_nit = vec3<f32>(0.08, 0.11, 0.19);
+        key_day = vec3<f32>(0.62, 0.60, 0.66);
+        key_twi = vec3<f32>(0.82, 0.30, 0.26);
+        key_nit = vec3<f32>(0.28, 0.36, 0.58);
     }
 
     let sky_amb = mix(mix(amb_day, amb_twi, twilight), amb_nit, night) * mix(0.28, 1.0, input.light.y);
-    let key_col = mix(mix(key_day, key_twi, twilight), key_nit, night) * (1.0 - rain * 0.48);
-    let diffuse = (0.35 + 0.65 * ndotl) * sky_occ * shadow;
+    let key_col = mix(mix(key_day, key_twi, twilight), key_nit, night) * (1.0 - rain * 0.45);
+    let diffuse = (0.30 + 0.70 * ndotl) * sky_occ * shadow;
 
     // 3D Colored Block Light (`[[lights]]`) + subtle cave torch flicker.
     let flicker = 0.94 + 0.06 * sin(frame.time * 6.5 + world.x * 2.1 + world.z * 1.7);
@@ -924,10 +949,12 @@ fn material(input: MaterialInput) -> Surface {
         "post/bloom.wgsl",
         r#"override bloom: bool = true;
 
-fn fn_bright(c: vec3<f32>) -> vec3<f32> {
+fn fn_bright(c: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let l = fn_lum(c);
-    let soft = smoothstep(0.76, 1.38, l);
-    return max(c, vec3<f32>(0.0)) * soft * 0.65;
+    let soft = smoothstep(0.95, 1.65, l);
+    // Attenuate sky bloom heavily so only the sun disc glows (zero milky sky wash).
+    let sky_mask = select(1.0, 0.12, depth_at(uv) <= 0.0001);
+    return max(c, vec3<f32>(0.0)) * soft * sky_mask * 0.55;
 }
 
 // Quarter-resolution (0.25x = 1/16th pixel cost) bright-pass + 5-tap blur.
@@ -936,11 +963,16 @@ fn post(input: PostInput) -> vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let texel = 2.0 / max(frame.resolution, vec2<f32>(1.0));
-    var sum = fn_bright(textureSampleLevel(previous, linear_sampler, input.uv, 0.0).rgb) * 0.34;
-    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, input.uv + vec2<f32>( texel.x,  texel.y), 0.0).rgb) * 0.165;
-    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, input.uv + vec2<f32>(-texel.x,  texel.y), 0.0).rgb) * 0.165;
-    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, input.uv + vec2<f32>( texel.x, -texel.y), 0.0).rgb) * 0.165;
-    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, input.uv + vec2<f32>(-texel.x, -texel.y), 0.0).rgb) * 0.165;
+    let uv0 = input.uv;
+    let uv1 = input.uv + vec2<f32>( texel.x,  texel.y);
+    let uv2 = input.uv + vec2<f32>(-texel.x,  texel.y);
+    let uv3 = input.uv + vec2<f32>( texel.x, -texel.y);
+    let uv4 = input.uv + vec2<f32>(-texel.x, -texel.y);
+    var sum = fn_bright(textureSampleLevel(previous, linear_sampler, uv0, 0.0).rgb, uv0) * 0.34;
+    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, uv1, 0.0).rgb, uv1) * 0.165;
+    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, uv2, 0.0).rgb, uv2) * 0.165;
+    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, uv3, 0.0).rgb, uv3) * 0.165;
+    sum = sum + fn_bright(textureSampleLevel(previous, linear_sampler, uv4, 0.0).rgb, uv4) * 0.165;
     return vec4<f32>(sum, 1.0);
 }
 "#,
@@ -955,14 +987,14 @@ override fog_density: f32 = 1.0;
 fn post(input: PostInput) -> vec4<f32> {
     var col = max(input.color.rgb, vec3<f32>(0.0));
 
-    // Add quarter-resolution bloom glow before fog & tonemapping.
+    // Add subtle quarter-resolution bloom glow (only sun, torches, lava, glowing ores, glint).
     if bloom {
         let glow = textureSampleLevel(bloom_tex, linear_sampler, input.uv, 0.0).rgb;
-        let bloom_gain = select(0.42, 0.56, visual_style == 1u);
+        let bloom_gain = select(select(0.22, 0.30, visual_style == 1u), 0.24, visual_style == 2u);
         col = col + glow * bloom_gain;
     }
 
-    // Distance, altitude, and cave fog tuned to Freedom SMP view_distance 4-6 (64-92 blocks).
+    // Distance, altitude, and cave fog pushed back to preserve crisp terrain & rich horizon color.
     if input.depth > 0.0001 {
         let vp = view_position(input.uv, input.depth);
         let dist = length(vp);
@@ -973,55 +1005,57 @@ fn post(input: PostInput) -> vec4<f32> {
         let rain = clamp(frame.rain, 0.0, 1.0);
         let is_spooky = visual_style == 2u;
 
-        let base_start = select(rd * 0.54, rd * 0.24, is_spooky);
-        let fog_end = select(rd * 0.96, rd * 0.78, is_spooky);
+        let base_start = select(rd * 0.68, rd * 0.28, is_spooky);
+        let fog_end = select(rd * 0.98, rd * 0.80, is_spooky);
         var d_fog = smoothstep(base_start / max(fog_density, 0.4), max(fog_end, base_start + 8.0), dist);
 
-        // Altitude mist near sea level & rain valleys.
+        // Subtle altitude mist near sea level (clear=0.04, rain=+0.16).
         let world_y = frame.camera_position.y + vp.y;
-        let alt_mist = (1.0 - smoothstep(52.0, 96.0, world_y)) * smoothstep(24.0, 72.0, dist) * (0.14 + rain * 0.22);
+        let alt_mist = (1.0 - smoothstep(50.0, 92.0, world_y)) * smoothstep(30.0, 78.0, dist) * (0.04 + rain * 0.16);
         let cave_mask = 1.0 - smoothstep(0.12, 0.48, frame.eye_light_smooth.y);
         let cave_fog = smoothstep(14.0, 56.0, dist) * cave_mask * select(0.32, 0.58, is_spooky);
-        let fog_amt = clamp(max(d_fog, max(alt_mist, cave_fog)), 0.0, 0.96);
+        let fog_amt = clamp(max(d_fog, max(alt_mist, cave_fog)), 0.0, 0.94);
 
         var fog_col = mix(
-            mix(vec3<f32>(0.68, 0.84, 0.99), vec3<f32>(0.94, 0.56, 0.36), twilight),
-            vec3<f32>(0.072, 0.112, 0.215),
+            mix(vec3<f32>(0.42, 0.68, 0.96), vec3<f32>(0.92, 0.48, 0.28), twilight),
+            vec3<f32>(0.052, 0.088, 0.195),
             night
         );
         if is_spooky {
-            fog_col = mix(vec3<f32>(0.24, 0.23, 0.27), vec3<f32>(0.10, 0.04, 0.06), night);
+            fog_col = mix(vec3<f32>(0.22, 0.22, 0.26), vec3<f32>(0.10, 0.04, 0.06), night);
         }
         fog_col = mix(fog_col, vec3<f32>(0.025, 0.028, 0.038), cave_mask * 0.85);
-        fog_col = mix(fog_col, frame.fog_color, select(0.22, 0.08, is_spooky));
+        fog_col = mix(fog_col, frame.fog_color, select(0.14, 0.06, is_spooky));
         col = mix(col, fog_col, fog_amt);
     }
 
     // Smooth underwater / lava immersion grade.
     if frame.in_water > 0.01 {
-        col = mix(col, col * vec3<f32>(0.36, 0.78, 0.96) + vec3<f32>(0.02, 0.08, 0.14), clamp(frame.in_water * 0.65, 0.0, 0.65));
+        col = mix(col, col * vec3<f32>(0.32, 0.74, 0.94) + vec3<f32>(0.02, 0.07, 0.13), clamp(frame.in_water * 0.62, 0.0, 0.62));
     }
     if frame.in_lava > 0.01 {
         col = mix(col, vec3<f32>(0.95, 0.32, 0.06), clamp(frame.in_lava * 0.72, 0.0, 0.72));
     }
 
-    // Visual style color grade.
+    // Proper gamma->linear ACES filmic tonemap->gamma (api = 0.1 operates in sRGB/gamma space!).
+    let exp_gain = select(select(0.90, 0.94, visual_style == 1u), 0.86, visual_style == 2u);
+    var lin = pow(max(col, vec3<f32>(0.0)), vec3<f32>(2.2)) * exp_gain;
+    lin = fn_aces(lin);
+    col = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+
+    // Visual style saturation / mood finish in gamma space.
     let lum = fn_lum(col);
     if visual_style == 0u {
-        // Reimagined: clean, vibrant vanilla-friendly look.
-        col = mix(vec3<f32>(lum), col, 1.16) * 1.04;
+        col = mix(vec3<f32>(lum), col, 1.14);
     } else if visual_style == 1u {
-        // Unbound: crisp, richer cinematic contrast.
-        col = mix(vec3<f32>(lum), col, 1.24) * 1.07;
+        col = mix(vec3<f32>(lum), col, 1.22);
     } else {
-        // Spooky: desaturated eerie moonlight & subtle vignette.
-        col = mix(vec3<f32>(lum), col, 0.68) * vec3<f32>(0.94, 0.95, 1.06);
+        col = mix(vec3<f32>(lum), col, 0.70) * vec3<f32>(0.93, 0.94, 1.05);
         let vig = smoothstep(0.35, 0.95, length(input.uv - vec2<f32>(0.5)) * 1.45);
         col = col * (1.0 - vig * 0.36);
     }
 
-    // Single-pass ACES filmic tonemap + bitwise 4x4 Bayer dithering (zero 8-bit banding).
-    col = fn_aces(col);
+    // Bitwise 4x4 Bayer dithering (zero 8-bit banding).
     let dither = fn_bayer4(vec2<i32>(input.pixel)) * (1.0 / 255.0);
     return vec4<f32>(clamp(col + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
