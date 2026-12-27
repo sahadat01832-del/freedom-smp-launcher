@@ -9,7 +9,7 @@ on:
       version:
         description: 'PC release version (without pc-v prefix)'
         required: false
-        default: '2.5.3'
+        default: '2.6.0'
       publish_release:
         description: 'Create/update GitHub Release on this repository'
         type: boolean
@@ -136,11 +136,12 @@ jobs:
       - name: Package Linux portable archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '2.5.3' }}"
+          ver="${{ inputs.version || '2.6.0' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-x64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/x86_64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
           chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
+          cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
           cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
@@ -210,12 +211,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.5.3" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.6.0" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-x64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
           New-Item -ItemType Directory -Force -Path "$dst\assets\shaderpacks", "$dst\assets\starter_skins" | Out-Null
           Copy-Item "target\x86_64-pc-windows-msvc\release\horizon-client.exe" "$dst\Freedom-SMP-Launcher.exe"
+          Copy-Item ".local\android\gradle-assets\engine-data.zip" "$dst\assets\engine-data.zip"
           Copy-Item ".local\android\gradle-assets\shaderpacks\freedom_native.hshader" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\shaderpacks\catalog.json" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\starter_skins\*.png" "$dst\assets\starter_skins\"
@@ -273,7 +275,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '2.5.3' }}"
+          ver="${{ inputs.version || '2.6.0' }}"
           tag="pc-v${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist-out/* --clobber -R "$GITHUB_REPOSITORY"

@@ -570,10 +570,13 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
         crate::resource_install::extract(&home.join("engine-data.zip"), &stage)?;
         report(InstallStage::WorldData, 0, 0);
         crate::android_resources::rebuild(&stage)?;
-        report(InstallStage::Controls, 0, 0);
-        crate::android_resources::controls_with_progress(&stage, |done, total| {
-            report(InstallStage::Controls, done, total)
-        })?;
+        #[cfg(target_os = "android")]
+        {
+            report(InstallStage::Controls, 0, 0);
+            crate::android_resources::controls_with_progress(&stage, |done, total| {
+                report(InstallStage::Controls, done, total)
+            })?;
+        }
         report(InstallStage::Finalize, 0, 0);
         fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
         // Android can evict cache files under storage pressure. The verified
@@ -581,7 +584,7 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
         fs::write(stage.join("asset-index.json"), serde_json::to_vec(&index)?)
             .map_err(|error| format!("Could not save prepared asset index: {error}"))?;
         if !stage.join("horizon-resources.json").is_file() {
-            return Err("APK has no engine data for this version".into());
+            return Err("Missing bundled engine data for this version".into());
         }
         if cfg!(feature = "audio") {
             fs::write(stage.join("audio-complete.json"), b"{}")?;

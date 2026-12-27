@@ -1,9 +1,10 @@
 //! Freedom SMP Launcher — Native Rust Pre-Game Desktop UI (`Windows x64` + `Linux x64`).
 //!
-//! Renders a flat-dark Obsidian desktop launcher using `horizon_client::ui_theme::Ui`
-//! (bundled fonts + GPU-accelerated `wgpu`), so it launches crisply even before Minecraft
-//! 26.3 resources are configured. Clicking `PLAY FREEDOM SMP` persists all settings and
-//! hands off straight into the native `horizon-client` engine.
+//! Renders a flagship Obsidian-Navy desktop launcher using `horizon_client::ui_theme::Ui`
+//! (bundled fonts + GPU-accelerated `wgpu`). On first run with no game files, clicking
+//! `DOWNLOAD & PLAY` fetches Minecraft 26.3 Lite (< 90 MB, SHA-1 verified) directly from
+//! Mojang HTTPS servers via `official_install`, prepares world registries from the bundled
+//! `engine-data.zip`, and auto-joins Freedom SMP in one click.
 
 use super::*;
 use horizon_client::freedom_pc::{
@@ -13,31 +14,43 @@ use horizon_client::freedom_pc::{
     skins::{self, FaceCache, SKIN_GROUPS},
     voice,
 };
-use horizon_client::ui_theme::{Face, Ui, color};
+use horizon_client::official_install::{InstallProgress, InstallStage};
+use horizon_client::shader_pack_list::{self, Entry as ShaderEntry, Kind as ShaderKind};
+use horizon_client::ui_theme::{Face, GradientDirection, Icon, Ui, color};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 
-// Flat-dark Obsidian Palette (matching FreedomGlassKit v2.5)
-const BG_CANVAS: u32 = color::hex(0x0A0E15, 255);
-const BG_SIDEBAR: u32 = color::hex(0x0F141E, 255);
-const BG_HEADER: u32 = color::hex(0x0D121B, 255);
-const BG_CARD: u32 = color::hex(0x141A26, 255);
-const BG_CARD_SEL: u32 = color::hex(0x1B2436, 255);
-const BG_INPUT: u32 = color::hex(0x0B0F17, 255);
-const BG_BTN: u32 = color::hex(0x1E293B, 255);
-const BG_BTN_HOVER: u32 = color::hex(0x28354C, 255);
-const BORDER_SUBTLE: u32 = color::hex(0x222E42, 255);
+// Flagship Obsidian-Navy Palette
+const BG_CANVAS: u32 = color::hex(0x070B13, 255);
+const BG_SIDEBAR: u32 = color::hex(0x0B101B, 255);
+const BG_HEADER: u32 = color::hex(0x0A0F1A, 255);
+const BG_CARD: u32 = color::hex(0x101726, 255);
+const BG_CARD_HOVER: u32 = color::hex(0x151E31, 255);
+const BG_CARD_SEL: u32 = color::hex(0x18243A, 255);
+const BG_INPUT: u32 = color::hex(0x080D16, 255);
+const BG_BTN: u32 = color::hex(0x1A2538, 255);
+const BG_BTN_HOVER: u32 = color::hex(0x24324B, 255);
+const BORDER_SUBTLE: u32 = color::hex(0xFFFFFF, 22);
+const BORDER_STRONG: u32 = color::hex(0xFFFFFF, 46);
+
 const ACCENT: u32 = color::hex(0xF59E0B, 255);
 const ACCENT_HOVER: u32 = color::hex(0xFBBF24, 255);
-const ON_ACCENT: u32 = color::hex(0x0B1120, 255);
+const ACCENT_SOFT: u32 = color::hex(0xF59E0B, 34);
+const ACCENT_BORDER: u32 = color::hex(0xF59E0B, 145);
+const ON_ACCENT: u32 = color::hex(0x090D16, 255);
+
 const EMERALD: u32 = color::hex(0x10B981, 255);
+const EMERALD_SOFT: u32 = color::hex(0x10B981, 32);
 const SKY: u32 = color::hex(0x38BDF8, 255);
+const SKY_SOFT: u32 = color::hex(0x38BDF8, 32);
 const CORAL: u32 = color::hex(0xEF4444, 255);
+const CORAL_BG: u32 = color::hex(0x3B161B, 255);
+
 const TEXT: u32 = color::hex(0xF8FAFC, 255);
-const TEXT_SEC: u32 = color::hex(0x94A3B8, 255);
-const TEXT_MUTED: u32 = color::hex(0x64748B, 255);
+const TEXT_SEC: u32 = color::hex(0xCBD5E1, 255);
+const TEXT_MUTED: u32 = color::hex(0x7C8EA6, 255);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
@@ -73,13 +86,24 @@ impl NavPage {
     }
     fn subtitle(self) -> &'static str {
         match self {
-            NavPage::Home => "Join Freedom SMP, account, live server status & PC changelog",
-            NavPage::Shaders => "Freedom Native WGSL shader with instant Tier & Style controls",
-            NavPage::Mods => "Built-in official mods & local resource pack management",
+            NavPage::Home => "One-click play, live server status, player profile & updates",
+            NavPage::Shaders => "Freedom Native WGSL shader + Java (.zip / Iris / OptiFine) packs",
+            NavPage::Mods => "Built-in performance mods & local resource pack management",
             NavPage::Skins => "30+ starter wardrobe skins + custom PNG import (Android/PC synced)",
-            NavPage::Graphics => "Backend, render scale, VSync/FPS cap, PipelineCache & iGPU tuning",
-            NavPage::Voice => "Desktop 3D & Team Voice settings for pumpkin-voice-relay",
-            NavPage::Updates => "Auto-updater checks freedom-smp-config for new PC releases",
+            NavPage::Graphics => "Backend, render scale, VSync/FPS cap, PipelineCache & RAM tuning",
+            NavPage::Voice => "Desktop 3D & Team Voice settings with per-server isolation",
+            NavPage::Updates => "Checks freedom-smp-config for new PC releases & server bridge",
+        }
+    }
+    fn icon(self) -> Icon {
+        match self {
+            NavPage::Home => Icon::Play,
+            NavPage::Shaders => Icon::Shaders,
+            NavPage::Mods => Icon::Mods,
+            NavPage::Skins => Icon::Skins,
+            NavPage::Graphics => Icon::Monitor,
+            NavPage::Voice => Icon::Settings,
+            NavPage::Updates => Icon::Installed,
         }
     }
 }
@@ -88,7 +112,6 @@ impl NavPage {
 enum EditField {
     None,
     Username,
-    TeamName,
     ResourcesPath,
 }
 
@@ -97,6 +120,7 @@ enum ClickAct {
     Nav(NavPage),
     PlaySmp,
     LaunchMenu,
+    RetryInstall,
     ToggleAutoJoin,
     CancelAutoJoin,
     FocusField(EditField),
@@ -110,6 +134,7 @@ enum ClickAct {
     StepFog(i8),
     OpenShaderDir,
     ImportShader,
+    RefreshShaders,
     ToggleMod(String),
     OpenModsDir,
     OpenPacksDir,
@@ -140,6 +165,11 @@ enum ClickAct {
     OpenUrl(String),
     CopyText(String, String),
     ToggleFullscreen,
+}
+
+enum InstallEvent {
+    Progress(InstallProgress),
+    Done(std::result::Result<PathBuf, String>),
 }
 
 pub(super) enum LaunchOutcome {
@@ -194,9 +224,12 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(5);
 
-    let initial_resources = freedom_pc::resolve_resources_dir(&options.resources, &cfg.custom_resources_path);
-    // Keep startup instant on 4 GB Windows PCs: run mic enumeration, shader check,
-    // crash report scan/upload, and server polls asynchronously on background threads.
+    let initial_resources =
+        freedom_pc::resolve_resources_dir(&options.resources, &cfg.custom_resources_path);
+    let shader_packs = shader_pack_list::scan(&home.join("shaderpacks"));
+
+    // Keep startup instant on 4 GB PCs: run mic enumeration, shader check,
+    // crash report scan/upload, and server polls asynchronously.
     let (status_tx, status_rx) = mpsc::channel();
     let (cfg_tx, cfg_rx) = mpsc::channel();
     let (skin_tx, skin_rx) = mpsc::channel();
@@ -212,24 +245,20 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         cfg.server_port,
     );
     spawn_remote_cfg_fetch(cfg_tx.clone());
-    {
-        let _ = std::thread::Builder::new()
-            .name("freedom-pc-mics".into())
-            .spawn(move || {
-                let _ = mic_tx.send(voice::list_input_devices());
-            });
-    }
-    {
-        let sp = home.join("shaderpacks/freedom_native.hshader");
-        let _ = std::thread::Builder::new()
-            .name("freedom-pc-shader-check".into())
-            .spawn(move || {
-                let _ = shader_tx.send(check_bundled_shader(&sp, shader_installed));
-            });
-    }
+    let _ = std::thread::Builder::new()
+        .name("freedom-pc-mics".into())
+        .spawn(move || {
+            let _ = mic_tx.send(voice::list_input_devices());
+        });
+    let sp = home.join("shaderpacks/freedom_native.hshader");
+    let _ = std::thread::Builder::new()
+        .name("freedom-pc-shader-check".into())
+        .spawn(move || {
+            let _ = shader_tx.send(check_bundled_shader(&sp, shader_installed));
+        });
 
     let mut app = PcLauncherApp {
-        home: home.clone(),
+        home,
         cfg,
         page: NavPage::Home,
         window: None,
@@ -245,7 +274,15 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         focus: EditField::None,
         fullscreen: false,
         resources_dir: initial_resources,
+        installing: false,
+        install_rx: None,
+        install_stage: String::new(),
+        install_done: 0,
+        install_total: 0,
+        install_error: None,
+        pending_launch: None,
         shader_check_text: "Checking shader...".to_owned(),
+        shader_packs,
         mic_devices: Vec::new(),
         mic_rx,
         shader_rx,
@@ -289,7 +326,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         return Err(err);
     }
 
-    // Persist final desktop settings into options.txt & freedom-pc.json.
+    let home = app.home.clone();
     app.cfg.save(&home);
     app.cfg.write_native_shader_options(&home.join("shaderpacks"));
     app.cfg.apply_to_settings(settings);
@@ -307,7 +344,6 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         .renderer
         .as_ref()
         .map_or_else(String::new, |r| r.info.name.clone());
-    // Release the launcher's winit window, Vulkan device, and audio handles before spawning/execing.
     drop(app);
 
     match outcome {
@@ -316,7 +352,6 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
             join_smp,
             resources,
         } => {
-            // Fire non-blocking server activity telemetry (matches Android /api/security/activity).
             let target_srv = if join_smp {
                 server_addr.clone()
             } else {
@@ -335,8 +370,8 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
                         &target_srv,
                     );
                 });
-            // winit forbids creating a second EventLoop in the same process, so hand off to a fresh
-            // game process with FREEDOM_SKIP_LAUNCHER=1 instead of returning into game.rs's loop.
+            // winit forbids creating a second EventLoop in one process, so hand off to a fresh
+            // game process with FREEDOM_SKIP_LAUNCHER=1.
             let exe = std::env::current_exe()?;
             let mut cmd = std::process::Command::new(exe);
             cmd.current_dir(&home);
@@ -440,7 +475,15 @@ struct PcLauncherApp {
     focus: EditField,
     fullscreen: bool,
     resources_dir: Option<PathBuf>,
+    installing: bool,
+    install_rx: Option<Receiver<InstallEvent>>,
+    install_stage: String,
+    install_done: u64,
+    install_total: u64,
+    install_error: Option<String>,
+    pending_launch: Option<bool>,
     shader_check_text: String,
+    shader_packs: Vec<ShaderEntry>,
     mic_devices: Vec<String>,
     mic_rx: Receiver<Vec<String>>,
     shader_rx: Receiver<String>,
@@ -486,7 +529,136 @@ impl PcLauncherApp {
             .map_or([1160, 720], |r| [r.config.width, r.config.height])
     }
 
-    fn poll_bg(&mut self) {
+    fn refresh_shader_packs(&mut self) {
+        self.shader_packs = shader_pack_list::scan(&self.home.join("shaderpacks"));
+    }
+
+    fn active_shader_meta(&self) -> (&'static str, u32, String) {
+        let name = self.cfg.shader_pack.trim();
+        if name.is_empty() {
+            return ("OFF", TEXT_MUTED, "Vanilla Rendering".to_owned());
+        }
+        if name == "freedom_native.hshader" {
+            let tier = SHADER_TIERS[usize::from(self.cfg.shader_tier.min(2))];
+            let style = SHADER_STYLES[usize::from(self.cfg.shader_style.min(2))];
+            return ("NATIVE", ACCENT, format!("Freedom Native • {tier} ({style})"));
+        }
+        if name.to_ascii_lowercase().ends_with(".hshader") {
+            return ("NATIVE", ACCENT, name.to_owned());
+        }
+        if let Some(entry) = self.shader_packs.iter().find(|e| e.file == name) {
+            return match entry.kind {
+                ShaderKind::Classic => ("JAVA .ZIP", SKY, entry.title.clone()),
+                ShaderKind::Horizon => ("NATIVE", ACCENT, entry.title.clone()),
+            };
+        }
+        ("JAVA .ZIP", SKY, name.to_owned())
+    }
+
+    fn start_install(&mut self, pending_launch: Option<bool>) {
+        if self.installing {
+            if pending_launch.is_some() {
+                self.pending_launch = pending_launch;
+            }
+            return;
+        }
+        if !freedom_pc::has_engine_data(&self.home) {
+            self.install_error = Some(
+                "Bundled engine data is missing. Please extract the full launcher archive.".to_owned(),
+            );
+            self.show_toast("Missing engine-data.zip in launcher folder", CORAL);
+            return;
+        }
+        let _ = freedom_pc::install_bundled_assets(&self.home, &self.cfg);
+        let (tx, rx) = mpsc::channel();
+        let home = self.home.clone();
+        self.installing = true;
+        self.install_rx = Some(rx);
+        self.install_stage = "Connecting to Mojang...".to_owned();
+        self.install_done = 0;
+        self.install_total = 0;
+        self.install_error = None;
+        self.pending_launch = pending_launch;
+        self.dirty = true;
+
+        let spawned = std::thread::Builder::new()
+            .name("freedom-pc-installer".into())
+            .spawn(move || {
+                let res = horizon_client::official_install::install_with_progress(&home, |p| {
+                    let _ = tx.send(InstallEvent::Progress(p));
+                });
+                let event = match res {
+                    Ok(()) => {
+                        let target = home
+                            .join(".local/horizon-client")
+                            .join(horizon_core::VANILLA_VERSION);
+                        match freedom_pc::resolve_resources_dir(&target, "") {
+                            Some(dir) => InstallEvent::Done(Ok(dir)),
+                            None => InstallEvent::Done(Err(
+                                freedom_pc::verify_resources_dir(&target)
+                                    .err()
+                                    .unwrap_or_else(|| "Downloaded game files failed verification".to_owned()),
+                            )),
+                        }
+                    }
+                    Err(e) => InstallEvent::Done(Err(e.to_string())),
+                };
+                let _ = tx.send(event);
+            });
+        if let Err(e) = spawned {
+            self.installing = false;
+            self.install_rx = None;
+            self.install_error = Some(format!("Could not start downloader: {e}"));
+        }
+    }
+
+    fn poll_bg(&mut self) -> Option<bool> {
+        let mut auto_launch = None;
+        if let Some(rx) = self.install_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(InstallEvent::Progress(p)) => {
+                        self.install_stage = match p.stage {
+                            InstallStage::Download => "Downloading Minecraft 26.3 Lite".to_owned(),
+                            other => other.label().to_owned(),
+                        };
+                        self.install_done = p.done;
+                        self.install_total = p.total;
+                        self.dirty = true;
+                    }
+                    Ok(InstallEvent::Done(Ok(dir))) => {
+                        self.installing = false;
+                        self.install_error = None;
+                        self.resources_dir = Some(dir.clone());
+                        self.cfg.custom_resources_path = dir.display().to_string();
+                        self.cfg.save(&self.home);
+                        self.show_toast("Minecraft 26.3 ready! Launching...", EMERALD);
+                        auto_launch = self.pending_launch.take();
+                        keep = false;
+                        break;
+                    }
+                    Ok(InstallEvent::Done(Err(err))) => {
+                        self.installing = false;
+                        self.install_error = Some(err);
+                        self.show_toast("Download failed — click Retry", CORAL);
+                        keep = false;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.installing = false;
+                        self.install_error =
+                            Some("Download stopped unexpectedly. Please retry.".to_owned());
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.install_rx = Some(rx);
+            }
+        }
         while let Ok(st) = self.status_rx.try_recv() {
             self.status = Some(st);
             self.dirty = true;
@@ -520,10 +692,7 @@ impl PcLauncherApp {
                     self.cfg.security_udp_port = rc.security_udp_port;
                 }
                 if rc.update_available {
-                    self.show_toast(
-                        format!("Update available: PC v{}", rc.pc_version),
-                        SKY,
-                    );
+                    self.show_toast(format!("Update available: PC v{}", rc.pc_version), SKY);
                 }
                 self.remote_cfg = Some(rc);
                 self.dirty = true;
@@ -542,6 +711,7 @@ impl PcLauncherApp {
                 self.cfg.server_port,
             );
         }
+        auto_launch
     }
 
     fn sync_skin_bg(&self, png_bytes: Vec<u8>) {
@@ -572,24 +742,63 @@ impl PcLauncherApp {
         }
     }
 
-    fn btn(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, label: &str, primary: bool, act: ClickAct) {
+    #[allow(clippy::too_many_arguments)]
+    fn btn(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        primary: bool,
+        icon: Option<Icon>,
+        act: ClickAct,
+    ) {
         let hovered = hit_rect(ui.cursor, [x, y, w, h]);
         let (fill, ink) = if primary {
             (if hovered { ACCENT_HOVER } else { ACCENT }, ON_ACCENT)
         } else {
             (if hovered { BG_BTN_HOVER } else { BG_BTN }, TEXT)
         };
+        if primary && hovered {
+            ui.rounded(x - 1.5, y - 1.5, w + 3.0, h + 3.0, 10.0, ACCENT_SOFT);
+        }
         ui.rounded(x, y, w, h, 8.0, fill);
         if !primary {
-            ui.border(x, y, w, h, 8.0, BORDER_SUBTLE);
+            ui.border(x, y, w, h, 8.0, if hovered { BORDER_STRONG } else { BORDER_SUBTLE });
         }
-        let fit = ui.fit_text(Face::Medium, 12.0, label, w - 16.0);
-        let tw = ui.measure(Face::Medium, 12.0, &fit);
-        ui.text(Face::Medium, 12.0, x + (w - tw) * 0.5, y + (h - 17.0) * 0.5, ink, &fit);
+        let icon_w = if icon.is_some() { 18.0 } else { 0.0 };
+        let font_sz = if h >= 40.0 { 12.5 } else { 11.5 };
+        let fit = ui.fit_text(Face::SemiBold, font_sz, label, (w - 18.0 - icon_w).max(10.0));
+        let tw = ui.measure(Face::SemiBold, font_sz, &fit);
+        let content_x = x + (w - (tw + icon_w)) * 0.5;
+        if let Some(ic) = icon {
+            ui.icon(ic, content_x, y + (h - 14.0) * 0.5, 14.0, ink);
+        }
+        ui.text(
+            Face::SemiBold,
+            font_sz,
+            content_x + icon_w,
+            y + (h - 16.0) * 0.5,
+            ink,
+            &fit,
+        );
         self.hits.push(([x, y, w, h], act));
     }
 
-    fn chip(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, label: &str, selected: bool, act: ClickAct) {
+    #[allow(clippy::too_many_arguments)]
+    fn chip(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        selected: bool,
+        act: ClickAct,
+    ) {
         let hovered = hit_rect(ui.cursor, [x, y, w, h]);
         let fill = if selected {
             ACCENT
@@ -600,19 +809,51 @@ impl PcLauncherApp {
         };
         let ink = if selected { ON_ACCENT } else { TEXT_SEC };
         ui.rounded(x, y, w, h, 7.0, fill);
-        ui.border(x, y, w, h, 7.0, if selected { ACCENT } else { BORDER_SUBTLE });
+        ui.border(
+            x,
+            y,
+            w,
+            h,
+            7.0,
+            if selected {
+                ACCENT
+            } else if hovered {
+                BORDER_STRONG
+            } else {
+                BORDER_SUBTLE
+            },
+        );
         let fit = ui.fit_text(Face::Medium, 11.0, label, w - 10.0);
         let tw = ui.measure(Face::Medium, 11.0, &fit);
         ui.text(Face::Medium, 11.0, x + (w - tw) * 0.5, y + (h - 15.0) * 0.5, ink, &fit);
         self.hits.push(([x, y, w, h], act));
     }
 
-    fn toggle_row(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, desc: &str, on: bool, act: ClickAct) {
-        ui.rounded(x, y, w, 46.0, 9.0, BG_CARD);
-        ui.border(x, y, w, 46.0, 9.0, BORDER_SUBTLE);
-        ui.text(Face::Medium, 12.5, x + 14.0, y + 7.0, TEXT, title);
-        let d = ui.fit_text(Face::Regular, 10.5, desc, w - 90.0);
-        ui.text(Face::Regular, 10.5, x + 14.0, y + 25.0, TEXT_MUTED, &d);
+    fn badge(&self, ui: &mut Ui, x: f32, y: f32, text: &str, fg: u32, bg: u32) -> f32 {
+        let bw = (ui.measure(Face::SemiBold, 9.0, text) + 14.0).max(36.0);
+        ui.rounded(x, y, bw, 18.0, 9.0, bg);
+        ui.text(Face::SemiBold, 9.0, x + 7.0, y + 3.0, fg, text);
+        bw
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn toggle_row(
+        &mut self,
+        ui: &mut Ui,
+        x: f32,
+        y: f32,
+        w: f32,
+        title: &str,
+        desc: &str,
+        on: bool,
+        act: ClickAct,
+    ) {
+        let hovered = hit_rect(ui.cursor, [x, y, w, 46.0]);
+        ui.rounded(x, y, w, 46.0, 10.0, if hovered { BG_CARD_HOVER } else { BG_CARD });
+        ui.border(x, y, w, 46.0, 10.0, if hovered { BORDER_STRONG } else { BORDER_SUBTLE });
+        ui.text(Face::Medium, 12.5, x + 15.0, y + 7.0, TEXT, title);
+        let d = ui.fit_text(Face::Regular, 10.5, desc, w - 92.0);
+        ui.text(Face::Regular, 10.5, x + 15.0, y + 25.0, TEXT_MUTED, &d);
         let sw_x = x + w - 58.0;
         let sw_y = y + 12.0;
         ui.rounded(sw_x, sw_y, 42.0, 22.0, 11.0, if on { EMERALD } else { BG_BTN });
@@ -626,69 +867,123 @@ impl PcLauncherApp {
         let (w, h) = (ui.w, ui.h);
         ui.fill(0.0, 0.0, w, h, BG_CANVAS);
 
-        // Sidebar
-        let side_w = 196.0f32.min(w * 0.28);
+        // Slim anchored sidebar
+        let side_w = 208.0f32.min(w * 0.25);
         ui.fill(0.0, 0.0, side_w, h, BG_SIDEBAR);
         ui.fill(side_w - 1.0, 0.0, 1.0, h, BORDER_SUBTLE);
 
-        // Brand mark
-        ui.rounded(16.0, 16.0, 32.0, 32.0, 8.0, ACCENT);
-        ui.text_centered(Face::SemiBold, 16.0, 32.0, 21.0, ON_ACCENT, "F");
-        ui.text(Face::SemiBold, 14.5, 56.0, 15.0, TEXT, "Freedom SMP");
-        ui.text(Face::Mono, 10.0, 56.0, 33.0, ACCENT, &format!("PC v{LAUNCHER_VERSION}"));
+        // Brand crest with subtle amber halo
+        ui.rounded(12.0, 12.0, 42.0, 42.0, 11.0, ACCENT_SOFT);
+        ui.rounded(15.0, 15.0, 36.0, 36.0, 9.0, ACCENT);
+        ui.text_centered(Face::SemiBold, 17.5, 33.0, 21.0, ON_ACCENT, "F");
+        ui.text(Face::SemiBold, 14.5, 59.0, 15.0, TEXT, "Freedom SMP");
+        self.badge(ui, 59.0, 34.0, &format!("PC v{LAUNCHER_VERSION}"), ACCENT, ACCENT_SOFT);
 
-        // Nav items
-        let mut ny = 70.0;
+        // Navigation rail
+        let mut ny = 74.0;
         for pg in NavPage::ALL {
             let active = self.page == pg;
-            let rect = [12.0, ny, side_w - 24.0, 34.0];
+            let rect = [12.0, ny, side_w - 24.0, 36.0];
             let hov = hit_rect(ui.cursor, rect);
-            if active || hov {
-                ui.rounded(rect[0], rect[1], rect[2], rect[3], 8.0, if active { BG_CARD_SEL } else { BG_CARD });
-                if active {
-                    ui.rounded(rect[0], rect[1] + 6.0, 3.0, 22.0, 1.5, ACCENT);
-                }
+            if active {
+                ui.rounded(rect[0], rect[1], rect[2], rect[3], 9.0, BG_CARD_SEL);
+                ui.border(rect[0], rect[1], rect[2], rect[3], 9.0, ACCENT_SOFT);
+                ui.rounded(rect[0], rect[1] + 7.0, 3.0, 22.0, 1.5, ACCENT);
+            } else if hov {
+                ui.rounded(rect[0], rect[1], rect[2], rect[3], 9.0, BG_CARD);
             }
+            let ic_col = if active { ACCENT } else { TEXT_MUTED };
+            ui.icon(pg.icon(), rect[0] + 12.0, rect[1] + 10.0, 15.0, ic_col);
             ui.text(
                 Face::Medium,
                 12.0,
-                rect[0] + 14.0,
-                rect[1] + 8.0,
+                rect[0] + 34.0,
+                rect[1] + 9.0,
                 if active { TEXT } else { TEXT_SEC },
                 pg.label(),
             );
             if pg == NavPage::Updates
                 && self.remote_cfg.as_ref().is_some_and(|c| c.update_available)
             {
-                ui.rounded(rect[0] + rect[2] - 18.0, rect[1] + 13.0, 8.0, 8.0, 4.0, EMERALD);
+                ui.rounded(rect[0] + rect[2] - 16.0, rect[1] + 14.0, 8.0, 8.0, 4.0, EMERALD);
             }
             self.hits.push((rect, ClickAct::Nav(pg)));
-            ny += 38.0;
+            ny += 41.0;
         }
 
-        // Bottom sidebar controls
-        self.btn(ui, 12.0, h - 82.0, side_w - 24.0, 30.0, "Open Game Folder", false, ClickAct::OpenGameDir);
+        // Bottom device RAM profile badge
+        let total_mb = freedom_pc::system_total_ram_mb();
+        let low_ram = total_mb > 0 && total_mb <= 5120;
+        let ram_gb = (total_mb as f32 / 1024.0).round() as u64;
+        let profile_txt = if ram_gb > 0 {
+            if low_ram {
+                format!("~{ram_gb} GB • Fast Mode")
+            } else {
+                format!("~{ram_gb} GB • Balanced")
+            }
+        } else {
+            "Auto-Tuned Profile".to_owned()
+        };
+        ui.rounded(12.0, h - 118.0, side_w - 24.0, 28.0, 7.0, BG_CARD);
+        ui.border(12.0, h - 118.0, side_w - 24.0, 28.0, 7.0, BORDER_SUBTLE);
+        ui.rounded(22.0, h - 108.0, 7.0, 7.0, 3.5, if low_ram { ACCENT } else { EMERALD });
+        let pfit = ui.fit_text(Face::Mono, 9.5, &profile_txt, side_w - 50.0);
+        ui.text(Face::Mono, 9.5, 34.0, h - 110.0, TEXT_SEC, &pfit);
+
+        self.btn(
+            ui,
+            12.0,
+            h - 82.0,
+            side_w - 24.0,
+            31.0,
+            "Open Folder",
+            false,
+            Some(Icon::Folder),
+            ClickAct::OpenGameDir,
+        );
         self.btn(
             ui,
             12.0,
             h - 44.0,
             side_w - 24.0,
-            30.0,
-            if self.fullscreen { "Windowed (F11)" } else { "Fullscreen (F11)" },
+            31.0,
+            if self.fullscreen {
+                "Windowed (F11)"
+            } else {
+                "Fullscreen (F11)"
+            },
             false,
+            None,
             ClickAct::ToggleFullscreen,
         );
 
-        // Header
+        // Main content viewport (clipped cleanly beneath header bar)
         let cx = side_w;
         let cw = w - side_w;
+        let content_x = cx + 22.0;
+        let content_y = 74.0 - self.scroll;
+        let content_w = cw - 44.0;
+        ui.clipped([cx, 58.0, cw, (h - 58.0).max(0.0)], |ui| {
+            match self.page {
+                NavPage::Home => self.draw_home(ui, content_x, content_y, content_w),
+                NavPage::Shaders => self.draw_shaders(ui, content_x, content_y, content_w),
+                NavPage::Mods => self.draw_mods(ui, content_x, content_y, content_w),
+                NavPage::Skins => self.draw_skins(ui, content_x, content_y, content_w),
+                NavPage::Graphics => self.draw_graphics(ui, content_x, content_y, content_w),
+                NavPage::Voice => self.draw_voice(ui, content_x, content_y, content_w),
+                NavPage::Updates => self.draw_updates(ui, content_x, content_y, content_w),
+            }
+        });
+        // Drop any clickable hit regions that scrolled up behind the header bar
+        self.hits.retain(|(r, _)| r[0] < cx || r[1] >= 58.0);
+
+        // Crisp top header bar
         ui.fill(cx, 0.0, cw, 58.0, BG_HEADER);
         ui.fill(cx, 57.0, cw, 1.0, BORDER_SUBTLE);
         ui.text(Face::SemiBold, 17.0, cx + 22.0, 11.0, TEXT, self.page.label());
-        let sub = ui.fit_text(Face::Regular, 11.0, self.page.subtitle(), cw - 340.0);
-        ui.text(Face::Regular, 11.0, cx + 22.0, 33.0, TEXT_MUTED, &sub);
+        let sub = ui.fit_text(Face::Regular, 10.5, self.page.subtitle(), (cw - 360.0).max(80.0));
+        ui.text(Face::Regular, 10.5, cx + 22.0, 34.0, TEXT_MUTED, &sub);
 
-        // Live server status pill in header
         let (st_col, st_txt) = match &self.status {
             Some(s) if s.online => (
                 EMERALD,
@@ -697,9 +992,9 @@ impl PcLauncherApp {
             Some(_) => (CORAL, "Server offline".to_owned()),
             None => (TEXT_MUTED, "Checking server...".to_owned()),
         };
-        let pill_w = 186.0;
+        let pill_w = 188.0;
         let px = cx + cw - pill_w - 150.0;
-        if px > cx + 200.0 {
+        if px > cx + 210.0 {
             ui.rounded(px, 15.0, pill_w, 28.0, 14.0, BG_CARD);
             ui.border(px, 15.0, pill_w, 28.0, 14.0, BORDER_SUBTLE);
             ui.rounded(px + 11.0, 25.0, 8.0, 8.0, 4.0, st_col);
@@ -707,7 +1002,6 @@ impl PcLauncherApp {
             ui.text(Face::Medium, 10.5, px + 25.0, 21.0, TEXT, &fit);
         }
 
-        // Skin + Username badge in header
         let ux = cx + cw - 140.0;
         ui.rounded(ux, 13.0, 124.0, 32.0, 16.0, BG_CARD);
         ui.border(ux, 13.0, 124.0, 32.0, 16.0, BORDER_SUBTLE);
@@ -720,50 +1014,13 @@ impl PcLauncherApp {
         ui.text(Face::Medium, 11.0, ux + 32.0, 21.0, TEXT, &ulabel);
         self.hits.push(([ux, 13.0, 124.0, 32.0], ClickAct::Nav(NavPage::Skins)));
 
-        // Content viewport (drawn before sidebar/header backdrop edges for crisp scroll clipping)
-        let body = [cx + 22.0, 72.0, cw - 44.0, h - 88.0];
-        let content_x = body[0];
-        let content_y = body[1] - self.scroll;
-        let content_w = body[2];
-        match self.page {
-            NavPage::Home => self.draw_home(ui, content_x, content_y, content_w),
-            NavPage::Shaders => self.draw_shaders(ui, content_x, content_y, content_w),
-            NavPage::Mods => self.draw_mods(ui, content_x, content_y, content_w),
-            NavPage::Skins => self.draw_skins(ui, content_x, content_y, content_w),
-            NavPage::Graphics => self.draw_graphics(ui, content_x, content_y, content_w),
-            NavPage::Voice => self.draw_voice(ui, content_x, content_y, content_w),
-            NavPage::Updates => self.draw_updates(ui, content_x, content_y, content_w),
-        }
-        // Keep scrolled content cleanly clipped below header bar.
-        ui.fill(cx, 0.0, cw, 58.0, BG_HEADER);
-        ui.fill(cx, 57.0, cw, 1.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 17.0, cx + 22.0, 11.0, TEXT, self.page.label());
-        ui.text(Face::Regular, 11.0, cx + 22.0, 33.0, TEXT_MUTED, &sub);
-        if px > cx + 200.0 {
-            ui.rounded(px, 15.0, pill_w, 28.0, 14.0, BG_CARD);
-            ui.border(px, 15.0, pill_w, 28.0, 14.0, BORDER_SUBTLE);
-            ui.rounded(px + 11.0, 25.0, 8.0, 8.0, 4.0, st_col);
-            let fit = ui.fit_text(Face::Medium, 10.5, &st_txt, pill_w - 30.0);
-            ui.text(Face::Medium, 10.5, px + 25.0, 21.0, TEXT, &fit);
-        }
-        ui.rounded(ux, 13.0, 124.0, 32.0, 16.0, BG_CARD);
-        ui.border(ux, 13.0, 124.0, 32.0, 16.0, BORDER_SUBTLE);
-        if let Some(head) = self.faces.get(&self.home, &self.cfg.skin_id) {
-            skins::draw_head(ui, ux + 6.0, 19.0, 20.0, &head);
-        } else {
-            ui.rounded(ux + 6.0, 19.0, 20.0, 20.0, 4.0, ACCENT);
-        }
-        ui.text(Face::Medium, 11.0, ux + 32.0, 21.0, TEXT, &ulabel);
-        self.hits.retain(|(r, _)| r[0] < cx || r[1] >= 58.0);
-        self.hits.push(([ux, 13.0, 124.0, 32.0], ClickAct::Nav(NavPage::Skins)));
-
         // Toast pill
         if let Some((msg, col, until)) = &self.toast {
             if Instant::now() < *until {
-                let tw = (ui.measure(Face::Medium, 11.5, msg) + 32.0).min(cw - 40.0);
+                let tw = (ui.measure(Face::Medium, 11.5, msg) + 34.0).min(cw - 40.0);
                 let tx = cx + (cw - tw) * 0.5;
                 let ty = h - 46.0;
-                ui.rounded(tx, ty, tw, 32.0, 16.0, color::hex(0x0F172A, 245));
+                ui.rounded(tx, ty, tw, 32.0, 16.0, color::hex(0x0D1422, 245));
                 ui.border(tx, ty, tw, 32.0, 16.0, *col);
                 let fit = ui.fit_text(Face::Medium, 11.5, msg, tw - 20.0);
                 ui.text_centered(Face::Medium, 11.5, tx + tw * 0.5, ty + 8.0, TEXT, &fit);
@@ -773,157 +1030,379 @@ impl PcLauncherApp {
         }
     }
 
+    fn draw_hero_art(&self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
+        // Twilight sky gradient clipped to the banner frame
+        ui.clipped([x, y, w, h], |ui| {
+            ui.fill_gradient(
+                x,
+                y,
+                w,
+                h,
+                GradientDirection::Vertical,
+                color::hex(0x0A152B, 255),
+                color::hex(0x2B1F2E, 255),
+                Some((0.55, color::hex(0x162544, 255))),
+                24,
+            );
+            // Subtle deterministic star field across the upper sky
+            const STARS: [(f32, f32, f32, u8); 14] = [
+                (0.56, 0.12, 2.0, 145), (0.63, 0.22, 1.5, 110), (0.71, 0.09, 2.0, 170),
+                (0.79, 0.18, 1.5, 125), (0.86, 0.11, 2.5, 185), (0.93, 0.24, 1.5, 115),
+                (0.67, 0.30, 1.5, 95),  (0.75, 0.28, 2.0, 130), (0.89, 0.33, 1.5, 100),
+                (0.50, 0.16, 1.5, 85),  (0.42, 0.10, 1.5, 75),  (0.96, 0.14, 2.0, 140),
+                (0.61, 0.07, 1.5, 95),  (0.83, 0.26, 1.5, 90),
+            ];
+            for (fx, fy, sz, alpha) in STARS {
+                ui.rounded(x + w * fx, y + h * fy, sz, sz, sz * 0.5, color::hex(0xF8FAFC, alpha));
+            }
+            // Layered amber sunset glow behind stylized voxel hills
+            let sun_x = x + w * 0.78;
+            let sun_y = y + h * 0.56;
+            for (r, col) in [
+                (118.0, color::hex(0xF59E0B, 18)),
+                (82.0, color::hex(0xF59E0B, 34)),
+                (52.0, color::hex(0xFBBF24, 62)),
+                (30.0, color::hex(0xFDE68A, 195)),
+            ] {
+                ui.rounded(sun_x - r, sun_y - r, r * 2.0, r * 2.0, r, col);
+            }
+            // Far voxel mountain ridge
+            let far_col = color::hex(0x162038, 255);
+            for (fx, fw, fh) in [
+                (0.52, 0.09, 0.28), (0.59, 0.11, 0.42), (0.68, 0.08, 0.34),
+                (0.75, 0.12, 0.46), (0.85, 0.09, 0.37), (0.92, 0.10, 0.30),
+            ] {
+                let bx = x + w * fx;
+                let bh = h * fh;
+                let by = y + h - bh;
+                ui.fill(bx, by, w * fw, bh, far_col);
+                ui.fill(bx, by, w * fw, 2.0, color::hex(0xF59E0B, 42));
+            }
+            // Near obsidian foreground blocks
+            let near_col = color::hex(0x0B1221, 255);
+            for (fx, fw, fh) in [
+                (0.46, 0.08, 0.14), (0.53, 0.11, 0.22), (0.63, 0.10, 0.18),
+                (0.71, 0.09, 0.25), (0.79, 0.13, 0.20), (0.90, 0.12, 0.26),
+            ] {
+                let bx = x + w * fx;
+                let bh = h * fh;
+                ui.fill(bx, y + h - bh, w * fw, bh, near_col);
+            }
+            // Warm bottom vignette + subtle left readability shade
+            ui.fill_gradient(
+                x,
+                y,
+                w * 0.62,
+                h,
+                GradientDirection::Horizontal,
+                color::hex(0x070B13, 210),
+                color::hex(0x070B13, 0),
+                None,
+                12,
+            );
+            ui.fill(x, y + h - 3.0, w, 3.0, color::hex(0xF59E0B, 55));
+        });
+        ui.stroke_rounded(x, y, w, h, 14.0, 1.0, BORDER_STRONG);
+    }
+
     fn draw_home(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
-        // Hero play card
-        ui.rounded(x, y, w, 140.0, 12.0, BG_CARD);
-        ui.border(x, y, w, 140.0, 12.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 20.0, x + 22.0, y + 18.0, TEXT, "Freedom SMP — PC Edition");
+        let hero_h = 196.0;
+        self.draw_hero_art(ui, x, y, w, hero_h);
+
+        // Top badge pill inside Hero
+        let bw = self.badge(ui, x + 24.0, y + 20.0, "MINECRAFT 26.3  •  CROSS-PLAY", SKY, color::hex(0x0B1221, 210));
+        let _ = bw;
+
+        ui.text(Face::SemiBold, 28.0, x + 24.0, y + 46.0, TEXT, "Freedom SMP");
         ui.text(
             Face::Regular,
             12.0,
-            x + 22.0,
-            y + 46.0,
+            x + 24.0,
+            y + 82.0,
             TEXT_SEC,
-            "100% Native Rust Desktop Client • Vulkan / DX12 / OpenGL • Android + PC Cross-Play",
+            "Native Desktop Client  •  Java & Native Shaders  •  3D Voice",
         );
 
-        let play_label = if let Some(at) = self.auto_join_at {
-            let secs = at.saturating_duration_since(Instant::now()).as_secs() + 1;
-            format!("AUTO-JOINING IN {secs}s...")
-        } else {
-            "PLAY FREEDOM SMP".to_owned()
-        };
-        self.btn(ui, x + 22.0, y + 82.0, 210.0, 40.0, &play_label, true, ClickAct::PlaySmp);
-        self.btn(ui, x + 244.0, y + 82.0, 140.0, 40.0, "Open Title Menu", false, ClickAct::LaunchMenu);
-        if self.auto_join_at.is_some() {
-            self.btn(ui, x + 396.0, y + 82.0, 96.0, 40.0, "Cancel", false, ClickAct::CancelAutoJoin);
-        }
+        // Action area: Live Downloader bar OR Error retry OR 1-Click Play
+        let ay = y + 118.0;
+        if self.installing {
+            let bar_w = (w - 48.0).max(200.0);
+            let frac = if self.install_total > 0 {
+                (self.install_done as f32 / self.install_total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.rounded(x + 24.0, ay, bar_w, 54.0, 10.0, color::hex(0x080D16, 225));
+            ui.border(x + 24.0, ay, bar_w, 54.0, 10.0, ACCENT_BORDER);
+            let stage_fit = ui.fit_text(Face::SemiBold, 11.5, &self.install_stage, bar_w - 170.0);
+            ui.text(Face::SemiBold, 11.5, x + 38.0, ay + 9.0, TEXT, &stage_fit);
+            let stats = if self.install_total > 0 {
+                format!(
+                    "{:.1} / {:.1} MB  ({:.0}%)",
+                    self.install_done as f32 / 1_048_576.0,
+                    self.install_total as f32 / 1_048_576.0,
+                    frac * 100.0
+                )
+            } else {
+                "Please wait...".to_owned()
+            };
+            let st_w = ui.measure(Face::Mono, 10.5, &stats);
+            ui.text(Face::Mono, 10.5, x + 24.0 + bar_w - st_w - 14.0, ay + 10.0, ACCENT, &stats);
 
-        // Auto-Join toggle pill
-        let aj_x = x + w - 196.0;
-        ui.rounded(aj_x, y + 82.0, 174.0, 40.0, 8.0, BG_INPUT);
-        ui.border(aj_x, y + 82.0, 174.0, 40.0, 8.0, BORDER_SUBTLE);
-        ui.text(Face::Medium, 11.5, aj_x + 12.0, y + 94.0, TEXT, "Auto-Join SMP");
-        let sw_x = aj_x + 120.0;
-        ui.rounded(sw_x, y + 91.0, 42.0, 22.0, 11.0, if self.cfg.auto_join_smp { EMERALD } else { BG_BTN });
-        ui.rounded(if self.cfg.auto_join_smp { sw_x + 22.0 } else { sw_x + 3.0 }, y + 94.0, 16.0, 16.0, 8.0, TEXT);
-        self.hits.push(([aj_x, y + 82.0, 174.0, 40.0], ClickAct::ToggleAutoJoin));
+            let tr_x = x + 38.0;
+            let tr_y = ay + 34.0;
+            let tr_w = bar_w - 28.0;
+            ui.rounded(tr_x, tr_y, tr_w, 10.0, 5.0, BG_BTN);
+            if self.install_total > 0 {
+                let fw = (tr_w * frac).max(10.0);
+                ui.rounded(tr_x, tr_y, fw, 10.0, 5.0, if frac > 0.92 { EMERALD } else { ACCENT });
+            } else {
+                let seg_w = (tr_w * 0.28).max(40.0);
+                let t = (self.started.elapsed().as_secs_f32() * 1.1).fract();
+                let sx = tr_x + (tr_w - seg_w) * t;
+                ui.rounded(sx, tr_y, seg_w, 10.0, 5.0, ACCENT);
+            }
+        } else if let Some(err) = self.install_error.clone() {
+            self.btn(
+                ui,
+                x + 24.0,
+                ay,
+                192.0,
+                42.0,
+                "RETRY DOWNLOAD",
+                true,
+                Some(Icon::Play),
+                ClickAct::RetryInstall,
+            );
+            self.btn(
+                ui,
+                x + 228.0,
+                ay,
+                148.0,
+                42.0,
+                "Select Folder",
+                false,
+                Some(Icon::Folder),
+                ClickAct::BrowseResources,
+            );
+            let efit = ui.fit_text(Face::Regular, 10.5, &err, w - 48.0);
+            ui.text(Face::Regular, 10.5, x + 24.0, ay + 48.0, CORAL, &efit);
+        } else {
+            let ready = self.resources_dir.is_some();
+            let play_label = if let Some(at) = self.auto_join_at {
+                let secs = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                format!("JOINING IN {secs}s...")
+            } else if ready {
+                "PLAY FREEDOM SMP".to_owned()
+            } else {
+                "DOWNLOAD & PLAY".to_owned()
+            };
+            self.btn(
+                ui,
+                x + 24.0,
+                ay,
+                226.0,
+                44.0,
+                &play_label,
+                true,
+                Some(Icon::Play),
+                ClickAct::PlaySmp,
+            );
+            self.btn(
+                ui,
+                x + 262.0,
+                ay,
+                130.0,
+                44.0,
+                "Title Menu",
+                false,
+                None,
+                ClickAct::LaunchMenu,
+            );
+            if self.auto_join_at.is_some() {
+                self.btn(ui, x + 404.0, ay, 88.0, 44.0, "Cancel", false, None, ClickAct::CancelAutoJoin);
+            }
 
-        // Account & Skin + Prepared Resources row
-        let half = (w - 14.0) * 0.5;
-        let r1y = y + 154.0;
-        ui.rounded(x, r1y, half, 118.0, 10.0, BG_CARD);
-        ui.border(x, r1y, half, 118.0, 10.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 13.0, x + 16.0, r1y + 12.0, TEXT, "Account & Skin Preview");
-        if let Some(head) = self.faces.get(&self.home, &self.cfg.skin_id) {
-            skins::draw_head(ui, x + 16.0, r1y + 42.0, 56.0, &head);
-        } else {
-            ui.rounded(x + 16.0, r1y + 42.0, 56.0, 56.0, 8.0, BG_BTN);
-        }
-        let ubox = [x + 86.0, r1y + 44.0, half - 104.0, 32.0];
-        let u_active = self.focus == EditField::Username;
-        ui.rounded(ubox[0], ubox[1], ubox[2], ubox[3], 6.0, BG_INPUT);
-        ui.border(ubox[0], ubox[1], ubox[2], ubox[3], 6.0, if u_active { ACCENT } else { BORDER_SUBTLE });
-        let utext = if u_active {
-            format!("{}|", self.cfg.username)
-        } else {
-            self.cfg.username.clone()
-        };
-        let ufit = ui.fit_text(Face::Medium, 12.0, &utext, ubox[2] - 16.0);
-        ui.text(Face::Medium, 12.0, ubox[0] + 10.0, ubox[1] + 8.0, TEXT, &ufit);
-        self.hits.push((ubox, ClickAct::FocusField(EditField::Username)));
-        let skin_meta = format!("Skin: {} ({})", self.cfg.skin_id.trim_end_matches(".png"), self.cfg.skin_model);
-        let sm_fit = ui.fit_text(Face::Regular, 10.5, &skin_meta, half - 104.0);
-        ui.text(Face::Regular, 10.5, x + 86.0, r1y + 84.0, TEXT_MUTED, &sm_fit);
+            // Auto-Join toggle pill on right side of hero banner
+            let aj_x = x + w - 196.0;
+            let aj_fits = if self.auto_join_at.is_some() {
+                aj_x > x + 506.0
+            } else {
+                aj_x > x + 406.0
+            };
+            if aj_fits {
+                ui.rounded(aj_x, ay + 2.0, 172.0, 40.0, 9.0, color::hex(0x080D16, 210));
+                ui.border(aj_x, ay + 2.0, 172.0, 40.0, 9.0, BORDER_SUBTLE);
+                ui.text(Face::Medium, 11.0, aj_x + 12.0, ay + 14.0, TEXT, "Auto-Join SMP");
+                let sw_x = aj_x + 118.0;
+                ui.rounded(sw_x, ay + 11.0, 42.0, 22.0, 11.0, if self.cfg.auto_join_smp { EMERALD } else { BG_BTN });
+                ui.rounded(
+                    if self.cfg.auto_join_smp { sw_x + 22.0 } else { sw_x + 3.0 },
+                    ay + 14.0,
+                    16.0,
+                    16.0,
+                    8.0,
+                    TEXT,
+                );
+                self.hits.push(([aj_x, ay + 2.0, 172.0, 40.0], ClickAct::ToggleAutoJoin));
+            }
 
-        // Resources status card
-        let rx = x + half + 14.0;
-        ui.rounded(rx, r1y, half, 118.0, 10.0, BG_CARD);
-        ui.border(rx, r1y, half, 118.0, 10.0, if self.resources_dir.is_some() { BORDER_SUBTLE } else { ACCENT });
-        ui.text(Face::SemiBold, 13.0, rx + 16.0, r1y + 12.0, TEXT, "Minecraft 26.3 Resources");
-        let (res_col, res_msg) = match &self.resources_dir {
-            Some(p) => (EMERALD, format!("Ready: {}", p.display())),
-            None => (ACCENT, "Missing 26.3 resources — select prepared folder or install Horizon".to_owned()),
-        };
-        let rfit = ui.fit_text(Face::Regular, 10.5, &res_msg, half - 32.0);
-        ui.text(Face::Regular, 10.5, rx + 16.0, r1y + 34.0, res_col, &rfit);
-        if self.focus == EditField::ResourcesPath {
-            let pbox = [rx + 16.0, r1y + 52.0, half - 32.0, 22.0];
-            ui.rounded(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, BG_INPUT);
-            ui.border(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, ACCENT);
-            let ptxt = ui.fit_text(Face::Mono, 9.5, &format!("{}|", self.cfg.custom_resources_path), pbox[2] - 12.0);
-            ui.text(Face::Mono, 9.5, pbox[0] + 6.0, pbox[1] + 4.0, TEXT, &ptxt);
-            ui.text(Face::Regular, 9.0, rx + 16.0, r1y + 78.0, TEXT_MUTED, "Paste path with Ctrl+V, then press Enter");
-            self.btn(ui, rx + 16.0, r1y + 92.0, 120.0, 22.0, "Select Folder", false, ClickAct::BrowseResources);
-        } else {
-            self.btn(ui, rx + 16.0, r1y + 62.0, 126.0, 32.0, "Select Folder...", false, ClickAct::BrowseResources);
-            self.btn(ui, rx + 150.0, r1y + 62.0, 102.0, 32.0, "Paste Path", false, ClickAct::FocusField(EditField::ResourcesPath));
-            if self.resources_dir.is_none() {
-                self.btn(
-                    ui,
-                    rx + 260.0,
-                    r1y + 62.0,
-                    (half - 276.0).max(96.0),
-                    32.0,
-                    "Get Horizon",
-                    true,
-                    ClickAct::OpenUrl("https://playhorizon.dev/".to_owned()),
+            if !ready {
+                ui.text(
+                    Face::Regular,
+                    10.5,
+                    x + 24.0,
+                    ay + 50.0,
+                    TEXT_SEC,
+                    "One-click official Mojang download (< 90 MB) • No Java or extra launcher needed",
                 );
             }
         }
 
-        // PC Changelog + Shortcut cheat sheet (+ previous crash banner when present)
-        let r2y = r1y + 132.0;
-        if let Some((cname, _)) = &self.last_crash {
-            ui.rounded(x, r2y, w, 36.0, 8.0, color::hex(0x451A1A, 255));
-            ui.border(x, r2y, w, 36.0, 8.0, CORAL);
-            let cf = ui.fit_text(Face::Medium, 11.0, &format!("Last crash captured ({cname}) — uploaded to Freedom Hub when online"), w - 180.0);
-            ui.text(Face::Medium, 11.0, x + 14.0, r2y + 10.0, TEXT, &cf);
-            self.btn(ui, x + w - 150.0, r2y + 5.0, 138.0, 26.0, "Copy Crash Log", false, ClickAct::CopyLastCrash);
+        // 3-Card Dashboard Row
+        let r1y = y + hero_h + 14.0;
+        let card_h = 116.0;
+        let gap = 14.0;
+        let cw3 = (w - gap * 2.0) / 3.0;
+
+        // Card 1: Player & Skin
+        ui.rounded(x, r1y, cw3, card_h, 11.0, BG_CARD);
+        ui.border(x, r1y, cw3, card_h, 11.0, BORDER_SUBTLE);
+        ui.text(Face::SemiBold, 12.0, x + 14.0, r1y + 11.0, TEXT, "Player & Skin");
+        if let Some(head) = self.faces.get(&self.home, &self.cfg.skin_id) {
+            skins::draw_head(ui, x + 14.0, r1y + 39.0, 52.0, &head);
+        } else {
+            ui.rounded(x + 14.0, r1y + 39.0, 52.0, 52.0, 8.0, BG_BTN);
         }
-        let cly = if self.last_crash.is_some() { r2y + 46.0 } else { r2y };
-        ui.rounded(x, cly, w, 210.0, 10.0, BG_CARD);
-        ui.border(x, cly, w, 210.0, 10.0, BORDER_SUBTLE);
+        self.hits.push(([x + 14.0, r1y + 39.0, 52.0, 52.0], ClickAct::Nav(NavPage::Skins)));
+        let ubox = [x + 76.0, r1y + 41.0, cw3 - 90.0, 30.0];
+        let u_active = self.focus == EditField::Username;
+        ui.rounded(ubox[0], ubox[1], ubox[2], ubox[3], 6.0, BG_INPUT);
+        ui.border(ubox[0], ubox[1], ubox[2], ubox[3], 6.0, if u_active { ACCENT } else { BORDER_SUBTLE });
+        let utext = if u_active { format!("{}|", self.cfg.username) } else { self.cfg.username.clone() };
+        let ufit = ui.fit_text(Face::Medium, 11.5, &utext, ubox[2] - 14.0);
+        ui.text(Face::Medium, 11.5, ubox[0] + 8.0, ubox[1] + 7.0, TEXT, &ufit);
+        self.hits.push((ubox, ClickAct::FocusField(EditField::Username)));
+        let skin_meta = format!("{} • {}", self.cfg.skin_id.trim_end_matches(".png"), self.cfg.skin_model);
+        let sm_fit = ui.fit_text(Face::Regular, 10.0, &skin_meta, cw3 - 90.0);
+        ui.text(Face::Regular, 10.0, x + 76.0, r1y + 79.0, TEXT_MUTED, &sm_fit);
+
+        // Card 2: Active Shader
+        let sx = x + cw3 + gap;
+        let (skind, scol, sname) = self.active_shader_meta();
+        ui.rounded(sx, r1y, cw3, card_h, 11.0, BG_CARD);
+        ui.border(sx, r1y, cw3, card_h, 11.0, BORDER_SUBTLE);
+        ui.text(Face::SemiBold, 12.0, sx + 14.0, r1y + 11.0, TEXT, "Active Shader");
+        self.badge(ui, sx + 14.0, r1y + 37.0, skind, scol, if scol == SKY { SKY_SOFT } else if scol == ACCENT { ACCENT_SOFT } else { BG_BTN });
+        let sfit = ui.fit_text(Face::Medium, 11.5, &sname, cw3 - 28.0);
+        ui.text(Face::Medium, 11.5, sx + 14.0, r1y + 60.0, TEXT, &sfit);
+        self.btn(ui, sx + 14.0, r1y + 82.0, (cw3 - 28.0).min(132.0), 24.0, "Configure Shaders", false, None, ClickAct::Nav(NavPage::Shaders));
+
+        // Card 3: Game Files
+        let gx = x + (cw3 + gap) * 2.0;
+        let res_ready = self.resources_dir.is_some();
+        ui.rounded(gx, r1y, cw3, card_h, 11.0, BG_CARD);
+        ui.border(gx, r1y, cw3, card_h, 11.0, if res_ready { BORDER_SUBTLE } else { ACCENT_BORDER });
+        ui.text(Face::SemiBold, 12.0, gx + 14.0, r1y + 11.0, TEXT, "Game Files");
+        if self.focus == EditField::ResourcesPath {
+            let pbox = [gx + 14.0, r1y + 36.0, cw3 - 28.0, 26.0];
+            ui.rounded(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, BG_INPUT);
+            ui.border(pbox[0], pbox[1], pbox[2], pbox[3], 5.0, ACCENT);
+            let ptxt = ui.fit_text(Face::Mono, 9.5, &format!("{}|", self.cfg.custom_resources_path), pbox[2] - 10.0);
+            ui.text(Face::Mono, 9.5, pbox[0] + 6.0, pbox[1] + 6.0, TEXT, &ptxt);
+            ui.text(Face::Regular, 9.0, gx + 14.0, r1y + 66.0, TEXT_MUTED, "Ctrl+V to paste, then Enter");
+            self.btn(ui, gx + 14.0, r1y + 82.0, 108.0, 24.0, "Select Folder", false, None, ClickAct::BrowseResources);
+        } else {
+            if res_ready {
+                self.badge(ui, gx + 14.0, r1y + 37.0, "VERIFIED • READY", EMERALD, EMERALD_SOFT);
+            } else {
+                self.badge(ui, gx + 14.0, r1y + 37.0, "AUTO-DOWNLOAD READY", ACCENT, ACCENT_SOFT);
+            }
+            let rmsg = match &self.resources_dir {
+                Some(p) => p.display().to_string(),
+                None => "Minecraft 26.3 Lite (~90 MB)".to_owned(),
+            };
+            let rfit = ui.fit_text(Face::Mono, 9.5, &rmsg, cw3 - 28.0);
+            ui.text(Face::Mono, 9.5, gx + 14.0, r1y + 61.0, TEXT_SEC, &rfit);
+            let half_b = (cw3 - 36.0) * 0.5;
+            self.btn(ui, gx + 14.0, r1y + 82.0, half_b, 24.0, if res_ready { "Change Folder" } else { "Select Folder" }, false, None, ClickAct::BrowseResources);
+            self.btn(ui, gx + 22.0 + half_b, r1y + 82.0, half_b, 24.0, "Paste Path", false, None, ClickAct::FocusField(EditField::ResourcesPath));
+        }
+
+        // Optional crash alert strip
+        let mut r2y = r1y + card_h + 14.0;
+        if let Some((cname, _)) = &self.last_crash {
+            ui.rounded(x, r2y, w, 36.0, 9.0, CORAL_BG);
+            ui.border(x, r2y, w, 36.0, 9.0, CORAL);
+            let cf = ui.fit_text(
+                Face::Medium,
+                11.0,
+                &format!("Last crash captured ({cname}) — uploaded to Freedom Hub when online"),
+                w - 176.0,
+            );
+            ui.text(Face::Medium, 11.0, x + 14.0, r2y + 10.0, TEXT, &cf);
+            self.btn(ui, x + w - 150.0, r2y + 5.0, 138.0, 26.0, "Copy Crash Log", false, Some(Icon::Copy), ClickAct::CopyLastCrash);
+            r2y += 46.0;
+        }
+
+        // Compact What's New + Keycap shortcut bar
+        ui.rounded(x, r2y, w, 212.0, 11.0, BG_CARD);
+        ui.border(x, r2y, w, 212.0, 11.0, BORDER_SUBTLE);
         ui.text(
             Face::SemiBold,
             13.0,
-            x + 16.0,
-            cly + 12.0,
+            x + 18.0,
+            r2y + 13.0,
             TEXT,
-            &format!("PC Edition v{LAUNCHER_VERSION} Changelog & Keybinds"),
+            &format!("What's New in PC Edition v{LAUNCHER_VERSION}"),
         );
-        let mut cy = cly + 38.0;
+        let mut cy = r2y + 39.0;
         for line in PC_CHANGELOG {
-            let f = ui.fit_text(Face::Regular, 11.0, &format!("•  {line}"), w - 32.0);
-            ui.text(Face::Regular, 11.0, x + 16.0, cy, TEXT_SEC, &f);
+            ui.rounded(x + 18.0, cy + 5.0, 5.0, 5.0, 2.5, ACCENT);
+            let f = ui.fit_text(Face::Regular, 11.0, line, w - 48.0);
+            ui.text(Face::Regular, 11.0, x + 30.0, cy, TEXT_SEC, &f);
             cy += 20.0;
         }
-        ui.rounded(x + 16.0, cly + 166.0, w - 32.0, 30.0, 7.0, BG_INPUT);
-        ui.text(
-            Face::Mono,
-            10.5,
-            x + 26.0,
-            cly + 174.0,
-            SKY,
-            "Right Shift / F8: Freedom Hub  •  N: 2D/3D Map  •  V: Voice PTT/Toggle  •  M: Mute  •  F11: Fullscreen",
-        );
+        // Keycap strip
+        let mut kx = x + 18.0;
+        let ky = r2y + 168.0;
+        for (key, desc) in [
+            ("R-Shift / F8", "Hub"),
+            ("N", "Map"),
+            ("V", "Voice"),
+            ("M", "Mute"),
+            ("F11", "Fullscreen"),
+        ] {
+            let kw = ui.measure(Face::Mono, 10.0, key) + 14.0;
+            let dw = ui.measure(Face::Regular, 10.5, desc) + 14.0;
+            if kx + kw + dw > x + w - 14.0 {
+                break;
+            }
+            ui.rounded(kx, ky, kw, 26.0, 6.0, BG_INPUT);
+            ui.border(kx, ky, kw, 26.0, 6.0, BORDER_STRONG);
+            ui.text(Face::Mono, 10.0, kx + 7.0, ky + 6.0, SKY, key);
+            ui.text(Face::Regular, 10.5, kx + kw + 5.0, ky + 6.0, TEXT_SEC, desc);
+            kx += kw + dw + 10.0;
+        }
     }
 
     fn draw_shaders(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let active_native = self.cfg.shader_pack == "freedom_native.hshader";
-        ui.rounded(x, y, w, 152.0, 12.0, if active_native { BG_CARD_SEL } else { BG_CARD });
-        ui.border(x, y, w, 152.0, 12.0, if active_native { ACCENT } else { BORDER_SUBTLE });
+        ui.rounded(x, y, w, 158.0, 12.0, if active_native { BG_CARD_SEL } else { BG_CARD });
+        ui.border(x, y, w, 158.0, 12.0, if active_native { ACCENT_BORDER } else { BORDER_SUBTLE });
         ui.text(Face::SemiBold, 16.0, x + 18.0, y + 14.0, TEXT, "Freedom Native Shader");
-        ui.text(Face::Mono, 10.5, x + 18.0, y + 38.0, EMERALD, &self.shader_check_text);
+        self.badge(ui, x + 210.0, y + 16.0, "WGSL NATIVE", ACCENT, ACCENT_SOFT);
+        ui.text(Face::Mono, 10.0, x + 18.0, y + 39.0, EMERALD, &self.shader_check_text);
 
         self.btn(
             ui,
-            x + w - 280.0,
+            x + w - 278.0,
             y + 16.0,
-            130.0,
+            128.0,
             32.0,
             if active_native { "Active" } else { "Enable Native" },
             active_native,
+            None,
             ClickAct::SetShaderPack("freedom_native.hshader".to_owned()),
         );
         self.btn(
@@ -934,47 +1413,100 @@ impl PcLauncherApp {
             32.0,
             "OFF (Vanilla)",
             self.cfg.shader_pack.is_empty(),
+            None,
             ClickAct::SetShaderPack(String::new()),
         );
 
-        // Tier selector
-        ui.text(Face::Medium, 11.5, x + 18.0, y + 66.0, TEXT_SEC, "Performance Tier");
+        ui.text(Face::Medium, 11.0, x + 18.0, y + 66.0, TEXT_SEC, "Performance Tier");
         let mut tx = x + 18.0;
-        for (i, label) in SHADER_TIERS.iter().enumerate() {
+        let tw = ((w - 56.0) / 3.0).min(196.0);
+        for i in 0..3u8 {
             let extra = match i {
-                0 => "Fast (No Shadows)",
-                1 => "Balanced (512px) ★",
-                _ => "Ultra (1024px + Mirror)",
+                0 => "Fast • No Shadows",
+                1 => "Balanced • 512px",
+                _ => "Ultra • 1024px + Mirror",
             };
-            let _ = label;
-            self.chip(ui, tx, y + 86.0, 168.0, 32.0, extra, self.cfg.shader_tier == i as u8, ClickAct::SetShaderTier(i as u8));
-            tx += 178.0;
+            self.chip(ui, tx, y + 86.0, tw, 32.0, extra, self.cfg.shader_tier == i, ClickAct::SetShaderTier(i));
+            tx += tw + 10.0;
         }
 
-        // Style selector
-        ui.text(Face::Medium, 11.5, x + 18.0, y + 124.0, TEXT_MUTED, "Style:");
+        ui.text(Face::Medium, 11.0, x + 18.0, y + 128.0, TEXT_MUTED, "Style:");
         let mut sx = x + 64.0;
         for (i, label) in SHADER_STYLES.iter().enumerate() {
-            self.chip(ui, sx, y + 120.0, 112.0, 24.0, label, self.cfg.shader_style == i as u8, ClickAct::SetShaderStyle(i as u8));
+            self.chip(ui, sx, y + 124.0, 112.0, 24.0, label, self.cfg.shader_style == i as u8, ClickAct::SetShaderStyle(i as u8));
             sx += 120.0;
         }
 
-        let mut ry = y + 168.0;
+        let mut ry = y + 170.0;
         self.toggle_row(ui, x, ry, w, "Waving World", "Gentle wind animation on leaves, crops, plants and water", self.cfg.waving_world, ClickAct::ToggleWaving);
-        ry += 56.0;
+        ry += 54.0;
         self.toggle_row(ui, x, ry, w, "Quarter-Res Bloom", "Soft 0.25x glow on sun, torches, lava and glowing ores", self.cfg.bloom, ClickAct::ToggleBloom);
-        ry += 56.0;
+        ry += 54.0;
 
-        ui.rounded(x, ry, w, 46.0, 9.0, BG_CARD);
-        ui.border(x, ry, w, 46.0, 9.0, BORDER_SUBTLE);
-        ui.text(Face::Medium, 12.5, x + 14.0, ry + 13.0, TEXT, &format!("Atmospheric Fog Density: {:.1}", self.cfg.fog_density));
-        self.btn(ui, x + w - 120.0, ry + 8.0, 48.0, 30.0, "-", false, ClickAct::StepFog(-1));
-        self.btn(ui, x + w - 62.0, ry + 8.0, 48.0, 30.0, "+", false, ClickAct::StepFog(1));
+        ui.rounded(x, ry, w, 46.0, 10.0, BG_CARD);
+        ui.border(x, ry, w, 46.0, 10.0, BORDER_SUBTLE);
+        ui.text(Face::Medium, 12.5, x + 15.0, ry + 13.0, TEXT, &format!("Atmospheric Fog Density: {:.1}", self.cfg.fog_density));
+        self.btn(ui, x + w - 120.0, ry + 8.0, 48.0, 30.0, "-", false, None, ClickAct::StepFog(-1));
+        self.btn(ui, x + w - 62.0, ry + 8.0, 48.0, 30.0, "+", false, None, ClickAct::StepFog(1));
         ry += 62.0;
 
-        self.btn(ui, x, ry, 180.0, 36.0, "Open Shader Folder", false, ClickAct::OpenShaderDir);
-        self.btn(ui, x + 194.0, ry, 180.0, 36.0, "Import .hshader...", true, ClickAct::ImportShader);
-        ui.text(Face::Regular, 10.5, x + 390.0, ry + 11.0, TEXT_MUTED, "Tip: Drag & drop any .hshader onto this window");
+        // Java (.zip / Iris / OptiFine) & Native shader packs browser
+        ui.text(Face::SemiBold, 14.5, x, ry + 2.0, TEXT, "Installed Shader Packs");
+        if w >= 680.0 {
+            self.badge(ui, x + 176.0, ry + 4.0, "NATIVE + JAVA .ZIP", SKY, SKY_SOFT);
+        }
+        self.btn(ui, x + w - 384.0, ry, 188.0, 32.0, "Import (.zip / .hshader)", true, Some(Icon::Plus), ClickAct::ImportShader);
+        self.btn(ui, x + w - 186.0, ry, 112.0, 32.0, "Open Folder", false, Some(Icon::Folder), ClickAct::OpenShaderDir);
+        self.btn(ui, x + w - 64.0, ry, 64.0, 32.0, "Refresh", false, None, ClickAct::RefreshShaders);
+        ry += 38.0;
+        ui.text(
+            Face::Regular,
+            10.5,
+            x,
+            ry,
+            TEXT_MUTED,
+            "Supports Iris / OptiFine Java .zip packs (BSL, Complementary, MakeUp) & .hshader — drag & drop onto this window!",
+        );
+        ry += 22.0;
+
+        let packs = self.shader_packs.clone();
+        if packs.is_empty() {
+            ui.rounded(x, ry, w, 64.0, 10.0, BG_CARD);
+            ui.border(x, ry, w, 64.0, 10.0, BORDER_SUBTLE);
+            ui.text_centered(
+                Face::Regular,
+                11.5,
+                x + w * 0.5,
+                ry + 23.0,
+                TEXT_SEC,
+                "No shader packs found in shaderpacks/. Click \"Import (.zip / .hshader)\" or drag a pack here.",
+            );
+            return;
+        }
+        let cols = 2usize;
+        let gap = 12.0;
+        let card_w = (w - gap) / cols as f32;
+        for row in packs.chunks(cols) {
+            for (c, entry) in row.iter().enumerate() {
+                let cx = x + c as f32 * (card_w + gap);
+                let active = self.cfg.shader_pack == entry.file;
+                let hov = hit_rect(ui.cursor, [cx, ry, card_w, 60.0]);
+                ui.rounded(cx, ry, card_w, 60.0, 10.0, if active { BG_CARD_SEL } else if hov { BG_CARD_HOVER } else { BG_CARD });
+                ui.border(cx, ry, card_w, 60.0, 10.0, if active { ACCENT_BORDER } else if hov { BORDER_STRONG } else { BORDER_SUBTLE });
+                let (ktxt, kfg, kbg) = match entry.kind {
+                    ShaderKind::Classic => ("JAVA .ZIP", SKY, SKY_SOFT),
+                    ShaderKind::Horizon => ("NATIVE", ACCENT, ACCENT_SOFT),
+                };
+                let kw = self.badge(ui, cx + 12.0, ry + 10.0, ktxt, kfg, kbg);
+                if active {
+                    self.badge(ui, cx + 18.0 + kw, ry + 10.0, "ACTIVE", EMERALD, EMERALD_SOFT);
+                }
+                let tfit = ui.fit_text(Face::Medium, 12.0, &entry.title, card_w - 24.0);
+                ui.text(Face::Medium, 12.0, cx + 12.0, ry + 34.0, if active { TEXT } else { TEXT_SEC }, &tfit);
+                self.hits.push(([cx, ry, card_w, 60.0], ClickAct::SetShaderPack(entry.file.clone())));
+            }
+            ry += 70.0;
+        }
     }
 
     fn draw_mods(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -985,18 +1517,18 @@ impl PcLauncherApp {
             ry += 54.0;
         }
         ry += 10.0;
-        self.btn(ui, x, ry, 180.0, 36.0, "Open Mods Folder", false, ClickAct::OpenModsDir);
-        self.btn(ui, x + 194.0, ry, 210.0, 36.0, "Open Resource Packs Folder", false, ClickAct::OpenPacksDir);
+        self.btn(ui, x, ry, 182.0, 36.0, "Open Mods Folder", false, Some(Icon::Folder), ClickAct::OpenModsDir);
+        self.btn(ui, x + 194.0, ry, 218.0, 36.0, "Open Resource Packs", false, Some(Icon::Folder), ClickAct::OpenPacksDir);
     }
 
     fn draw_skins(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
-        self.btn(ui, x, y, 168.0, 34.0, "+ Import Skin (.png)", true, ClickAct::ImportSkin);
+        self.btn(ui, x, y, 176.0, 34.0, "Import Skin (.png)", true, Some(Icon::Plus), ClickAct::ImportSkin);
         let model_label = if self.cfg.skin_model == "slim" {
             "Model: Slim (Alex)"
         } else {
             "Model: Classic (Steve)"
         };
-        self.btn(ui, x + 180.0, y, 180.0, 34.0, model_label, false, ClickAct::ToggleSkinModel);
+        self.btn(ui, x + 188.0, y, 180.0, 34.0, model_label, false, None, ClickAct::ToggleSkinModel);
 
         let mut gx = x;
         let gy = y + 46.0;
@@ -1011,14 +1543,12 @@ impl PcLauncherApp {
         let card_w = (w - (cols as f32 - 1.0) * 10.0) / cols as f32;
         let mut sy = gy + 42.0;
         for row in entries.chunks(cols) {
-            if sy + 88.0 > ui.h - 10.0 {
-                break;
-            }
             for (c, entry) in row.iter().enumerate() {
                 let cx = x + c as f32 * (card_w + 10.0);
                 let sel = self.cfg.skin_id == entry.id;
-                ui.rounded(cx, sy, card_w, 84.0, 9.0, if sel { BG_CARD_SEL } else { BG_CARD });
-                ui.border(cx, sy, card_w, 84.0, 9.0, if sel { ACCENT } else { BORDER_SUBTLE });
+                let hov = hit_rect(ui.cursor, [cx, sy, card_w, 84.0]);
+                ui.rounded(cx, sy, card_w, 84.0, 10.0, if sel { BG_CARD_SEL } else if hov { BG_CARD_HOVER } else { BG_CARD });
+                ui.border(cx, sy, card_w, 84.0, 10.0, if sel { ACCENT_BORDER } else if hov { BORDER_STRONG } else { BORDER_SUBTLE });
                 if let Some(head) = self.faces.get(&self.home, &entry.id) {
                     skins::draw_head(ui, cx + (card_w - 40.0) * 0.5, sy + 12.0, 40.0, &head);
                 } else {
@@ -1034,11 +1564,11 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 236.0, 32.0, "Low-RAM 4GB Preset (Fast)", true, ClickAct::ApplyLowRamPreset);
-        self.btn(ui, x + 248.0, ry, 250.0, 32.0, "Ryzen / Vega iGPU Preset", false, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x, ry, 232.0, 32.0, "Low-RAM 4GB Preset (Fast)", true, None, ClickAct::ApplyLowRamPreset);
+        self.btn(ui, x + 244.0, ry, 232.0, 32.0, "Ryzen / Vega iGPU Preset", false, None, ClickAct::ApplyIgpuPreset);
         let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
         if total_gb > 0 {
-            ui.text(Face::Mono, 10.5, x + 512.0, ry + 8.0, TEXT_MUTED, &format!("Detected RAM: ~{total_gb} GB"));
+            ui.text(Face::Mono, 10.5, x + 490.0, ry + 8.0, TEXT_MUTED, &format!("Detected RAM: ~{total_gb} GB"));
         }
         ry += 44.0;
 
@@ -1048,7 +1578,7 @@ impl PcLauncherApp {
             self.chip(ui, bx, ry + 20.0, 100.0, 30.0, label, self.cfg.graphics_api == id, ClickAct::SetApi(id.to_owned()));
             bx += 110.0;
         }
-        ry += 62.0;
+        ry += 60.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Render Scale");
         let mut sx = x;
@@ -1056,7 +1586,7 @@ impl PcLauncherApp {
             self.chip(ui, sx, ry + 20.0, 68.0, 30.0, &format!("{pct}%"), self.cfg.render_scale == pct, ClickAct::SetRenderScale(pct));
             sx += 76.0;
         }
-        ry += 62.0;
+        ry += 60.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "VSync / Present Mode");
         let mut vx = x;
@@ -1064,7 +1594,7 @@ impl PcLauncherApp {
             self.chip(ui, vx, ry + 20.0, 128.0, 30.0, label, self.cfg.present_mode == id, ClickAct::SetPresent(id.to_owned()));
             vx += 138.0;
         }
-        ry += 62.0;
+        ry += 60.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "FPS Cap");
         let mut fx = x;
@@ -1073,7 +1603,7 @@ impl PcLauncherApp {
             self.chip(ui, fx, ry + 20.0, 74.0, 30.0, &lbl, self.cfg.max_fps == fps, ClickAct::SetMaxFps(fps));
             fx += 82.0;
         }
-        ry += 62.0;
+        ry += 60.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Render Distance (Chunks)");
         let mut dx = x;
@@ -1081,13 +1611,15 @@ impl PcLauncherApp {
             self.chip(ui, dx, ry + 20.0, 68.0, 30.0, &format!("{rd}"), self.cfg.render_distance == rd, ClickAct::SetRenderDist(rd));
             dx += 76.0;
         }
-        ry += 62.0;
+        ry += 60.0;
 
         self.toggle_row(ui, x, ry, w, "Persistent Vulkan PipelineCache", "Speeds up shader compilation on relaunch (self-healing)", self.cfg.pipeline_cache, ClickAct::TogglePipelineCache);
-        ry += 54.0;
+        ry += 53.0;
         self.toggle_row(ui, x, ry, w, "Top-Left XYZ + Facing HUD Pill", "Compact live coordinates overlay inside gameplay", self.cfg.show_xyz_hud, ClickAct::ToggleXyzHud);
-        ry += 54.0;
-        self.toggle_row(ui, x, ry, w, "Corner Minimap & FPS Pill", "Toggle crisp corner minimap + FPS readout", self.cfg.show_corner_minimap && self.cfg.show_fps_pill, ClickAct::ToggleCornerMap);
+        ry += 53.0;
+        self.toggle_row(ui, x, ry, w, "FPS Pill Overlay", "Live FPS counter readout in the HUD", self.cfg.show_fps_pill, ClickAct::ToggleFpsPill);
+        ry += 53.0;
+        self.toggle_row(ui, x, ry, w, "Corner Minimap", "Toggle crisp corner terrain minimap while playing", self.cfg.show_corner_minimap, ClickAct::ToggleCornerMap);
     }
 
     fn draw_voice(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -1097,12 +1629,12 @@ impl PcLauncherApp {
         } else {
             self.cfg.mic_device.clone()
         };
-        ui.rounded(x, ry, w, 52.0, 9.0, BG_CARD);
-        ui.border(x, ry, w, 52.0, 9.0, BORDER_SUBTLE);
-        ui.text(Face::Medium, 12.0, x + 14.0, ry + 8.0, TEXT, "Input Microphone (click to cycle)");
+        ui.rounded(x, ry, w, 52.0, 10.0, BG_CARD);
+        ui.border(x, ry, w, 52.0, 10.0, BORDER_SUBTLE);
+        ui.text(Face::Medium, 12.0, x + 15.0, ry + 8.0, TEXT, "Input Microphone (click to cycle)");
         let mf = ui.fit_text(Face::Mono, 11.0, &mic_label, w - 180.0);
-        ui.text(Face::Mono, 11.0, x + 14.0, ry + 28.0, SKY, &mf);
-        self.btn(ui, x + w - 134.0, ry + 11.0, 120.0, 30.0, "Switch Mic", false, ClickAct::CycleMicDevice);
+        ui.text(Face::Mono, 11.0, x + 15.0, ry + 28.0, SKY, &mf);
+        self.btn(ui, x + w - 134.0, ry + 11.0, 120.0, 30.0, "Switch Mic", false, None, ClickAct::CycleMicDevice);
         ry += 64.0;
 
         self.toggle_row(ui, x, ry, w, "Open-Mic Mode (Off = Push-to-Talk 'V')", "Toggle between hold-to-talk (V) and always-listening voice", self.cfg.voice_open_mic, ClickAct::ToggleOpenMic);
@@ -1115,11 +1647,11 @@ impl PcLauncherApp {
             ("Noise Gate", format!("{:.1}%", self.cfg.voice_noise_gate * 100.0), ClickAct::StepNoiseGate(-1), ClickAct::StepNoiseGate(1)),
             ("Speaker Volume", format!("{:.0}%", self.cfg.voice_speaker_vol * 100.0), ClickAct::StepSpeakerVol(-1), ClickAct::StepSpeakerVol(1)),
         ] {
-            ui.rounded(x, ry, w, 44.0, 9.0, BG_CARD);
-            ui.border(x, ry, w, 44.0, 9.0, BORDER_SUBTLE);
-            ui.text(Face::Medium, 12.0, x + 14.0, ry + 13.0, TEXT, &format!("{label}: {val_txt}"));
-            self.btn(ui, x + w - 118.0, ry + 7.0, 48.0, 30.0, "-", false, act_m);
-            self.btn(ui, x + w - 60.0, ry + 7.0, 48.0, 30.0, "+", false, act_p);
+            ui.rounded(x, ry, w, 44.0, 10.0, BG_CARD);
+            ui.border(x, ry, w, 44.0, 10.0, BORDER_SUBTLE);
+            ui.text(Face::Medium, 12.0, x + 15.0, ry + 13.0, TEXT, &format!("{label}: {val_txt}"));
+            self.btn(ui, x + w - 118.0, ry + 7.0, 48.0, 30.0, "-", false, None, act_m);
+            self.btn(ui, x + w - 60.0, ry + 7.0, 48.0, 30.0, "+", false, None, act_p);
             ry += 52.0;
         }
 
@@ -1153,7 +1685,7 @@ impl PcLauncherApp {
         };
         let fit = ui.fit_text(Face::Regular, 11.5, &msg, w - 36.0);
         ui.text(Face::Regular, 11.5, x + 18.0, y + 48.0, col, &fit);
-        self.btn(ui, x + 18.0, y + 88.0, 140.0, 34.0, "Check Again", false, ClickAct::CheckUpdates);
+        self.btn(ui, x + 18.0, y + 88.0, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
         if let Some(rc) = &self.remote_cfg {
             let url = if cfg!(target_os = "windows") {
                 rc.pc_windows_url.clone()
@@ -1161,23 +1693,24 @@ impl PcLauncherApp {
                 rc.pc_linux_url.clone()
             };
             if !url.is_empty() {
-                self.btn(ui, x + 170.0, y + 88.0, 180.0, 34.0, "Download Release", true, ClickAct::OpenUrl(url));
+                self.btn(ui, x + 170.0, y + 88.0, 180.0, 34.0, "Download Release", true, None, ClickAct::OpenUrl(url));
             }
         }
 
         let r2 = y + 166.0;
-        ui.rounded(x, r2, w, 108.0, 10.0, BG_CARD);
-        ui.border(x, r2, w, 108.0, 10.0, BORDER_SUBTLE);
+        ui.rounded(x, r2, w, 108.0, 11.0, BG_CARD);
+        ui.border(x, r2, w, 108.0, 11.0, BORDER_SUBTLE);
         ui.text(Face::SemiBold, 13.5, x + 18.0, r2 + 14.0, TEXT, "FreedomBridge.jar Plugin (for External Server Owners)");
         ui.text(Face::Regular, 11.0, x + 18.0, r2 + 38.0, TEXT_SEC, "Drop into Paper / Spigot / Purpur plugins/ — zero extra ports needed.");
         self.btn(
             ui,
             x + 18.0,
             r2 + 64.0,
-            180.0,
+            182.0,
             30.0,
             "Copy Plugin Link",
             true,
+            Some(Icon::Copy),
             ClickAct::CopyText(FREEDOM_BRIDGE_URL.to_owned(), "FreedomBridge link copied!".to_owned()),
         );
     }
@@ -1189,9 +1722,13 @@ impl PcLauncherApp {
                 self.page = p;
                 self.scroll = 0.0;
                 self.focus = EditField::None;
+                if p == NavPage::Shaders {
+                    self.refresh_shader_packs();
+                }
             }
             ClickAct::PlaySmp => self.try_launch(true, event_loop),
             ClickAct::LaunchMenu => self.try_launch(false, event_loop),
+            ClickAct::RetryInstall => self.start_install(self.pending_launch.or(Some(true))),
             ClickAct::ToggleAutoJoin => {
                 self.cfg.auto_join_smp = !self.cfg.auto_join_smp;
                 self.cfg.save(&self.home);
@@ -1200,7 +1737,7 @@ impl PcLauncherApp {
             ClickAct::FocusField(f) => self.focus = f,
             ClickAct::OpenGameDir => freedom_pc::open_folder(&self.home),
             ClickAct::BrowseResources => {
-                if let Some(p) = freedom_pc::pick_folder("Select prepared Minecraft 26.3 resources folder") {
+                if let Some(p) = freedom_pc::pick_folder("Select Minecraft 26.3 game files folder") {
                     let chosen = freedom_pc::resolve_resources_dir(&p, &p.display().to_string());
                     self.cfg.custom_resources_path = p.display().to_string();
                     self.resources_dir = chosen.clone();
@@ -1208,19 +1745,25 @@ impl PcLauncherApp {
                     if let Some(valid) = chosen {
                         self.cfg.custom_resources_path = valid.display().to_string();
                         self.cfg.save(&self.home);
-                        self.show_toast("Verified & linked Minecraft 26.3 resources!", EMERALD);
+                        self.install_error = None;
+                        self.show_toast("Verified & linked Minecraft 26.3 files!", EMERALD);
                     } else {
                         let reason = freedom_pc::verify_resources_dir(&p)
                             .err()
-                            .unwrap_or_else(|| "Missing horizon-resources.json".to_owned());
+                            .unwrap_or_else(|| "Folder missing required Minecraft 26.3 files".to_owned());
                         self.show_toast(reason, CORAL);
                     }
                 }
             }
             ClickAct::SetShaderPack(name) => {
-                self.cfg.shader_pack = name;
+                self.cfg.shader_pack = name.clone();
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
+                if name.is_empty() {
+                    self.show_toast("Shaders turned OFF (Vanilla)", TEXT_SEC);
+                } else {
+                    self.show_toast(format!("Active shader: {name}"), EMERALD);
+                }
             }
             ClickAct::SetShaderTier(t) => {
                 let idx = t.min(2);
@@ -1253,11 +1796,18 @@ impl PcLauncherApp {
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
             }
-            ClickAct::OpenShaderDir => freedom_pc::open_folder(&self.home.join("shaderpacks")),
+            ClickAct::OpenShaderDir => {
+                freedom_pc::open_folder(&self.home.join("shaderpacks"));
+                self.refresh_shader_packs();
+            }
             ClickAct::ImportShader => {
-                if let Some(p) = freedom_pc::pick_file("Import .hshader pack", "hshader") {
+                if let Some(p) = freedom_pc::pick_shader_file("Import shader pack (.zip or .hshader)") {
                     self.import_file(&p);
                 }
+            }
+            ClickAct::RefreshShaders => {
+                self.refresh_shader_packs();
+                self.show_toast(format!("Found {} shader pack(s)", self.shader_packs.len()), SKY);
             }
             ClickAct::ToggleMod(id) => {
                 if let Some(pos) = self.cfg.enabled_mods.iter().position(|m| m == &id) {
@@ -1331,7 +1881,7 @@ impl PcLauncherApp {
             ClickAct::ApplyLowRamPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.shader_tier = 0; // Fast (shadowless)
+                self.cfg.shader_tier = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.render_scale = 75;
@@ -1356,7 +1906,7 @@ impl PcLauncherApp {
             ClickAct::ApplyIgpuPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
                 self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.shader_tier = 1; // Balanced 512px shadows
+                self.cfg.shader_tier = 1;
                 self.cfg.render_scale = 90;
                 self.cfg.present_mode = "fifo".to_owned();
                 self.cfg.max_fps = 120;
@@ -1425,22 +1975,16 @@ impl PcLauncherApp {
 
     fn import_file(&mut self, path: &Path) {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "hshader" {
-            let Some(fname_os) = path.file_name() else {
-                self.show_toast("Invalid shader file path", CORAL);
-                return;
-            };
-            let dir = self.home.join("shaderpacks");
-            let _ = std::fs::create_dir_all(&dir);
-            let dst = dir.join(fname_os);
-            match std::fs::copy(path, &dst) {
-                Ok(_) => {
-                    let fname = dst.file_name().unwrap_or_default().to_string_lossy().to_string();
+        if ext == "hshader" || ext == "zip" {
+            match freedom_pc::import_shader_pack(&self.home, path) {
+                Ok((fname, is_java)) => {
                     self.cfg.shader_pack = fname.clone();
                     self.cfg.save(&self.home);
-                    self.show_toast(format!("Imported shader: {fname}"), EMERALD);
+                    self.refresh_shader_packs();
+                    let kind = if is_java { "Java shader" } else { "Native shader" };
+                    self.show_toast(format!("{kind} imported & enabled: {fname}"), EMERALD);
                 }
-                Err(e) => self.show_toast(format!("Shader import failed: {e}"), CORAL),
+                Err(e) => self.show_toast(e, CORAL),
             }
         } else if ext == "png" {
             match skins::import_custom_skin(&self.home, path) {
@@ -1465,8 +2009,11 @@ impl PcLauncherApp {
                 resources: res,
             };
             event_loop.exit();
+        } else if self.installing {
+            self.pending_launch = Some(join_smp);
+            self.show_toast("Downloading game files — will launch automatically!", SKY);
         } else {
-            self.show_toast("Select your prepared Minecraft 26.3 folder first (horizon-resources.json)", ACCENT);
+            self.start_install(Some(join_smp));
         }
     }
 
@@ -1496,7 +2043,6 @@ impl PcLauncherApp {
                 freedom_pc::current_ram_mb(),
                 freedom_pc::system_total_ram_mb(),
             );
-            // Send non-blocking device check-in & flush any previous crash report to Freedom Security Hub.
             if !self.smoke_test {
                 let home = self.home.clone();
                 let host = self.cfg.security_udp_host.clone();
@@ -1615,10 +2161,10 @@ impl ApplicationHandler for PcLauncherApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => y * 28.0,
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y * 30.0,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                self.scroll = (self.scroll - dy).clamp(0.0, 260.0);
+                self.scroll = (self.scroll - dy).clamp(0.0, 640.0);
                 self.dirty = true;
                 window.request_redraw();
             }
@@ -1661,15 +2207,13 @@ impl ApplicationHandler for PcLauncherApp {
                 } else if self.focus != EditField::None {
                     let max_len = match self.focus {
                         EditField::Username => 16,
-                        EditField::TeamName => 24,
                         EditField::ResourcesPath => 260,
                         EditField::None => unreachable!(),
                     };
-                    let is_paste = self.ctrl_held
-                        && event.physical_key == PhysicalKey::Code(KeyCode::KeyV);
+                    let is_paste =
+                        self.ctrl_held && event.physical_key == PhysicalKey::Code(KeyCode::KeyV);
                     let target = match self.focus {
                         EditField::Username => &mut self.cfg.username,
-                        EditField::TeamName => &mut self.cfg.voice_team_name,
                         EditField::ResourcesPath => &mut self.cfg.custom_resources_path,
                         EditField::None => unreachable!(),
                     };
@@ -1684,11 +2228,12 @@ impl ApplicationHandler for PcLauncherApp {
                             if let Some(valid) = found {
                                 self.cfg.custom_resources_path = valid.display().to_string();
                                 self.cfg.save(&self.home);
-                                self.show_toast("Verified & linked Minecraft 26.3 resources!", EMERALD);
+                                self.install_error = None;
+                                self.show_toast("Verified & linked Minecraft 26.3 files!", EMERALD);
                             } else {
                                 let err = freedom_pc::verify_resources_dir(Path::new(&raw))
                                     .err()
-                                    .unwrap_or_else(|| "Missing horizon-resources.json".to_owned());
+                                    .unwrap_or_else(|| "Folder missing required Minecraft 26.3 files".to_owned());
                                 self.show_toast(err, CORAL);
                             }
                         }
@@ -1719,7 +2264,13 @@ impl ApplicationHandler for PcLauncherApp {
             event_loop.exit();
             return;
         }
-        self.poll_bg();
+        if let Some(join_smp) = self.poll_bg() {
+            self.try_launch(join_smp, event_loop);
+            return;
+        }
+        if self.installing {
+            self.dirty = true;
+        }
         if let Some((_, _, until)) = &self.toast
             && Instant::now() >= *until
         {
@@ -1742,8 +2293,13 @@ impl ApplicationHandler for PcLauncherApp {
                 .renderer
                 .as_ref()
                 .map_or("none".to_owned(), |r| r.info.name.clone());
+            let java_packs = self
+                .shader_packs
+                .iter()
+                .filter(|p| p.kind == ShaderKind::Classic)
+                .count();
             println!(
-                "[FreedomPC][SmokeTest] PASS version={LAUNCHER_VERSION} backend={backend} gpu=\"{gpu}\" fps={:.1} frames={} ram_mb={} total_ram_mb={} shader=\"{}\" skins={} mics={}",
+                "[FreedomPC][SmokeTest] PASS version={LAUNCHER_VERSION} backend={backend} gpu=\"{gpu}\" fps={:.1} frames={} ram_mb={} total_ram_mb={} shader=\"{}\" skins={} mics={} engine_data={} res_ready={} java_packs={}",
                 self.fps.max(self.frames as f32 / self.started.elapsed().as_secs_f32().max(0.1)),
                 self.frames,
                 freedom_pc::current_ram_mb(),
@@ -1751,11 +2307,14 @@ impl ApplicationHandler for PcLauncherApp {
                 self.shader_check_text,
                 skins::BUNDLED_SKINS.len(),
                 self.mic_devices.len(),
+                freedom_pc::has_engine_data(&self.home),
+                self.resources_dir.is_some(),
+                java_packs,
             );
             event_loop.exit();
             return;
         }
-        // Only redraw when state changed (or smoke test) — stops idle 700+ FPS burn on 4 GB PCs!
+        // Only redraw when state changed (or installing / smoke test) — zero idle burn on 4 GB PCs!
         if (self.dirty || self.smoke_test)
             && let Some(w) = &self.window
         {
@@ -1763,6 +2322,8 @@ impl ApplicationHandler for PcLauncherApp {
         }
         let wait_ms = if self.smoke_test {
             16
+        } else if self.installing {
+            50
         } else if self.auto_join_at.is_some() || self.toast.is_some() {
             100
         } else {

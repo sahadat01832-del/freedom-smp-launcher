@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.5.3";
-pub const LAUNCHER_VERSION_CODE: u32 = 44;
+pub const LAUNCHER_VERSION: &str = "2.6.0";
+pub const LAUNCHER_VERSION_CODE: u32 = 45;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -46,12 +46,12 @@ pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
 pub const PC_CHANGELOG: [&str; 6] = [
-    "v2.5.3 PC Edition — Windows no-console GUI, %APPDATA%/%LOCALAPPDATA% auto-detect & real folder picker.",
-    "4 GB Low-RAM auto-tuning (Fast shadowless, 75% scale, 60 FPS cap) + idle launcher CPU/GPU fix.",
-    "Fixed overlay click scaling, singleplayer voice isolation, PNG bomb guard & Windows UDP storm.",
-    "Freedom Security Hub reports: device info, active server, playtime heartbeat & crash uploader.",
-    "Freedom Native Shader (Fast / Balanced / Ultra) + 30+ synced skins + official mods toggles.",
-    "Freedom Hub (Right Shift / F8), 2D/2.5D Map (N), 3D/Team Voice (V/M) & F11 fullscreen.",
+    "v2.6.0 PC Edition — 100% independent 1-Click Mojang Downloader (no external launcher needed!).",
+    "Redesigned flagship Obsidian UI with illustrated hero banner, live download bar & crisp cards.",
+    "Java Shader Packs (.zip / Iris / OptiFine) + Freedom Native Shader (.hshader) side-by-side.",
+    "4 GB Low-RAM auto-tuning (Fast shadowless, 75%, 60 FPS cap, RD 6) + no-console Windows GUI.",
+    "Freedom Hub (Right Shift / F8), 2D/2.5D Map (N), 3D/Team Voice (V/M) & 30+ synced skins.",
+    "Automatic device, server activity, playtime & crash reporting to Freedom Security Hub.",
 ];
 
 /// Persistent desktop configuration saved to `<game_home>/freedom-pc.json`.
@@ -298,7 +298,7 @@ pub fn find_bundled_file(rel: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Ensure `freedom_native.hshader` and `catalog.json` exist in `<game_home>/shaderpacks/`
+/// Ensure `freedom_native.hshader`, `catalog.json`, and `engine-data.zip` exist in `<game_home>`
 /// and apply desktop defaults on first install without touching any existing Android config.
 pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
     let sp_dir = home.join("shaderpacks");
@@ -318,6 +318,15 @@ pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
             let _ = std::fs::copy(&cat_src, &cat_dst);
         }
     }
+    // Copy bundled pure-table engine-data.zip so 1-click Mojang install works offline-from-tables.
+    if let Some(ed_src) = find_bundled_file("engine-data.zip") {
+        let ed_dst = home.join("engine-data.zip");
+        let src_len = std::fs::metadata(&ed_src).map(|m| m.len()).unwrap_or(0);
+        let dst_len = std::fs::metadata(&ed_dst).map(|m| m.len()).unwrap_or(0);
+        if src_len > 0 && dst_len != src_len {
+            let _ = std::fs::copy(&ed_src, &ed_dst);
+        }
+    }
     if installed {
         let opts_path = crate::shader_pack_list::values_path(&target);
         if !opts_path.is_file() {
@@ -325,6 +334,11 @@ pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
         }
     }
     installed
+}
+
+/// Returns true if the bundled `engine-data.zip` table archive is ready for 1-click Mojang install.
+pub fn has_engine_data(home: &Path) -> bool {
+    home.join("engine-data.zip").is_file() || find_bundled_file("engine-data.zip").is_some()
 }
 
 /// Checks whether a directory holds valid prepared Horizon 26.3 resources and reports the first missing piece.
@@ -510,7 +524,7 @@ pub fn pick_file(title: &str, ext_filter: &str) -> Option<PathBuf> {
             ext_filter
         );
         if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
             .output()
             && out.status.success()
         {
@@ -526,6 +540,152 @@ pub fn pick_file(title: &str, ext_filter: &str) -> Option<PathBuf> {
         let _ = (title, ext_filter);
         None
     }
+}
+
+/// OS file picker accepting both Java shader packs (`.zip`) and native `.hshader` packs.
+pub fn pick_shader_file(title: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title",
+                title,
+                "--file-filter",
+                "Shader packs | *.zip *.hshader",
+                "--file-filter",
+                "Java shader packs (*.zip) | *.zip",
+                "--file-filter",
+                "Native shaders (*.hshader) | *.hshader",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args([
+                "--getopenfilename",
+                ".",
+                "*.zip *.hshader|Shader packs (*.zip, *.hshader)",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{}'; \
+             $d.Filter = 'Shader packs (*.zip;*.hshader)|*.zip;*.hshader|Java shader packs (*.zip)|*.zip|Native shaders (*.hshader)|*.hshader|All files (*.*)|*.*'; \
+             if ($d.ShowDialog() -eq 'OK') {{ Write-Output $d.FileName }}",
+            title.replace('\'', "")
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = title;
+        None
+    }
+}
+
+/// Validates and copies a native `.hshader` or Java (Iris/OptiFine) `.zip` shader pack into
+/// `<home>/shaderpacks/`. Returns `Ok((filename, is_java_zip))`.
+pub fn import_shader_pack(home: &Path, src: &Path) -> Result<(String, bool), String> {
+    if !src.is_file() {
+        return Err("Selected shader pack file does not exist".to_owned());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_java_zip = match ext.as_str() {
+        "hshader" => false,
+        "zip" => true,
+        _ => return Err("Supported shader formats: .hshader or Java .zip".to_owned()),
+    };
+    let Some(fname_os) = src.file_name() else {
+        return Err("Invalid shader pack filename".to_owned());
+    };
+    let fname = fname_os.to_string_lossy().to_string();
+    if fname.is_empty() || fname.contains('/') || fname.contains('\\') || fname == ".." {
+        return Err("Unsafe shader pack filename".to_owned());
+    }
+    let len = std::fs::metadata(src)
+        .map_err(|e| format!("Could not read shader file: {e}"))?
+        .len();
+    if is_java_zip {
+        if len > 256 * 1024 * 1024 {
+            return Err("Shader ZIP is too large (max 256 MB)".to_owned());
+        }
+        let file = std::fs::File::open(src)
+            .map_err(|e| format!("Could not open shader ZIP: {e}"))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("Invalid ZIP archive: {e}"))?;
+        if archive.len() > 32768 {
+            return Err("Shader ZIP contains too many entries".to_owned());
+        }
+        let mut has_shaders_dir = false;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| format!("Corrupt ZIP entry: {e}"))?;
+            if entry.is_symlink() || entry.enclosed_name().is_none() {
+                return Err("Shader ZIP contains an unsafe path or symlink".to_owned());
+            }
+            if let Ok(name) = entry.name() {
+                let norm = name.replace('\\', "/").to_ascii_lowercase();
+                if norm.starts_with("shaders/") || norm.contains("/shaders/") {
+                    has_shaders_dir = true;
+                }
+            }
+        }
+        if !has_shaders_dir {
+            return Err("Not a Java shader pack (missing shaders/ folder inside ZIP)".to_owned());
+        }
+    } else {
+        if len > 64 * 1024 * 1024 {
+            return Err("Native shader pack is too large (max 64 MB)".to_owned());
+        }
+        horizon_shader_api::Pack::read(src)
+            .map_err(|e| format!("Invalid .hshader pack: {e}"))?;
+    }
+    let dir = home.join("shaderpacks");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Could not create shaderpacks folder: {e}"))?;
+    let dst = dir.join(&fname);
+    let same_file = match (std::fs::canonicalize(src), std::fs::canonicalize(&dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if !same_file {
+        std::fs::copy(src, &dst)
+            .map_err(|e| format!("Shader import failed: {e}"))?;
+    }
+    Ok((fname, is_java_zip))
 }
 
 /// Lightweight OS folder picker (`zenity`/`kdialog` on Linux, `FolderBrowserDialog` on Windows).
