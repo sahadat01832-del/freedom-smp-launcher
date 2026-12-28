@@ -4904,7 +4904,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 _ => wgpu::PresentMode::Fifo,
             }
         };
-        let desired_latency = if vsync || force_fifo { 2 } else { 3 };
+        let desired_latency = if cfg!(target_os = "android") && !(vsync || force_fifo) {
+            3
+        } else {
+            2
+        };
         if self.config.present_mode != mode
             || self.config.desired_maximum_frame_latency != desired_latency
         {
@@ -6776,12 +6780,14 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             let submission = crate::spans::time("submit", || self.queue.submit([commands]));
             let present = Instant::now();
             if let Some(surface_frame) = surface_frame {
-                #[cfg(target_os = "android")]
                 self.in_flight.push_back(submission);
                 if self.config.present_mode == wgpu::PresentMode::Fifo {
                     self.window.pre_present_notify();
                 }
                 self.queue.present(surface_frame);
+                if !cfg!(target_os = "android") && !self.paced_elsewhere {
+                    self.wait_in_flight();
+                }
                 if reconfigure {
                     self.configure_surface();
                 }
@@ -9596,9 +9602,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
             }
-            #[cfg(target_os = "android")]
             self.in_flight.push_back(submission);
             self.queue.present(surface_frame);
+            if !cfg!(target_os = "android") && !self.paced_elsewhere {
+                self.wait_in_flight();
+            }
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {

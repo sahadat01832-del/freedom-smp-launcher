@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.7.0";
-pub const LAUNCHER_VERSION_CODE: u32 = 46;
+pub const LAUNCHER_VERSION: &str = "2.8.0";
+pub const LAUNCHER_VERSION_CODE: u32 = 47;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -46,12 +46,12 @@ pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
 pub const PC_CHANGELOG: [&str; 6] = [
-    "v2.7.0 PC Edition — Massive FPS boost: Mailbox uncapped default, Entity Culling & Shadow Cache ON.",
-    "1-Click Performance Mode bar on Home: MAX FPS (Vanilla), Balanced (Fast Shader) & Ultra (Mirror).",
-    "New floating 'F · Hub' corner pill (like Android) + smooth M3 wavy download bar & motion polish.",
-    "100% independent 1-Click Mojang Downloader (< 90 MB) — zero Java or external launcher needed.",
-    "Java Shader Packs (.zip / Iris / OptiFine) + Freedom Native Shader (.hshader) side-by-side.",
-    "Freedom Hub (Right Shift / F8), 2D/2.5D Map (N), 3D/Team Voice (V/M) & 30+ synced skins.",
+    "v2.8.0 PC Edition — Live Shaders tab inside Freedom Hub (R-Shift / F8 / F·Hub button)!",
+    "Fixed 150->30 FPS stutter: capped desktop GPU queue to 2 frames & Smooth VSync (Fifo) default.",
+    "Added live Walk Shake (View Bobbing) toggle & Frame Pacing switcher (Smooth/Mailbox/Max FPS).",
+    "FPS pill now shows worst recent frame time (ms) so smoothness & stutter are 100% transparent.",
+    "1-Click Mojang Downloader (< 90 MB, no Java/external launcher) + Java .zip shaders support.",
+    "Freedom Hub, 2D/2.5D Map (N), 3D/Team Voice (V/M), 30+ synced skins & Security Hub reporting.",
 ];
 
 /// Persistent desktop configuration saved to `<game_home>/freedom-pc.json`.
@@ -113,15 +113,15 @@ impl Default for PcConfig {
             skin_id: "freedom_knight.png".to_owned(),
             skin_model: "classic".to_owned(),
             shader_pack: "freedom_native.hshader".to_owned(),
-            // Auto-tune for high FPS out of the box (Mailbox uncapped, Fast shadowless shader,
-            // Entity Culling & Shadow Cache ON) while keeping 4 GB PCs light at 75% / RD 6.
+            // Auto-tune for silky-smooth pacing out of the box (Smooth VSync locked to monitor Hz,
+            // Fast shadowless shader, Entity Culling & Shadow Cache ON; MAX FPS selectable in 1 click).
             shader_tier: 0,
             shader_style: 0,
             waving_world: false,
             bloom: false,
             fog_density: 1.0,
             graphics_api: "auto".to_owned(),
-            present_mode: "mailbox".to_owned(),
+            present_mode: "fifo".to_owned(),
             render_scale: if low_ram { 75 } else { 90 },
             max_fps: 0,
             render_distance: if low_ram { 6 } else { 8 },
@@ -129,7 +129,7 @@ impl Default for PcConfig {
             entity_culling: true,
             shadow_cache: true,
             show_floating_hub_btn: true,
-            perf_profile_version: 2,
+            perf_profile_version: 3,
             show_xyz_hud: true,
             show_fps_pill: true,
             show_corner_minimap: !low_ram,
@@ -161,14 +161,15 @@ impl PcConfig {
             .ok()
             .and_then(|t| serde_json::from_str::<PcConfig>(&t).ok())
             .unwrap_or_default();
-        // One-time migration from v2.5/v2.6 FPS-limiting defaults (fifo + 120 cap + Balanced shadows)
-        // to v2.7 high-FPS defaults without overriding future user customizations.
-        if cfg.perf_profile_version < 2 {
+        // One-time migration to v2.8 silky-smooth defaults (Fifo VSync matches monitor Hz on
+        // X11/Wayland/Windows without Mailbox beat-frequency judder; Entity & Shadow culling ON).
+        if cfg.perf_profile_version < 3 {
             cfg.entity_culling = true;
             cfg.shadow_cache = true;
             cfg.show_floating_hub_btn = true;
-            if cfg.present_mode == "fifo" && (cfg.max_fps == 120 || cfg.max_fps == 60) {
-                cfg.present_mode = "mailbox".to_owned();
+            if cfg.present_mode == "mailbox" && cfg.max_fps == 0 {
+                cfg.present_mode = "fifo".to_owned();
+            } else if cfg.present_mode == "fifo" && (cfg.max_fps == 120 || cfg.max_fps == 60) {
                 cfg.max_fps = 0;
             }
             if cfg.shader_pack == "freedom_native.hshader"
@@ -180,7 +181,7 @@ impl PcConfig {
                 cfg.waving_world = false;
                 cfg.bloom = false;
             }
-            cfg.perf_profile_version = 2;
+            cfg.perf_profile_version = 3;
         }
         cfg.sanitize();
         cfg

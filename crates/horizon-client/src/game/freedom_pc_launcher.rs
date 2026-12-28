@@ -1155,10 +1155,12 @@ impl PcLauncherApp {
         let bw = self.badge(ui, x + 24.0, y + 20.0, "MINECRAFT 26.3  •  CROSS-PLAY", SKY, color::hex(0x0B1221, 210));
         let _ = bw;
 
-        // 1-Click Performance Mode switcher pill (top-right inside Hero)
+        // 1-Click Smoothness / Performance Mode switcher pill (top-right inside Hero)
         if w >= 660.0 {
             let is_max_fps = self.cfg.shader_pack.is_empty() && self.cfg.present_mode == "immediate";
-            let is_bal = self.cfg.shader_pack == "freedom_native.hshader" && self.cfg.shader_tier == 0;
+            let is_smooth = self.cfg.shader_pack == "freedom_native.hshader"
+                && self.cfg.shader_tier == 0
+                && self.cfg.present_mode == "fifo";
             let is_ultra = self.cfg.shader_pack == "freedom_native.hshader" && self.cfg.shader_tier >= 1;
             let pw = 258.0;
             let px = x + w - pw - 20.0;
@@ -1166,8 +1168,8 @@ impl PcLauncherApp {
             ui.rounded(px, py, pw, 30.0, 15.0, color::hex(0x080D16, 220));
             ui.border(px, py, pw, 30.0, 15.0, BORDER_STRONG);
             let modes = [
+                ("SMOOTH", is_smooth, ClickAct::ApplyIgpuPreset),
                 ("MAX FPS", is_max_fps, ClickAct::ApplyMaxFpsPreset),
-                ("BALANCED", is_bal, ClickAct::ApplyIgpuPreset),
                 ("SHADOWS", is_ultra, ClickAct::SetShaderTier(1)),
             ];
             for (idx, (lbl, active, act)) in modes.into_iter().enumerate() {
@@ -1637,8 +1639,8 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 186.0, 32.0, "MAX FPS (300+ Vanilla)", true, None, ClickAct::ApplyMaxFpsPreset);
-        self.btn(ui, x + 196.0, ry, 198.0, 32.0, "Balanced (Fast Shader)", false, None, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x, ry, 186.0, 32.0, "Smooth (VSync Fast)", true, None, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x + 196.0, ry, 198.0, 32.0, "MAX FPS (Vanilla Uncap)", false, None, ClickAct::ApplyMaxFpsPreset);
         self.btn(ui, x + 404.0, ry, 174.0, 32.0, "4 GB Safe Preset", false, None, ClickAct::ApplyLowRamPreset);
         let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
         if total_gb > 0 && w >= 720.0 {
@@ -2025,17 +2027,17 @@ impl PcLauncherApp {
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.render_scale = 75;
-                self.cfg.present_mode = "mailbox".to_owned();
+                self.cfg.present_mode = "fifo".to_owned();
                 self.cfg.max_fps = 0;
                 self.cfg.render_distance = 6;
                 self.cfg.entity_culling = true;
                 self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 2;
+                self.cfg.perf_profile_version = 3;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Applied 4 GB Safe Preset (Fast, 75%, Mailbox Uncapped)", EMERALD);
+                self.show_toast("Applied 4 GB Safe Preset (Smooth VSync, Fast, 75%)", EMERALD);
             }
             ClickAct::CopyLastCrash => {
                 if let Some((_, body)) = &self.last_crash {
@@ -2054,16 +2056,16 @@ impl PcLauncherApp {
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.render_scale = if low_ram { 75 } else { 90 };
-                self.cfg.present_mode = "mailbox".to_owned();
+                self.cfg.present_mode = "fifo".to_owned();
                 self.cfg.max_fps = 0;
                 self.cfg.render_distance = if low_ram { 6 } else { 8 };
                 self.cfg.entity_culling = true;
                 self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 2;
+                self.cfg.perf_profile_version = 3;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Balanced mode (Fast Shader, Mailbox Uncapped, Culling ON)", EMERALD);
+                self.show_toast("Smooth mode (VSync locked, Fast Shader, Culling ON)", EMERALD);
             }
             ClickAct::CycleMicDevice => {
                 if self.mic_devices.is_empty() {

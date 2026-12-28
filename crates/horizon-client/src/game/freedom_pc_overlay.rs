@@ -11,7 +11,7 @@
 use super::{Dim, Game, Screen};
 use horizon_client::freedom_bridge;
 use horizon_client::freedom_pc::{
-    self, FREEDOM_BRIDGE_URL, PcConfig,
+    self, FREEDOM_BRIDGE_URL, PcConfig, SHADER_STYLES, SHADER_TIERS,
     net_api::{self, EconomyApiResult, OnlinePlayer, ShopCatalogItem},
     session::{self, BridgeEvent, ServerSession, SessionMode},
     skins::{self, FaceCache},
@@ -19,6 +19,7 @@ use horizon_client::freedom_pc::{
     world_map::WorldMapState,
 };
 use horizon_client::hud::HudBatch;
+use horizon_client::shader_pack_list::{self, Entry as ShaderEntry, Kind as ShaderKind};
 use horizon_client::ui_theme::{Face, Ui, color};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -58,6 +59,7 @@ enum HubTab {
     Trade,
     Pay,
     Teams,
+    Shaders,
     Skins,
     Voice,
     Commands,
@@ -71,6 +73,7 @@ impl HubTab {
             HubTab::Trade => "Trade",
             HubTab::Pay => "Pay",
             HubTab::Teams => "Teams",
+            HubTab::Shaders => "Shaders",
             HubTab::Skins => "Skins",
             HubTab::Voice => "Voice",
             HubTab::Commands => "Commands",
@@ -173,6 +176,14 @@ enum HitAct {
     AddWaypoint,
     DeleteWaypoint(u64),
     TpWaypoint(i32, i32, i32),
+    SetShaderPack(String),
+    SetShaderTier(u8),
+    SetShaderStyle(u8),
+    ToggleWaving,
+    ToggleBloom,
+    ToggleViewBobbing,
+    SetPresentMode(String),
+    RefreshShaders,
 }
 
 pub(super) struct FreedomPcState {
@@ -216,6 +227,12 @@ pub(super) struct FreedomPcState {
     active_addr: String,
     active_gpu_name: String,
     sent_checkin: bool,
+    shader_packs: Vec<ShaderEntry>,
+    view_bobbing_mirror: bool,
+    last_draw_at: Option<Instant>,
+    frame_ms_peak: f32,
+    frame_ms_shown: f32,
+    frame_ms_reset_at: Instant,
 }
 
 impl Default for FreedomPcState {
@@ -276,6 +293,12 @@ impl Default for FreedomPcState {
             active_addr: String::new(),
             active_gpu_name: String::new(),
             sent_checkin: false,
+            shader_packs: shader_pack_list::scan(&home.join("shaderpacks")),
+            view_bobbing_mirror: false,
+            last_draw_at: None,
+            frame_ms_peak: 0.0,
+            frame_ms_shown: 0.0,
+            frame_ms_reset_at: Instant::now(),
         }
     }
 }
@@ -777,6 +800,10 @@ impl Game<'_> {
                 self.freedom_pc.tab = t;
                 self.freedom_pc.focus = InputBox::None;
                 self.freedom_pc.qty_card = None;
+                if t == HubTab::Shaders {
+                    self.freedom_pc.shader_packs =
+                        shader_pack_list::scan(&self.freedom_pc.home.join("shaderpacks"));
+                }
             }
             HitAct::Focus(b) => self.freedom_pc.focus = b,
             HitAct::ShopCat(i) => self.freedom_pc.shop_cat_idx = i.min(SHOP_CATEGORIES.len() - 1),
@@ -1095,6 +1122,112 @@ impl Game<'_> {
                 self.freedom_pc.map_open = false;
                 self.capture(true);
             }
+            HitAct::SetShaderPack(name) => {
+                self.freedom_pc.cfg.shader_pack = name.clone();
+                self.freedom_pc
+                    .cfg
+                    .write_native_shader_options(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.horizon.shader_pack = name.clone();
+                self.settings.save(&Self::options_path());
+                freedom_bridge::queue_shader_pack(if name.is_empty() {
+                    "off".to_owned()
+                } else {
+                    name.clone()
+                });
+                self.apply_settings();
+                self.freedom_pc.show_toast(
+                    if name.is_empty() {
+                        "Shaders OFF (Vanilla)".to_owned()
+                    } else {
+                        format!("Shader: {name}")
+                    },
+                    EMERALD,
+                );
+            }
+            HitAct::SetShaderTier(tier) => {
+                let idx = tier.min(2);
+                self.freedom_pc.cfg.shader_tier = idx;
+                self.freedom_pc.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                if idx == 0 {
+                    self.freedom_pc.cfg.waving_world = false;
+                    self.freedom_pc.cfg.bloom = false;
+                }
+                self.freedom_pc
+                    .cfg
+                    .write_native_shader_options(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.horizon.shader_pack = "freedom_native.hshader".to_owned();
+                self.settings.save(&Self::options_path());
+                freedom_bridge::queue_shader_pack("freedom_native.hshader".to_owned());
+                self.apply_settings();
+                self.freedom_pc
+                    .show_toast(format!("Tier: {}", SHADER_TIERS[usize::from(idx)]), ACCENT);
+            }
+            HitAct::SetShaderStyle(style) => {
+                let idx = style.min(2);
+                self.freedom_pc.cfg.shader_style = idx;
+                self.freedom_pc.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.freedom_pc
+                    .cfg
+                    .write_native_shader_options(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.freedom_pc
+                    .show_toast(format!("Style: {}", SHADER_STYLES[usize::from(idx)]), SKY);
+            }
+            HitAct::ToggleWaving => {
+                self.freedom_pc.cfg.waving_world = !self.freedom_pc.cfg.waving_world;
+                self.freedom_pc
+                    .cfg
+                    .write_native_shader_options(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleBloom => {
+                self.freedom_pc.cfg.bloom = !self.freedom_pc.cfg.bloom;
+                self.freedom_pc
+                    .cfg
+                    .write_native_shader_options(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleViewBobbing => {
+                self.settings.view_bobbing = !self.settings.view_bobbing;
+                self.freedom_pc.view_bobbing_mirror = self.settings.view_bobbing;
+                self.settings.save(&Self::options_path());
+                self.freedom_pc.show_toast(
+                    if self.settings.view_bobbing {
+                        "Walk Shake (View Bobbing): ON"
+                    } else {
+                        "Walk Shake (View Bobbing): OFF"
+                    },
+                    SKY,
+                );
+            }
+            HitAct::SetPresentMode(mode) => {
+                self.freedom_pc.cfg.present_mode = mode.clone();
+                if mode == "fifo" {
+                    self.freedom_pc.cfg.max_fps = 0;
+                    self.settings.max_fps = 260;
+                }
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.horizon.present_mode = self.freedom_pc.cfg.present_mode_enum();
+                self.settings.vsync = mode == "fifo";
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+                let lbl = match mode.as_str() {
+                    "fifo" => "Smooth VSync (Fifo) active",
+                    "mailbox" => "Low-Latency (Mailbox) active",
+                    _ => "Max FPS (Immediate) active",
+                };
+                self.freedom_pc.show_toast(lbl, EMERALD);
+            }
+            HitAct::RefreshShaders => {
+                self.freedom_pc.shader_packs =
+                    shader_pack_list::scan(&self.freedom_pc.home.join("shaderpacks"));
+                self.freedom_pc.show_toast(
+                    format!("Found {} shader pack(s)", self.freedom_pc.shader_packs.len()),
+                    SKY,
+                );
+            }
         }
     }
 
@@ -1129,17 +1262,46 @@ impl Game<'_> {
         let mut ui = Ui::new(atlas, batch, cursor);
         self.freedom_pc.hits.clear();
 
-        // Top-left sleek XYZ + Facing + FPS pill + Voice indicator (when F1 HUD visible)
+        // Top-left sleek XYZ + Facing + FPS/frame-time pill + Voice indicator (when F1 HUD visible)
+        let now = Instant::now();
+        if let Some(prev) = self.freedom_pc.last_draw_at {
+            let dt_ms = (now - prev).as_secs_f32() * 1000.0;
+            if dt_ms < 500.0 {
+                self.freedom_pc.frame_ms_peak = self.freedom_pc.frame_ms_peak.max(dt_ms);
+            }
+        }
+        self.freedom_pc.last_draw_at = Some(now);
+        if self.freedom_pc.frame_ms_reset_at.elapsed() >= Duration::from_secs(1) {
+            self.freedom_pc.frame_ms_shown = self.freedom_pc.frame_ms_peak;
+            self.freedom_pc.frame_ms_peak = 0.0;
+            self.freedom_pc.frame_ms_reset_at = now;
+        }
+        self.freedom_pc.view_bobbing_mirror = self.settings.view_bobbing;
+
         if !self.ui.hide_gui && self.freedom_pc.cfg.show_xyz_hud && !self.debug {
             let facing = WorldMapState::facing_cardinal(yaw);
+            let peak_ms = self.freedom_pc.frame_ms_shown;
             let txt = if self.freedom_pc.cfg.show_fps_pill {
-                format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS", pos[0], pos[1], pos[2], fps)
+                if peak_ms > 0.5 {
+                    format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS • {:.0}ms", pos[0], pos[1], pos[2], fps, peak_ms)
+                } else {
+                    format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS", pos[0], pos[1], pos[2], fps)
+                }
             } else {
                 format!("XYZ {:.0} {:.0} {:.0} ({facing})", pos[0], pos[1], pos[2])
             };
+            let fps_rim = if !self.freedom_pc.cfg.show_fps_pill || peak_ms <= 0.5 {
+                BORDER
+            } else if peak_ms <= 18.0 {
+                EMERALD
+            } else if peak_ms <= 33.0 {
+                ACCENT
+            } else {
+                CORAL
+            };
             let pw = ui.measure(Face::Mono, 10.5, &txt) + 18.0;
             ui.rounded(8.0, 8.0, pw, 22.0, 6.0, color::hex(0x0E131D, 210));
-            ui.border(8.0, 8.0, pw, 22.0, 6.0, BORDER);
+            ui.border(8.0, 8.0, pw, 22.0, 6.0, fps_rim);
             ui.text(Face::Mono, 10.5, 17.0, 12.0, TEXT, &txt);
 
             let (connected, speaking, muted, open_mic) = self.freedom_pc.voice.hud_flags();
@@ -1300,7 +1462,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
     // Tab bar
     let mut tabs = vec![
         HubTab::Shop, HubTab::Trade, HubTab::Pay, HubTab::Teams,
-        HubTab::Skins, HubTab::Voice, HubTab::Commands,
+        HubTab::Shaders, HubTab::Skins, HubTab::Voice, HubTab::Commands,
     ];
     if st.session.has_admin_access() {
         tabs.push(HubTab::Admin);
@@ -1310,7 +1472,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
     for t in tabs {
         let locked = t.feature_key().is_some_and(|fk| !st.session.is_feature_unlocked(fk));
         let lbl = if locked { format!("🔒 {}", t.label()) } else { t.label().to_owned() };
-        let tw = (ui.measure(Face::Medium, 10.5, &lbl) + 20.0).max(58.0);
+        let tw = (ui.measure(Face::Medium, 9.5, &lbl) + 16.0).max(46.0);
         let active = st.tab == t;
         draw_btn(
             ui,
@@ -1321,7 +1483,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
             if active { ON_ACCENT } else if locked { TEXT_SEC } else { TEXT },
             HitAct::Tab(t),
         );
-        tx += tw + 6.0;
+        tx += tw + 4.0;
     }
 
     let cx = sx + 16.0;
@@ -1424,6 +1586,118 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
             draw_btn(ui, st, [cx + 230.0, cy, 100.0, 28.0], "Create / Join", ACCENT, ON_ACCENT, HitAct::TeamJoin);
             draw_btn(ui, st, [cx + 340.0, cy, 90.0, 28.0], "Leave Team", CORAL, TEXT, HitAct::TeamLeave);
             ui.text(Face::Medium, 11.0, cx, cy + 44.0, TEXT_SEC, &format!("Current Team: {}", if st.cfg.voice_team_name.is_empty() { "None" } else { &st.cfg.voice_team_name }));
+        }
+        HubTab::Shaders => {
+            let active_pack = st.cfg.shader_pack.clone();
+            let is_off = active_pack.is_empty();
+            let is_native = active_pack == "freedom_native.hshader";
+            let bw3 = ((cw - 16.0) / 3.0).min(180.0);
+            draw_btn(
+                ui, st, [cx, cy, bw3, 28.0], "OFF (Vanilla)",
+                if is_off { EMERALD } else { BG_CARD },
+                if is_off { ON_ACCENT } else { TEXT },
+                HitAct::SetShaderPack(String::new()),
+            );
+            draw_btn(
+                ui, st, [cx + bw3 + 8.0, cy, bw3, 28.0], "Freedom Native",
+                if is_native { ACCENT } else { BG_CARD },
+                if is_native { ON_ACCENT } else { TEXT },
+                HitAct::SetShaderPack("freedom_native.hshader".to_owned()),
+            );
+            draw_btn(
+                ui, st, [cx + (bw3 + 8.0) * 2.0, cy, 100.0, 28.0], "Refresh List",
+                BG_BTN, TEXT, HitAct::RefreshShaders,
+            );
+
+            // Tier selector
+            ui.text(Face::Medium, 9.5, cx, cy + 36.0, TEXT_SEC, "Native Tier:");
+            for (i, lbl) in ["Fast (Smooth)", "Balanced (512px)", "Ultra (Mirror)"].into_iter().enumerate() {
+                let sel = is_native && st.cfg.shader_tier == i as u8;
+                draw_btn(
+                    ui, st, [cx + 76.0 + i as f32 * 134.0, cy + 32.0, 126.0, 24.0], lbl,
+                    if sel { ACCENT } else { BG_CARD },
+                    if sel { ON_ACCENT } else { TEXT_SEC },
+                    HitAct::SetShaderTier(i as u8),
+                );
+            }
+            // Style selector
+            ui.text(Face::Medium, 9.5, cx, cy + 66.0, TEXT_SEC, "Style:");
+            for (i, lbl) in SHADER_STYLES.iter().enumerate() {
+                let sel = is_native && st.cfg.shader_style == i as u8;
+                draw_btn(
+                    ui, st, [cx + 76.0 + i as f32 * 112.0, cy + 62.0, 104.0, 24.0], lbl,
+                    if sel { SKY } else { BG_CARD },
+                    if sel { ON_ACCENT } else { TEXT_SEC },
+                    HitAct::SetShaderStyle(i as u8),
+                );
+            }
+            // Live wave / bloom / view-bobbing toggles
+            let tw = ((cw - 16.0) / 3.0).min(184.0);
+            draw_btn(
+                ui, st, [cx, cy + 94.0, tw, 26.0],
+                if st.cfg.waving_world { "Waving World: ON" } else { "Waving World: OFF" },
+                if st.cfg.waving_world { EMERALD } else { BG_CARD },
+                if st.cfg.waving_world { ON_ACCENT } else { TEXT },
+                HitAct::ToggleWaving,
+            );
+            draw_btn(
+                ui, st, [cx + tw + 8.0, cy + 94.0, tw, 26.0],
+                if st.cfg.bloom { "Bloom: ON" } else { "Bloom: OFF" },
+                if st.cfg.bloom { EMERALD } else { BG_CARD },
+                if st.cfg.bloom { ON_ACCENT } else { TEXT },
+                HitAct::ToggleBloom,
+            );
+            draw_btn(
+                ui, st, [cx + (tw + 8.0) * 2.0, cy + 94.0, tw, 26.0],
+                if st.view_bobbing_mirror { "Walk Shake: ON" } else { "Walk Shake: OFF" },
+                if st.view_bobbing_mirror { ACCENT } else { EMERALD },
+                ON_ACCENT,
+                HitAct::ToggleViewBobbing,
+            );
+
+            // Frame pacing switcher (instant smoothness test!)
+            ui.text(Face::Medium, 9.5, cx, cy + 132.0, TEXT_SEC, "Smoothness:");
+            for (i, (id, lbl)) in [
+                ("fifo", "Smooth (VSync)"),
+                ("mailbox", "Low-Lat (Mailbox)"),
+                ("immediate", "Max FPS (Immed)"),
+            ].into_iter().enumerate() {
+                let sel = st.cfg.present_mode == id;
+                draw_btn(
+                    ui, st, [cx + 76.0 + i as f32 * 134.0, cy + 128.0, 126.0, 24.0], lbl,
+                    if sel { EMERALD } else { BG_CARD },
+                    if sel { ON_ACCENT } else { TEXT_SEC },
+                    HitAct::SetPresentMode(id.to_owned()),
+                );
+            }
+
+            // Installed packs list (Java .zip + Native .hshader)
+            ui.text(Face::SemiBold, 10.5, cx, cy + 162.0, TEXT, "Installed Packs (Native & Java .zip)");
+            let packs = st.shader_packs.clone();
+            let mut py = cy + 182.0;
+            let card_w = (cw - 10.0) * 0.5;
+            if packs.is_empty() {
+                ui.text(Face::Regular, 10.0, cx, py + 6.0, TEXT_SEC, "Drop Java .zip or .hshader packs into shaderpacks/ and click Refresh.");
+            } else {
+                for row in packs.chunks(2) {
+                    if py + 34.0 > cy + ch {
+                        break;
+                    }
+                    for (c, entry) in row.iter().enumerate() {
+                        let px = cx + c as f32 * (card_w + 10.0);
+                        let sel = active_pack == entry.file;
+                        let tag = if entry.kind == ShaderKind::Classic { "[JAVA]" } else { "[WGSL]" };
+                        let lbl = ui.fit_text(Face::Medium, 10.0, &format!("{tag} {}", entry.title), card_w - 16.0);
+                        draw_btn(
+                            ui, st, [px, py, card_w, 30.0], &lbl,
+                            if sel { ACCENT } else { BG_CARD },
+                            if sel { ON_ACCENT } else { TEXT },
+                            HitAct::SetShaderPack(entry.file.clone()),
+                        );
+                    }
+                    py += 36.0;
+                }
+            }
         }
         HubTab::Skins => {
             let model_lbl = if st.cfg.skin_model == "slim" { "Model: Slim" } else { "Model: Classic" };
