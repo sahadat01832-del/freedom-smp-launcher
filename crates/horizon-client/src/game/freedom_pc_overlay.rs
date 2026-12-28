@@ -272,6 +272,11 @@ pub(super) struct FreedomPcState {
     icon_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
     profile: Option<net_api::ProfileStats>,
     tpa_inbox: Vec<net_api::TpaEntry>,
+    synced_local_name: String,
+    synced_model_3d: String,
+    synced_models_quality: u8,
+    synced_perf_profiler: bool,
+    in_singleplayer_session: bool,
 }
 
 impl Default for FreedomPcState {
@@ -351,6 +356,11 @@ impl Default for FreedomPcState {
             icon_cache: HashMap::new(),
             profile: None,
             tpa_inbox: Vec::new(),
+            synced_local_name: String::new(),
+            synced_model_3d: String::new(),
+            synced_models_quality: u8::MAX,
+            synced_perf_profiler: false,
+            in_singleplayer_session: false,
         }
     }
 }
@@ -574,12 +584,24 @@ impl FreedomPcState {
 
 impl Game<'_> {
     pub(super) fn freedom_pc_tick(&mut self) {
-        // Auto-LOD 3D `.glb` avatars: keep local identity/model + quality live.
+        // Auto-LOD 3D `.glb` avatars & profiler: only push on actual value changes (zero per-frame RwLock::write).
         let local_name = self.options.player_name();
-        horizon_client::glb_avatars::set_local_username(&local_name);
-        horizon_client::glb_avatars::set_local_model(&self.freedom_pc.cfg.model_3d);
-        horizon_client::glb_avatars::set_quality(self.freedom_pc.cfg.models_quality);
-        horizon_client::perf_telemetry::set_overlay_enabled(self.freedom_pc.cfg.show_perf_profiler);
+        if self.freedom_pc.synced_local_name != local_name {
+            horizon_client::glb_avatars::set_local_username(&local_name);
+            self.freedom_pc.synced_local_name = local_name;
+        }
+        if self.freedom_pc.synced_model_3d != self.freedom_pc.cfg.model_3d {
+            horizon_client::glb_avatars::set_local_model(&self.freedom_pc.cfg.model_3d);
+            self.freedom_pc.synced_model_3d = self.freedom_pc.cfg.model_3d.clone();
+        }
+        if self.freedom_pc.synced_models_quality != self.freedom_pc.cfg.models_quality {
+            horizon_client::glb_avatars::set_quality(self.freedom_pc.cfg.models_quality);
+            self.freedom_pc.synced_models_quality = self.freedom_pc.cfg.models_quality;
+        }
+        if self.freedom_pc.synced_perf_profiler != self.freedom_pc.cfg.show_perf_profiler {
+            horizon_client::perf_telemetry::set_overlay_enabled(self.freedom_pc.cfg.show_perf_profiler);
+            self.freedom_pc.synced_perf_profiler = self.freedom_pc.cfg.show_perf_profiler;
+        }
         if let Some(perf_json) = horizon_client::perf_telemetry::take_pending_upload() {
             let host = self.freedom_pc.cfg.security_udp_host.clone();
             let port = self.freedom_pc.cfg.security_udp_port;
@@ -600,19 +622,29 @@ impl Game<'_> {
             }
         }
         if let Some(r) = &self.remote {
-            let addr = r.session.address.clone();
-            let user = r.profile_name.clone();
+            let is_local = self.integrated.is_some() || r.session.address == "local";
             // Do NOT connect singleplayer ("local" / integrated server) to public external voice relay!
-            if r.joined && !addr.is_empty() && self.integrated.is_none() && addr != "local" {
-                self.freedom_pc.on_server_enter(&addr, &user);
-            } else if r.joined && (self.integrated.is_some() || addr == "local") {
+            if r.joined && !r.session.address.is_empty() && !is_local {
+                self.freedom_pc.in_singleplayer_session = false;
+                if self.freedom_pc.active_addr != r.session.address {
+                    let addr = r.session.address.clone();
+                    let user = r.profile_name.clone();
+                    self.freedom_pc.on_server_enter(&addr, &user);
+                }
+            } else if r.joined && is_local {
                 if !self.freedom_pc.active_addr.is_empty() {
                     self.freedom_pc.on_server_leave();
                 }
-                freedom_bridge::push_playtime_join(&user, true, "Singleplayer");
+                if !self.freedom_pc.in_singleplayer_session {
+                    self.freedom_pc.in_singleplayer_session = true;
+                    freedom_bridge::push_playtime_join(&r.profile_name, true, "Singleplayer");
+                }
             }
-        } else if !self.freedom_pc.active_addr.is_empty() {
-            self.freedom_pc.on_server_leave();
+        } else {
+            self.freedom_pc.in_singleplayer_session = false;
+            if !self.freedom_pc.active_addr.is_empty() {
+                self.freedom_pc.on_server_leave();
+            }
         }
 
         // Send device check-in once renderer GPU info is ready (covers direct FREEDOM_SKIP_LAUNCHER=1 launches).

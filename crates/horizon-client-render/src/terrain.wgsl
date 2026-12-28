@@ -300,13 +300,11 @@ fn decode_packed_terrain_vertex(w0: u32, w1: u32, w2: u32, tiled: bool) -> Packe
     return decoded;
 }
 fn terrain_uv(packed: vec2<u32>, w: f32, color: vec4<f32>) -> vec2<f32> {
-    // P4-402 greedy merged quads mark their alpha high nibble with 14 and
-    // store block UVs at 32 steps per block (TerrainVertex::tiled).
-    let alpha = u32(round(clamp(color.a, 0.0, 1.0) * 255.0));
-    if (alpha >> 4u) >= 14u {
-        return vec2<f32>(packed) / 32.0;
-    }
-    return vec2<f32>(packed) * instance_step(w);
+    // P4-402 greedy merged quads mark their alpha high nibble with 14 (224..=239 -> ~0.878..0.937)
+    // and store block UVs at 32 steps per block. Branchless select separates fluid 223/255 (0.8745)
+    // and opaque 240/255 (0.9412) / 255/255 (1.0) with zero round() overhead.
+    let step = select(instance_step(w), 1.0 / 32.0, color.a > 0.876 && color.a < 0.9395);
+    return vec2<f32>(packed) * step;
 }
 // A whole section's step (a power of two) carries its fade-in in the mantissa's 23 bits, as
 // `1 - visibility` (gfx.rs's `section_instance`): masked off, the step; the rest is

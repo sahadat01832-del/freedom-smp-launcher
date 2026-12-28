@@ -222,6 +222,7 @@ pub struct GlbRenderer {
     slots: Vec<Slot>,
     models: HashMap<String, GpuModel>,
     draws: Vec<(usize, String)>,
+    key_buf: String,
     frame: u64,
 }
 
@@ -375,6 +376,7 @@ impl GlbRenderer {
             slots,
             models: HashMap::new(),
             draws: Vec::new(),
+            key_buf: String::with_capacity(64),
             frame: 0,
         }
     }
@@ -392,6 +394,24 @@ impl GlbRenderer {
     ) {
         self.frame = self.frame.wrapping_add(1);
         self.draws.clear();
+
+        let store = global();
+        if store.take_gpu_trim() {
+            self.trim(true);
+        }
+        // Zero-avatar fast path: skip uniform upload + mutex/vec clone when no GLB is queued.
+        if store.avatar_count() == 0 {
+            if !self.models.is_empty() && self.frame % 60 == 0 {
+                self.evict_stale();
+            }
+            return;
+        }
+        let Some(tier) = store.effective_tier() else {
+            if !self.models.is_empty() && self.frame % 60 == 0 {
+                self.evict_stale();
+            }
+            return;
+        };
         let globals = GlbGlobals {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -399,15 +419,6 @@ impl GlbRenderer {
             fog,
         };
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
-
-        let store = global();
-        if store.take_gpu_trim() {
-            self.trim(true);
-        }
-        let Some(tier) = store.effective_tier() else {
-            self.evict_stale();
-            return;
-        };
         let draws = store.current_avatars();
         for (i, draw) in draws.iter().enumerate() {
             if i >= MAX_SLOTS {
@@ -416,11 +427,23 @@ impl GlbRenderer {
             let Some(model) = store.ready_model(&draw.model_id) else {
                 continue;
             };
-            let key = format!("{}|{}", draw.model_id.to_ascii_lowercase(), tier);
-            if !self.models.contains_key(&key) {
-                let gpu = GpuModel::upload(device, queue, &self.texture_layout, &model);
-                self.models.insert(key.clone(), gpu);
+            // Reuse scratch key buffer to avoid per-frame format!() heap allocations.
+            self.key_buf.clear();
+            for b in draw.model_id.bytes() {
+                self.key_buf.push((b.to_ascii_lowercase()) as char);
             }
+            self.key_buf.push('|');
+            self.key_buf.push((b'0' + tier.min(9)) as char);
+            let key = if let Some(gpu) = self.models.get_mut(self.key_buf.as_str()) {
+                gpu.last_frame = self.frame;
+                self.key_buf.clone()
+            } else {
+                let key = self.key_buf.clone();
+                let mut gpu = GpuModel::upload(device, queue, &self.texture_layout, &model);
+                gpu.last_frame = self.frame;
+                self.models.insert(key.clone(), gpu);
+                key
+            };
             let joints = if model.has_skin {
                 sample_joint_matrices(
                     &model,
@@ -442,11 +465,13 @@ impl GlbRenderer {
                 model: Mat4::IDENTITY.to_cols_array_2d(),
                 params: [draw.light.clamp(0.05, 1.0), if model.has_skin { 1.0 } else { 0.0 }, 0.0, 0.0],
             };
-            for j in 0..MAX_JOINTS {
-                uniform.joints[j] = Mat4::IDENTITY.to_cols_array_2d();
-            }
-            for (j, m) in joints.iter().take(MAX_JOINTS).enumerate() {
-                uniform.joints[j] = m.to_cols_array_2d();
+            if model.has_skin {
+                for j in 0..MAX_JOINTS {
+                    uniform.joints[j] = Mat4::IDENTITY.to_cols_array_2d();
+                }
+                for (j, m) in joints.iter().take(MAX_JOINTS).enumerate() {
+                    uniform.joints[j] = m.to_cols_array_2d();
+                }
             }
             // Static / unrigged meshes (0 joints) get a gentle floating bob + lean
             // so they never look frozen.
@@ -475,13 +500,16 @@ impl GlbRenderer {
             }
             self.draws.push((i, key));
         }
-        self.evict_stale();
+        if !self.models.is_empty() && self.frame % 60 == 0 {
+            self.evict_stale();
+        }
     }
 
     fn evict_stale(&mut self) {
         let frame = self.frame;
+        // Evict ALL unused GPU models (rigged and unrigged) to prevent permanent VRAM leaks.
         self.models
-            .retain(|_, gpu| gpu.joint_count == 0 || frame.saturating_sub(gpu.last_frame) < 300);
+            .retain(|_, gpu| frame.saturating_sub(gpu.last_frame) < 300);
     }
 
     /// Drops cached GPU buffers/textures (called from `trim_gpu_memory()` and

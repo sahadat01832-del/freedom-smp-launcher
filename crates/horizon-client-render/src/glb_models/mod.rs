@@ -99,6 +99,7 @@ pub struct ModelStore {
     auto_tier: AtomicU8,
     frame: AtomicU64,
     avatars: Mutex<Vec<AvatarDraw>>,
+    avatar_count: std::sync::atomic::AtomicUsize,
     gpu_trim: AtomicBool,
 }
 
@@ -199,6 +200,7 @@ impl ModelStore {
             auto_tier: AtomicU8::new(TIER_HIGH),
             frame: AtomicU64::new(0),
             avatars: Mutex::new(Vec::new()),
+            avatar_count: std::sync::atomic::AtomicUsize::new(0),
             gpu_trim: AtomicBool::new(false),
         }
     }
@@ -470,6 +472,7 @@ impl ModelStore {
 
     pub fn begin_frame(&self) {
         self.frame.fetch_add(1, Ordering::Relaxed);
+        self.avatar_count.store(0, Ordering::Release);
         if let Ok(mut avatars) = self.avatars.lock() {
             avatars.clear();
         }
@@ -481,7 +484,13 @@ impl ModelStore {
             && avatars.len() < 16
         {
             avatars.push(draw);
+            self.avatar_count.store(avatars.len(), Ordering::Release);
         }
+    }
+
+    #[must_use]
+    pub fn avatar_count(&self) -> usize {
+        self.avatar_count.load(Ordering::Acquire)
     }
 
     #[must_use]

@@ -97,6 +97,10 @@ pub struct NativePost {
     /// size.
     scales: Vec<f32>,
     named: Option<([u32; 2], Vec<wgpu::TextureView>)>,
+    /// True when a `[[post]]` pass's optional `option` evaluates to 0/false (skip pass).
+    disabled: Vec<bool>,
+    /// Set true once disabled named targets have been cleared to black after allocation/resize.
+    cleared_named: bool,
     /// The screen's colour format, the world target's too.
     format: wgpu::TextureFormat,
 }
@@ -730,6 +734,23 @@ impl NativePost {
             })
             .collect();
         let plan = plan(&outputs);
+        let disabled: Vec<bool> = manifest
+            .post
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if !matches!(plan.get(i).map(|x| x.writes), Some(Writes::Target(_))) {
+                    return false;
+                }
+                let Some(opt) = p.option.as_deref() else {
+                    return false;
+                };
+                constants
+                    .iter()
+                    .find(|(k, _)| k == opt)
+                    .is_some_and(|(_, v)| *v == 0.0)
+            })
+            .collect();
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let mut entries = vec![
             frame_entry(wgpu::ShaderStages::FRAGMENT),
@@ -850,6 +871,8 @@ impl NativePost {
             history_valid: false,
             scales: targets.iter().map(|t| t.1).collect(),
             named: None,
+            disabled,
+            cleared_named: false,
             plan,
             format,
         })
@@ -893,6 +916,7 @@ impl NativePost {
                 })
                 .collect();
             self.named = Some((size, views));
+            self.cleared_named = false;
             self.groups = None;
         }
         let chain = self
@@ -1053,7 +1077,29 @@ impl NativePost {
         let Some((_, _, groups)) = &self.groups else {
             return;
         };
+        let need_clear_disabled = !self.cleared_named;
         for (i, ((label, pipeline), group)) in self.passes.iter().zip(groups).enumerate() {
+            if self.disabled.get(i).copied().unwrap_or(false)
+                && let (Writes::Target(j), Some((_, n))) = (self.plan[i].writes, &self.named)
+            {
+                if need_clear_disabled {
+                    let attachments = [Some(wgpu::RenderPassColorAttachment {
+                        view: &n[j],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })];
+                    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(label),
+                        color_attachments: &attachments,
+                        ..Default::default()
+                    });
+                }
+                continue;
+            }
             let view = match (self.plan[i].writes, &self.targets, &self.named) {
                 (Writes::Chain(slot), Some((_, t)), _) => &t[slot],
                 (Writes::Target(j), _, Some((_, n))) => &n[j],
@@ -1078,6 +1124,7 @@ impl NativePost {
             pass.set_bind_group(GROUP, group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.cleared_named = true;
         // The chain's last picture becomes next frame's `history`, once every pass has read
         // this frame's.
         let before_last = &self.plan[..self.plan.len() - 1];

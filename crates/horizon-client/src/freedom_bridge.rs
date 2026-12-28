@@ -1493,9 +1493,19 @@ pub fn apply_graphics_preset(
     settings.entity_distance = p.entity_distance;
     settings.entity_shadows = p.entity_shadows;
     settings.cutout_leaves = p.cutout_leaves;
-    settings.mipmap_levels = p.mipmap_levels;
+    settings.mipmap_levels = if cfg!(target_os = "android") && preset_id == PRESET_STANDARD {
+        2
+    } else {
+        p.mipmap_levels
+    };
     settings.biome_blend = p.biome_blend;
-    settings.menu_blur = p.menu_blur;
+    settings.menu_blur = if cfg!(target_os = "android")
+        && (preset_id == PRESET_STANDARD || preset_id == PRESET_HIGH)
+    {
+        0
+    } else {
+        p.menu_blur
+    };
     settings.weather_radius = p.weather_radius;
     settings.max_fps = p.max_fps;
     settings.horizon.resolution_scale = p.resolution_scale;

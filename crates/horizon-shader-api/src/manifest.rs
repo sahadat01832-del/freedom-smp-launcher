@@ -386,6 +386,9 @@ pub struct Stage {
     /// chain's last picture.
     #[serde(default)]
     pub output: Option<String>,
+    /// A post pass only: optional `bool` option name; when false/0, the pass is skipped.
+    #[serde(default)]
+    pub option: Option<String>,
 }
 
 /// The scales a post pass may draw at.

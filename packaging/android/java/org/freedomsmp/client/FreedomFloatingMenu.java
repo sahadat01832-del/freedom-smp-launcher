@@ -293,6 +293,40 @@ public final class FreedomFloatingMenu {
     private volatile int noiseGatePct = 15;
     private volatile int micVolumePct = 100;
     private volatile long noiseGateHangoverUntilMs = 0L;
+    private volatile float remotePlaybackRms = 0f;
+    private volatile boolean cachedHeadsetConnected = false;
+    private volatile long lastHeadsetCheckMs = 0L;
+
+    private boolean isHeadsetConnected() {
+        long now = System.currentTimeMillis();
+        if (now - lastHeadsetCheckMs < 1500L) {
+            return cachedHeadsetConnected;
+        }
+        lastHeadsetCheckMs = now;
+        boolean connected = false;
+        try {
+            android.media.AudioManager am = (android.media.AudioManager) activity.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                android.media.AudioDeviceInfo[] devs = am.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS);
+                if (devs != null) {
+                    for (android.media.AudioDeviceInfo d : devs) {
+                        int type = d.getType();
+                        if (type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET
+                                || type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                                || type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                                || type == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                                || type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                                || type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                            connected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        cachedHeadsetConnected = connected;
+        return connected;
+    }
     private int gfxSubTab = 0; // 0=Presets, 1=Shaders, 2=Display, 3=Boost
     private FreedomGlassKit.SleekOrbDrawable sleekOrbDrawable = null;
     private TextView topCoinsView = null;
@@ -1609,13 +1643,24 @@ public final class FreedomFloatingMenu {
                             int pct = rawTx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
                             long nowMs = System.currentTimeMillis();
                             double gateThreshold = (noiseGatePct / 100.0) * 3200.0;
-                            boolean gateOpen = (noiseGatePct <= 0) || (rms >= gateThreshold);
+                            float spkRms = remotePlaybackRms;
+                            boolean ducking = (spkRms > 120f) && !isHeadsetConnected();
+                            double effectiveThreshold = ducking
+                                    ? (gateThreshold + spkRms * 0.45)
+                                    : gateThreshold;
+                            if (ducking && rawTx && rms < effectiveThreshold) {
+                                // Attenuate speaker bleed gently so it cannot feed back into whistling.
+                                for (int i = 0; i < n; i++) {
+                                    buf[i] = (short) (buf[i] / 3);
+                                }
+                            }
+                            boolean gateOpen = (noiseGatePct <= 0 && !ducking) || (rms >= effectiveThreshold);
                             if (rawTx && gateOpen) {
                                 noiseGateHangoverUntilMs = nowMs + 180L;
                             }
                             boolean tx = rawTx && (gateOpen || nowMs < noiseGateHangoverUntilMs || (pttMode && pttHeld));
                             micRmsPercent = tx ? pct : 0;
-                            selfSpeaking = tx && (rms > Math.max(280.0, gateThreshold));
+                            selfSpeaking = tx && (rms > Math.max(280.0, effectiveThreshold));
                             try {
                                 if (extVoice.isConnected()) {
                                     if (tx) extVoice.sendPcmFrame(buf, currentRange);
@@ -1693,21 +1738,33 @@ public final class FreedomFloatingMenu {
                         NativeVoiceEngine eng = voice;
                         if (extVoice.isConnected() && !deafened) {
                             if (extVoice.pollDecodedAudio(extMonoBuf)) {
+                                double sumSq = 0.0;
                                 for (int i = 0; i < FRAME_SAMPLES; i++) {
                                     short s = softClipPcm(extMonoBuf[i]);
                                     stereo[i * 2] = s;
                                     stereo[i * 2 + 1] = s;
+                                    if ((i & 3) == 0) sumSq += (double) s * s;
                                 }
+                                float frameRms = (float) Math.sqrt(sumSq / (FRAME_SAMPLES / 4.0));
+                                float prevRms = remotePlaybackRms;
+                                remotePlaybackRms = frameRms > prevRms ? frameRms : (prevRms * 0.87f);
                                 int wrote = track.write(stereo, 0, stereo.length);
                                 if (wrote <= 0) Thread.sleep(20L);
                             } else {
+                                remotePlaybackRms = remotePlaybackRms * 0.87f;
                                 Thread.sleep(15L);
                             }
                         } else if (eng != null && !deafened) {
                             try { eng.mixStereoPcm(stereo); } catch (Throwable ignored) {}
+                            double sumSq = 0.0;
                             for (int i = 0; i < stereo.length; i++) {
-                                stereo[i] = softClipPcm(stereo[i]);
+                                short s = softClipPcm(stereo[i]);
+                                stereo[i] = s;
+                                if ((i & 7) == 0) sumSq += (double) s * s;
                             }
+                            float frameRms = (float) Math.sqrt(sumSq / (stereo.length / 8.0));
+                            float prevRms = remotePlaybackRms;
+                            remotePlaybackRms = frameRms > prevRms ? frameRms : (prevRms * 0.87f);
                             int wrote = track.write(stereo, 0, stereo.length);
                             if (wrote <= 0) {
                                 consecutiveErrors++;
@@ -1718,12 +1775,14 @@ public final class FreedomFloatingMenu {
                             }
                             consecutiveErrors = 0;
                         } else {
+                            remotePlaybackRms = 0f;
                             Thread.sleep(20L);
                         }
                     }
                 } catch (Throwable t) {
                     android.util.Log.w("FreedomVoice", "playThread stopped: " + t.getMessage());
                 } finally {
+                    remotePlaybackRms = 0f;
                     if (activeTrack == track) activeTrack = null;
                     if (track != null) {
                         try { track.stop(); } catch (Throwable ignored) {}

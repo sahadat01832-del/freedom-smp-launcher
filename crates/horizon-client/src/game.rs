@@ -18449,7 +18449,7 @@ impl Game<'_> {
                                 let gpu_wait_ms = ms(r.last_wait).min(frame_ms);
                                 let mobs_n = self.mobs.len();
                                 let rd = self.settings.render_distance;
-                                let shader_name = self.settings.horizon.shader_pack.clone();
+                                let shader_ref = self.settings.horizon.shader_pack.as_str();
                                 let renderer_ref = &*r;
                                 horizon_client::perf_telemetry::record_frame(
                                     frame_ms,
@@ -18463,7 +18463,7 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.1".to_owned());
+                                            .unwrap_or_else(|_| "3.0.2".to_owned());
                                         #[cfg(not(target_os = "android"))]
                                         let (dev_model, ram_total_mb, rss_mb) = (
                                             horizon_client::freedom_pc::detect_device_model(&gpu),
@@ -18493,7 +18493,7 @@ impl Game<'_> {
                                             render_distance: rd,
                                             resolution_scale: scale_pct,
                                             preset: preset_lbl,
-                                            shader: shader_name,
+                                            shader: shader_ref.to_owned(),
                                             present_mode: pm.to_owned(),
                                             desired_latency: lat,
                                             ram_total_mb,
@@ -22947,6 +22947,33 @@ impl Game<'_> {
     /// Exports the player's live 36-slot inventory (0..9 hotbar, 9..36 main)
     /// as compact JSON for the Android Floating Bar Trade tab.
     fn sync_freedom_inventory_snapshot(&self) {
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        static LAST_INV_HASH: AtomicU64 = AtomicU64::new(0);
+        static LAST_INV_SLOT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for (slot, stack_opt) in self.inventory.iter().enumerate().take(36) {
+            if let Some(stack) = stack_opt
+                && stack.count > 0
+            {
+                slot.hash(&mut hasher);
+                stack.item.as_ref().hash(&mut hasher);
+                stack.count.hash(&mut hasher);
+                stack.custom_name().hash(&mut hasher);
+            }
+        }
+        let inv_hash = hasher.finish();
+        let sel = self.selected as u32;
+        let prev_sel = LAST_INV_SLOT.swap(sel, Ordering::Relaxed);
+        if prev_sel != sel {
+            horizon_client::freedom_bridge::set_selected_hotbar_slot(sel);
+        }
+        if LAST_INV_HASH.load(Ordering::Relaxed) == inv_hash && prev_sel != u32::MAX {
+            return;
+        }
+        LAST_INV_HASH.store(inv_hash, Ordering::Relaxed);
+
         let mut items = Vec::with_capacity(36);
         for (slot, stack_opt) in self.inventory.iter().enumerate().take(36) {
             if let Some(stack) = stack_opt {
@@ -22973,7 +23000,6 @@ impl Game<'_> {
                 ));
             }
         }
-        horizon_client::freedom_bridge::set_selected_hotbar_slot(self.selected as u32);
         horizon_client::freedom_bridge::set_inventory_json(format!("[{}]", items.join(",")));
     }
 }

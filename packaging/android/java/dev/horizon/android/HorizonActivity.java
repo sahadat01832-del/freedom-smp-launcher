@@ -721,6 +721,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        stopLivePerfTelemetryWorker();
         if (sActiveInstance == this) sActiveInstance = null;
         org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
         if (freedomMenu != null) freedomMenu.onDestroy();
@@ -1738,28 +1739,48 @@ public final class HorizonActivity extends android.app.NativeActivity {
         });
     }
 
-    @SuppressWarnings("deprecation")
-    private static volatile boolean sPerfWorkerStarted = false;
+    private Thread perfTelemetryThread;
+    private volatile boolean perfWorkerRunning = false;
     private static volatile String sLatestPerfJson = "";
 
     public static String getLatestPerfJson() {
         return sLatestPerfJson;
     }
 
+    private void stopLivePerfTelemetryWorker() {
+        perfWorkerRunning = false;
+        Thread t = perfTelemetryThread;
+        perfTelemetryThread = null;
+        if (t != null) {
+            t.interrupt();
+        }
+    }
+
     private void startLivePerfTelemetryWorker() {
-        if (sPerfWorkerStarted) return;
-        sPerfWorkerStarted = true;
+        stopLivePerfTelemetryWorker();
+        perfWorkerRunning = true;
         final android.content.Context appCtx = getApplicationContext();
+        final java.lang.ref.WeakReference<HorizonActivity> selfRef =
+                new java.lang.ref.WeakReference<>(this);
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
-                while (!isFinishing() && !isDestroyed()) {
+                while (perfWorkerRunning) {
+                    HorizonActivity act = selfRef.get();
+                    if (act == null || act.isFinishing() || act.isDestroyed()) {
+                        break;
+                    }
                     try {
                         Thread.sleep(5000L);
                     } catch (InterruptedException ignored) {
                         break;
                     }
+                    if (!perfWorkerRunning) break;
+                    act = selfRef.get();
+                    if (act == null || act.isFinishing() || act.isDestroyed()) {
+                        break;
+                    }
                     try {
-                        String json = nativeTakePendingPerfUpload();
+                        String json = act.nativeTakePendingPerfUpload();
                         if (json != null && !json.trim().isEmpty()) {
                             sLatestPerfJson = json.trim();
                             org.json.JSONObject obj = new org.json.JSONObject(sLatestPerfJson);
@@ -1768,10 +1789,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         }
                     } catch (Throwable ignored) {}
                 }
-                sPerfWorkerStarted = false;
+                perfWorkerRunning = false;
             }
         }, "freedom-perf-live");
         t.setDaemon(true);
+        perfTelemetryThread = t;
         t.start();
     }
 

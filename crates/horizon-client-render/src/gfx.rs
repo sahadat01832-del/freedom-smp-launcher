@@ -132,6 +132,12 @@ pub fn outline_vertices(edges: &[[f64; 6]], camera: glam::DVec3) -> Vec<[f32; 6]
         .collect()
 }
 
+/// Cached `FREEDOM_LOW_RAM_BUDGET` env flag (avoids per-frame OS env lookup & allocation).
+fn low_ram_budget() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1"))
+}
+
 /// Whether the renderer should initialize its GPU occlusion pass.
 ///
 /// Software adapters spend more time running the culling pass than drawing
@@ -3978,8 +3984,13 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         // frame however few its draws and little it hides, `shader` tests in
         // the shader as on Metal (A/B checks).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
+        let android_flagship_vk = cfg!(target_os = "android")
+            && adapter_info.backend == wgpu::Backend::Vulkan
+            && std::env::var("FREEDOM_GRAPHICS_TIER").as_deref() == Ok("1")
+            && !low_ram_budget()
+            && !crate::android_runtime::compatibility();
         let cull = cull::Cull::supported(&adapter, &device)
-            .filter(|_| !cfg!(target_os = "android"))
+            .filter(|_| !cfg!(target_os = "android") || android_flagship_vk)
             .filter(|_| !crate::android_runtime::compatibility())
             .filter(|_| gpu_culling_requested(&adapter_info, cull_env.as_deref().ok()))
             .map(|depth_test| match cull_env.as_deref() {
@@ -3990,7 +4001,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 let mut cull =
                     cull::Cull::new(&device, config.format.remove_srgb_suffix(), depth_test);
                 cull.always = cull_env.as_deref() == Ok("all");
-                if !cull.always && adapter_info.backend == wgpu::Backend::Metal {
+                if !cull.always
+                    && (adapter_info.backend == wgpu::Backend::Metal
+                        || (cfg!(target_os = "android")
+                            && adapter_info.backend == wgpu::Backend::Vulkan))
+                {
                     cull.min_sections = cull::TILED_MIN_SECTIONS;
                 }
                 cull
@@ -4900,8 +4915,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             P::Mailbox => Some(PresentMode::Mailbox),
             P::Immediate => Some(PresentMode::Immediate),
         };
-        let force_fifo = cfg!(target_os = "android")
-            && std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1");
+        let force_fifo = cfg!(target_os = "android") && low_ram_budget();
         let mode = if force_fifo {
             wgpu::PresentMode::Fifo
         } else {
@@ -6586,9 +6600,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             // Only serialize to 1 in-flight frame on actual low-RAM / PowerVR / Safe Mode devices.
             // Normal & flagship phones (6 GB+) keep 2 (Fifo) or 3 (Mailbox/Immediate) frames in flight
             // even with shaders ON, relying on swapchain backpressure instead of CPU-GPU stalls.
-            let low_ram_budget =
-                std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1");
-            let max_in_flight = if low_ram_budget {
+            let max_in_flight = if low_ram_budget() {
                 1
             } else if self.config.present_mode != wgpu::PresentMode::Fifo {
                 3
