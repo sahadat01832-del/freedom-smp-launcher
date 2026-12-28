@@ -252,6 +252,7 @@ impl Default for FreedomPcState {
             cfg.voice_range_mode,
         );
         let (bg_tx, bg_rx) = mpsc::channel();
+        let shader_packs = shader_pack_list::scan(&home.join("shaderpacks"));
         Self {
             home,
             cfg,
@@ -293,7 +294,7 @@ impl Default for FreedomPcState {
             active_addr: String::new(),
             active_gpu_name: String::new(),
             sent_checkin: false,
-            shader_packs: shader_pack_list::scan(&home.join("shaderpacks")),
+            shader_packs,
             view_bobbing_mirror: false,
             last_draw_at: None,
             frame_ms_peak: 0.0,
