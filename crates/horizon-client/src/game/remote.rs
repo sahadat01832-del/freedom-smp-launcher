@@ -5091,15 +5091,25 @@ impl Game<'_> {
                 mob.cape = cape;
             }
         }
-        // ClientMannequin.updateSkin (PlayerSkinRenderCache.lookup): a
-        // mannequin's DATA_PROFILE `textures` property resolves like a
-        // player's, never required to be signed.
-        let mannequins: Vec<(u32, horizon_client::skins::Textures)> = self
+        // ClientMannequin.updateSkin (PlayerSkinRenderCache.lookup): support
+        // `profile.body` resource-pack overrides (e.g. `freedom:waifu/chisa`),
+        // Mojang `textures` properties (signed or unsigned), and Freedom SMP
+        // `REMOTE_SKINS` fallback lookup by profile name when Mojang CDN fails.
+        let mannequins: Vec<(
+            u32,
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+            horizon_client::skins::Textures,
+        )> = self
             .mobs
             .iter()
             .filter(|m| &*m.kind.id == "minecraft:mannequin" && m.profile.is_some())
             .map(|m| {
                 let profile = m.profile.as_ref();
+                let body_override = profile.and_then(|p| p.body.clone());
+                let profile_name = profile.and_then(|p| p.name.clone());
+                let profile_slim = profile.and_then(|p| p.slim);
                 let t = profile.and_then(|p| p.properties.iter().find(|p| p.name == "textures"));
                 let textures = if let Some(t) = t {
                     let signature = if t.signature.is_some() {
@@ -5136,22 +5146,63 @@ impl Game<'_> {
                     })
                     .unwrap_or_default()
                 };
-                (m.id, textures)
+                (m.id, body_override, profile_name, profile_slim, textures)
             })
             .collect();
         let mut resolved: Vec<(u32, Option<String>, bool)> = Vec::new();
-        for (id, textures) in mannequins {
-            let skin = {
-                let mut downloads = self.skin_downloads.borrow_mut();
-                horizon_client::skins::lookup(&textures, false, |kind, url| {
-                    downloads.state(kind, url)
-                })
-            };
-            let slim = skin.is_some() && textures.slim;
+        for (id, body_override, profile_name, profile_slim, textures) in mannequins {
+            let mut skin: Option<String> = None;
+            let mut slim = profile_slim.unwrap_or(textures.slim);
+            if let Some(body) = body_override.as_deref() {
+                let patch = {
+                    let mut downloads = self.skin_downloads.borrow_mut();
+                    horizon_client::skins::patch_skin(body, &mut downloads, |k| {
+                        self.gui.atlas.sprites.contains_key(k)
+                    })
+                };
+                if patch.is_some() {
+                    skin = patch;
+                }
+            }
+            if skin.is_none() {
+                let fetched = {
+                    let mut downloads = self.skin_downloads.borrow_mut();
+                    horizon_client::skins::lookup(&textures, false, |kind, url| {
+                        downloads.state(kind, url)
+                    })
+                };
+                if let Some(loc) = fetched {
+                    if !loc.starts_with("skins/") || self.again_skin(&loc) {
+                        skin = Some(loc);
+                        slim = profile_slim.unwrap_or(textures.slim);
+                    }
+                }
+            }
+            if skin.is_none()
+                && let Some(name) = profile_name.as_deref()
+                && let Some(remote_skin) = horizon_client::skins::appearance::remote_skin(name)
+            {
+                let key = format!("horizon/remote_skin/{}", name.trim().to_ascii_lowercase());
+                let cached_gen = REMOTE_SKIN_GENS.with(|cell| {
+                    cell.borrow().get(&key).copied().unwrap_or(u64::MAX)
+                });
+                let needs_upload = cached_gen != remote_skin.revision
+                    || !self.skin_slots.contains(&key)
+                    || !self.gui.atlas.sprites.contains_key(&key);
+                if needs_upload {
+                    self.store_skin(key.clone(), remote_skin.rgba.clone());
+                    REMOTE_SKIN_GENS.with(|cell| {
+                        cell.borrow_mut().insert(key.clone(), remote_skin.revision);
+                    });
+                }
+                if self.skin_slots.contains(&key) && self.gui.atlas.sprites.contains_key(&key) {
+                    skin = Some(key);
+                    slim = profile_slim.unwrap_or(remote_skin.slim);
+                }
+            }
             resolved.push((id, skin, slim));
         }
         for (id, skin, slim) in resolved {
-            let skin = skin.filter(|s| !s.starts_with("skins/") || self.again_skin(s));
             if let Some(mob) = self
                 .mobs
                 .iter_mut()

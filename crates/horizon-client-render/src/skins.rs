@@ -45,6 +45,16 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
+/// Upgrades cleartext `http://textures.minecraft.net/` URLs to HTTPS so Android
+/// network security policies and TLS clients fetch textures reliably.
+pub fn normalize_texture_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("http://textures.minecraft.net/") {
+        format!("https://textures.minecraft.net/{rest}")
+    } else {
+        url.to_owned()
+    }
+}
+
 /// `unpackTextures(property)`: the textures of a `textures` property's
 /// base64 JSON payload.
 pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Textures {
@@ -88,7 +98,7 @@ pub fn unpack(value: &str, signature: Signature, valid_uris: &[&str]) -> Texture
             "ELYTRA" => &mut out.elytra,
             _ => continue,
         };
-        *slot = Some(url.to_owned());
+        *slot = Some(normalize_texture_url(url));
     }
     out
 }
@@ -827,13 +837,27 @@ impl Downloader {
                 let _ = std::fs::write(&file, &body);
                 Some(body)
             });
-            let image = bytes
-                .and_then(|b| crate::hud::decode_bytes(&b).ok())
-                .and_then(|(w, h, rgba)| match kind {
+            let image = bytes.and_then(|b| {
+                let decoded = match crate::hud::decode_bytes(&b) {
+                    Ok(img) => img,
+                    Err(e) => {
+                        log::warn!("Skin decode failed for {url}: {e}");
+                        eprintln!("Horizon: skin decode failed for {url}: {e}");
+                        return None;
+                    }
+                };
+                let (w, h, rgba) = decoded;
+                let processed = match kind {
                     Kind::Skin => process_legacy_skin(w, h, &rgba),
                     Kind::Cape => process_cape(w, h, &rgba),
                     Kind::Elytra => Some(rgba),
-                });
+                };
+                if processed.is_none() {
+                    log::warn!("Skin processing failed for {url} ({w}x{h})");
+                    eprintln!("Horizon: skin processing failed for {url} ({w}x{h})");
+                }
+                processed
+            });
             let _ = send.send((key, image));
         });
         Download::Pending
@@ -980,23 +1004,36 @@ impl SkinSlots {
     }
 }
 
-/// A GET over HTTP or HTTPS (textures.minecraft.net serves both; vanilla
-/// uses https): the body of a 2xx answer, 16 MiB at most, after redirects.
+/// A GET over HTTPS (cleartext `http://textures.minecraft.net/` URLs are upgraded
+/// to HTTPS for Android compatibility), using bundled WebPKI roots via `ureq`.
+/// Returns the body of a 2xx answer, 16 MiB at most, after redirects.
 fn http_get(url: &str) -> Option<Vec<u8>> {
     use std::io::Read;
-    let response = ureq::AgentBuilder::new()
+    let fetch_url = normalize_texture_url(url);
+    let response = match ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent("Java")
         .build()
-        .get(url)
+        .get(&fetch_url)
         .call()
-        .ok()?;
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            log::warn!("Skin download failed for {fetch_url}: {err}");
+            eprintln!("Horizon: skin download failed for {fetch_url}: {err}");
+            return None;
+        }
+    };
     let mut body = Vec::new();
-    response
+    if let Err(err) = response
         .into_reader()
         .take(16 << 20)
         .read_to_end(&mut body)
-        .ok()?;
+    {
+        log::warn!("Skin body read failed for {fetch_url}: {err}");
+        eprintln!("Horizon: skin body read failed for {fetch_url}: {err}");
+        return None;
+    }
     Some(body)
 }
 
@@ -1425,6 +1462,22 @@ mod tests {
         assert_eq!(
             texture_hash("http://textures.minecraft.net/texture/abc.png?x=1").unwrap(),
             "abc"
+        );
+    }
+
+    #[test]
+    fn http_texture_urls_upgrade_to_https() {
+        assert_eq!(
+            super::normalize_texture_url("http://textures.minecraft.net/texture/deadbeef"),
+            "https://textures.minecraft.net/texture/deadbeef"
+        );
+        assert_eq!(
+            super::normalize_texture_url("https://textures.minecraft.net/texture/deadbeef"),
+            "https://textures.minecraft.net/texture/deadbeef"
+        );
+        assert_eq!(
+            super::normalize_texture_url("http://127.0.0.1:8080/texture/local"),
+            "http://127.0.0.1:8080/texture/local"
         );
     }
 }

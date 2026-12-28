@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.8.0";
-pub const LAUNCHER_VERSION_CODE: u32 = 47;
+pub const LAUNCHER_VERSION: &str = "2.8.1";
+pub const LAUNCHER_VERSION_CODE: u32 = 48;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -45,7 +45,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 6] = [
+pub const PC_CHANGELOG: [&str; 7] = [
+    "v2.8.1 — Unified release: fixed mannequin/NPC & remote player skins (HTTPS + WebPKI + pack & relay fallback).",
     "v2.8.0 PC Edition — Live Shaders tab inside Freedom Hub (R-Shift / F8 / F·Hub button)!",
     "Fixed 150->30 FPS stutter: capped desktop GPU queue to 2 frames & Smooth VSync (Fifo) default.",
     "Added live Walk Shake (View Bobbing) toggle & Frame Pacing switcher (Smooth/Mailbox/Max FPS).",
