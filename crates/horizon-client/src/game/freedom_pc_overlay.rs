@@ -844,12 +844,12 @@ impl Game<'_> {
                 self.freedom_pc.focus = InputBox::None;
                 return true;
             }
+            let max_len = if self.freedom_pc.focus == InputBox::FeedbackComment {
+                500
+            } else {
+                48
+            };
             if let Some(target) = active_input_mut(&mut self.freedom_pc) {
-                let max_len = if self.freedom_pc.focus == InputBox::FeedbackComment {
-                    500
-                } else {
-                    48
-                };
                 if key == KeyCode::Backspace {
                     target.pop();
                 } else if key == KeyCode::Enter {
