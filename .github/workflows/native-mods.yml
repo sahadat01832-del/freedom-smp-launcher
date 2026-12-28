@@ -14,8 +14,6 @@ name: native-mods
 # on its self-hosted runner (label horizon-vm) and deallocates it when no other build waits. After that date, or
 # without the VM, on GitHub's runners.
 on:
-  issues:
-    types: [opened]
   workflow_dispatch:
     inputs:
       version:

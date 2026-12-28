@@ -35,6 +35,13 @@ if (signingStoreFile) {
 if (!hasSigningCredentials) {
     logger.warn('Android signing credentials unavailable (set HORIZON_ANDROID_* env vars or create .local/android/signing.properties); debug builds will use the default debug key and release builds will be unsigned.')
 }
+// Production handshake secret comes from the FREEDOM_HANDSHAKE_SECRET GitHub Actions
+// secret (or -PfreedomHandshakeSecret=...). The fallback is for local/dev builds only.
+def handshakeSecret = System.getenv('FREEDOM_HANDSHAKE_SECRET')
+if (!handshakeSecret || !handshakeSecret.trim()) {
+    handshakeSecret = providers.gradleProperty('freedomHandshakeSecret').getOrElse('fsmp-v1-handshake-key-2026-official')
+}
+def handshakeSecretJava = '"' + handshakeSecret.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 android {
     namespace 'dev.horizon.android'
@@ -51,6 +58,7 @@ android {
         buildConfigField "String", "PRIMARY_CONFIG_URL", '"' + providers.gradleProperty('primaryConfigUrl').getOrElse('https://sahadat01832-del.github.io/freedom-smp-config/config.json') + '"'
         buildConfigField "String", "BACKUP_GITHUB_CONFIG_URL", '"https://sahadat01832-del.github.io/freedom-smp-config/config.json"'
         buildConfigField "String", "GITHUB_UPDATE_REPO", '"sahadat01832-del/freedom-smp-config"'
+        buildConfigField "String", "HANDSHAKE_SECRET", handshakeSecretJava
         ndk { abiFilters providers.gradleProperty('abi').get() }
     }
     signingConfigs {

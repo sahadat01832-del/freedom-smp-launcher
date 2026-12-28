@@ -1,113 +1,53 @@
 <p align="center">
-  <img src="packaging/android/res/drawable-nodpi/launcher_icon.png" width="128" height="128" alt="Horizon Android Icon" />
+  <img src="packaging/android/res/drawable-nodpi/launcher_icon.png" width="128" height="128" alt="Freedom SMP Launcher icon" />
 </p>
 
-# <p align="center">Horizon Android</p>
+# <p align="center">Freedom SMP Launcher</p>
 
 <p align="center">
-  <a href="https://github.com/GoyDevv/Horizon-Android/releases"><img src="https://img.shields.io/badge/Release-v1.0.0-7C4DFF?style=for-the-badge&logo=android&logoColor=white" alt="Release v1.0.0" /></a>
-  <a href="https://discord.gg/CjyWBu2mC7"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord" /></a>
-  <a href="https://github.com/GoyDevv/Horizon-Android"><img src="https://img.shields.io/badge/Minecraft%20Java-26.3-5D9C3F?style=for-the-badge&logo=curseforge&logoColor=white" alt="Minecraft Java 26.3" /></a>
-  <a href="https://github.com/GoyDevv/Horizon-Android"><img src="https://img.shields.io/badge/Rust-2024%20(wgpu)-B7410E?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024" /></a>
-  <a href="https://github.com/GoyDevv/Horizon-Android"><img src="https://img.shields.io/badge/Android-API%2028--35-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android 9.0+" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4527A0?style=for-the-badge" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Android-ARM64%20(API%2028--35)-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android ARM64 API 28-35" />
+  <img src="https://img.shields.io/badge/PC-Windows%20%26%20Linux%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="PC Windows and Linux x64" />
+  <img src="https://img.shields.io/badge/Rust-2024%20(wgpu)-B7410E?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024" />
 </p>
 
-A high-performance native Android port of **Horizon**, rewriting Minecraft: Java Edition 26.3 in pure Rust with `wgpu` (Vulkan & OpenGL ES).
+**Freedom SMP Launcher** is the official launcher and mobile client for the **Freedom SMP** Minecraft: Java Edition server. It ships as:
 
-**Android 9+ (API 28–35) · Vulkan 1.0+ / GLES 3.0 · Full SAF Read & Write · In-App GitHub Updater · Material 3 Launcher · 260 FPS Uncapped · Java Multiplayer**
+- **Android ARM64** (`arm64-v8a`, Android 9+ / API 28–35): the native Freedom SMP Launcher APK with the in-game Freedom Hub, Smart Shop, skins, world map, voice chat, mods and touch controls.
+- **PC Windows x64 and Linux x64**: the native single-binary Freedom SMP Launcher with the Freedom Hub, Smart Shop, mods and packs manager, shaders, voice chat, world map and full graphics controls.
 
-[Download Latest Release (v1.0.0)](https://github.com/GoyDevv/Horizon-Android/releases) · [Discord](https://discord.gg/CjyWBu2mC7) · [Build Guide](docs/android.md) · [Contributing](CONTRIBUTING_ANDROID.md) · [Report Bug](https://github.com/GoyDevv/Horizon-Android/issues)
-
----
-
-## What's New in v1.0.0
-
-- 🚀 **Full Read/Write Storage Access Framework (SAF)**: Full read, write, copy, move, rename, and directory deletion support across external storage and file managers.
-- 📁 **Integrated Mini File Manager**: Inside the launcher's **Installed** tab, manage your files directly. Includes **Import Folder** (recursive tree import) and **Export Folder** (compresses to zip for easy backup and export).
-- 🔄 **In-App GitHub Auto-Updater**: Instant GitHub Releases detection on startup, background download with animated progress bar, full changelog viewer, and automatic one-tap `.apk` installation.
-- ⚡ **Performance & Frame Uncapping**: Uncapped framerates up to 260 FPS, Battery Saver mode (60 FPS VSync), PowerVR Rogue 32-bit GL compatibility fallback, Fast Chunk Upload pipeline, and dynamic resolution scaling (25%–100%).
-- 🎮 **Next-Gen Mobile Touch Controls**: 4 control styles including MCPE Bedrock touch scheme, dynamic floating joystick, floating Horizon H menu bubble, custom on-screen button editor with opacity and sizing.
-- 🌐 **Java Multiplayer**: Direct connection to Minecraft Java Edition servers and LAN worlds with online/offline mode support.
+Built on the Horizon engine (pure Rust + `wgpu` for Vulkan, DX12 and OpenGL ES), with a rebuilt obsidian + aurora teal "Freedom Midnight" user interface across the launcher and in-game screens.
 
 ---
 
-## Visual Showcase
+## Features
 
-| **Joystick and Crosshair** | **D-pad and Touch Aiming** |
-| :---: | :---: |
-| ![Fox in a forest with joystick controls](docs/media/android/joystick-fox.png) | ![River and forest with D-pad controls](docs/media/android/dpad-river.png) |
-
-| **Snowy Biome** | **Hypixel Arcade · Java Multiplayer** |
-| :---: | :---: |
-| ![Snowy landscape on Android](docs/media/android/snow-landscape.png) | ![Hypixel Arcade lobby on Android](docs/media/android/hypixel-arcade.png) |
-
-| **Third-Person View** | **Desert Panorama** |
-| :---: | :---: |
-| ![Steve on Android with third-person camera](docs/media/android/third-person-desert.png) | ![Desert terrain on Android with touch controls](docs/media/android/desert-panorama.png) |
-
----
-
-## Key Features
-
-### 🎮 Custom Mobile Controls
-- **Four Control Styles**: Dynamic Joystick, Fixed D-pad, MCPE Bedrock controls, and Virtual Pointer.
-- **On-Screen Layout Editor**: Freely reposition, resize, and adjust the opacity of every touch widget.
-- **Quick-Action Horizon Menu**: Centered floating menu bubble with instant access to settings, inventory, and perspective toggles.
-- **Hardware Input**: Full support for physical keyboards, mice, Bluetooth controllers, and USB gamepads.
-
-### ⚡ Engine & Rendering
-- **Vulkan & GLES Backends**: Optimized Vulkan renderer with fallback to OpenGL ES for legacy 32-bit and PowerVR devices.
-- **Resolution Scaling**: Scale internal render resolution from 25% to 100% to maximize performance on any chipset.
-- **Low-Latency Audio & Haptics**: High-fidelity sound powered by AAudio, with customizable haptic vibration feedback.
-- **Cave & Entity Culling**: Aggressive GPU-driven occlusion culling to sustain smooth frame pacing in complex scenes.
-
-### 📦 Content & File Management
-- **SAF Document Provider**: Direct read & write access for third-party file managers (`content://com.goydevv.horizon.documents`).
-- **One-Tap Folder Import**: Import custom worlds, resource packs, and shader packs directly from phone storage.
-- **Zip Folder Export**: Compress and export any folder directly through Android's system share/file picker.
-- **Sandboxed Modding**: Support for native Horizon `.hmod` sandboxed content packages.
+- **Unified Launcher UI**: clean Freedom Midnight design, smooth animations and clear navigation on Android and PC.
+- **Freedom Hub**: scrollable in-game hub with Smart Shop (real Minecraft item icons), TPA inbox, players, achievements, graphics, shaders, voice and admin tabs.
+- **Smart Shop & Economy**: live balance, buy/sell, search and categories from the Freedom SMP server.
+- **Java Multiplayer**: connect to the Freedom SMP server and other Minecraft: Java Edition servers, with online/offline mode support.
+- **3D / Team Voice & World Map**: cross-server isolated voice chat, 2D/2.5D map, TPA and online player lists.
+- **Performance**: Vulkan / GLES 3.0 backends, resolution scaling, frame pacing, GPU-cached minimap and uncapped FPS options.
+- **Touch & Pad Controls (Android)**: 4 control styles, floating Hub bubble, button editor and physical controller support.
+- **Mods & Packs**: official Horizon `.hmod` mod support and resource/shader pack management.
 
 ---
 
 ## Building from Source
 
-### Prerequisites
-- **Android SDK** (API 35, Build-Tools 35.0.0+)
-- **Android NDK** (28.2.13676358 / r28+)
-- **Rust Toolchain** (1.90+ with `aarch64-linux-android` and `armv7-linux-androideabi` targets)
-- **Java Development Kit** (JDK 17 or 21)
-- **Python** (3.10+)
+All releases are built on GitHub Actions. Local builds need the Android SDK (API 35, Build-Tools 35.0.0), Android NDK 28.2.13676358, Rust 1.95+ and JDK 17+.
 
-### Build APK
-```sh
-# Build ARM64 optimized APK
-python3 tools/android_build.py --abi arm64-v8a --profile release
+- **Android ARM64**: run the `Freedom SMP Release (arm64-v8a)` workflow with `workflow_dispatch`, or follow [docs/android.md](docs/android.md).
+- **PC Windows / Linux x64**: run the `Freedom SMP Release (PC x64)` workflow with `workflow_dispatch`.
 
-# Build ARMv7 32-bit APK
-python3 tools/android_build.py --abi armeabi-v7a --profile release
-```
-
-The output APK will be generated under `packaging/android/build/outputs/apk/`.
-
-For complete developer documentation, see [docs/android.md](docs/android.md).
-
----
-
-## Contributing
-
-Contributions, bug reports, and optimizations are welcome!
-- Review [CONTRIBUTING_ANDROID.md](CONTRIBUTING_ANDROID.md) before opening a pull request.
-- Run tests and self-checks:
-  ```sh
-  python3 -m unittest discover -s tests -p 'test_android*.py'
-  python3 tools/check_public_tree.py
-  ```
+Release workflows inject the production handshake secret from the repository secret `FREEDOM_HANDSHAKE_SECRET`. Local/dev builds fall back to a safe non-admin secret.
 
 ---
 
 ## License & Legal
 
 - Code is licensed under the **[MIT License](LICENSE)**.
+- This project is derived from **Horizon** by Ludovic Marie and the Horizon contributors (MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party notices.
+- The **Freedom SMP** name, emblem, official server assets, and Freedom SMP Launcher branding are exclusive to Freedom SMP and are not part of the MIT-licensed upstream Horizon project. You may not use this branding to imply endorsement by or affiliation with Freedom SMP.
 - Minecraft is a trademark of Mojang Synergies AB. This project is not affiliated with, endorsed by, or associated with Mojang or Microsoft.
 - No proprietary game assets, jars, or binary resources are stored within this repository.

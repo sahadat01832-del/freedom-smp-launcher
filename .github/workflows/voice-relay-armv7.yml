@@ -2,13 +2,6 @@ name: Build PumpkinVoiceRelay (armv7-linux-androideabi)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'pumpkin-voice/Cargo.toml'
-      - 'pumpkin-voice/crates/pumpkin-voice-core/**'
-      - 'pumpkin-voice/crates/pumpkin-voice-relay/**'
-      - '.github/workflows/voice-relay-armv7.yml'
 
 permissions:
   contents: read

@@ -463,7 +463,7 @@ impl FreedomPcState {
                 }
                 let tpa = net_api::fetch_tpa_inbox(&host, port, &user);
                 let _ = tx.send(BgUpdate::TpaInbox(tpa));
-                net_api::sync_active_event(&home, &host, &port);
+                net_api::sync_active_event(&home, &host, port);
             });
     }
 
@@ -1427,10 +1427,11 @@ impl Game<'_> {
                     let port = self.freedom_pc.cfg.security_udp_port;
                     let tx = self.freedom_pc.bg_tx.clone();
                     let user = username.clone();
+                    let id_req = id.clone();
                     let _ = std::thread::Builder::new()
                         .name("freedom-pc-tpa-resp".into())
                         .spawn(move || {
-                            let res = net_api::tpa_respond(&host, port, &user, &id, &action);
+                            let res = net_api::tpa_respond(&host, port, &user, &id_req, &action);
                             let _ = tx.send(BgUpdate::ApiAction(res));
                         });
                 }

@@ -1,10 +1,6 @@
 # The source exporter restores the Android checks and dev APK workflows.
 name: Android source checks
 on:
-  push:
-    branches: [android]
-  pull_request:
-    branches: [android]
   workflow_dispatch:
     inputs:
       native_checks:

@@ -24,7 +24,17 @@ pub const DEFAULT_VOICE_HOST: &str = "stalling-malaria.tun.ply.gg";
 pub const DEFAULT_VOICE_PORT: u16 = 47740;
 pub const DEFAULT_SECURITY_UDP_HOST: &str = "lotion-withstand.tun.ply.gg";
 pub const DEFAULT_SECURITY_UDP_PORT: u16 = 55722;
-pub const DEFAULT_HANDSHAKE_SECRET: &str = "fsmp-v1-handshake-key-2026-official";
+/// Build-time handshake secret (`FREEDOM_HANDSHAKE_SECRET` GitHub Actions secret).
+/// The fallback is used only for local/dev builds when no secret is injected.
+const INJECTED_HANDSHAKE_SECRET: &str = match option_env!("FREEDOM_HANDSHAKE_SECRET") {
+    Some(v) => v,
+    None => "",
+};
+pub const DEFAULT_HANDSHAKE_SECRET: &str = if INJECTED_HANDSHAKE_SECRET.is_empty() {
+    "fsmp-v1-handshake-key-2026-official"
+} else {
+    INJECTED_HANDSHAKE_SECRET
+};
 pub const CONFIG_JSON_URL: &str =
     "https://raw.githubusercontent.com/sahadat01832-del/freedom-smp-config/main/config.json";
 pub const FREEDOM_BRIDGE_URL: &str =

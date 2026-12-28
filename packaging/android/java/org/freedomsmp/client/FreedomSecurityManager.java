@@ -47,8 +47,9 @@ public final class FreedomSecurityManager {
     private static final String APP_SALT = "fsmp_device_salt_v1_2026";
     public static final String PINNED_CERT_SHA256 =
             "df50dc3a5b35058394e544848b78589dfe5a436d508125ca0e76ed452c7db76d";
-    public static final String DEFAULT_HANDSHAKE_SECRET =
-            "fsmp-v1-handshake-key-2026-official";
+    // Injected at build time via the FREEDOM_HANDSHAKE_SECRET GitHub Actions secret
+    // (see packaging/android/build.gradle). The fallback is for local/dev builds only.
+    public static final String DEFAULT_HANDSHAKE_SECRET = BuildConfig.HANDSHAKE_SECRET;
     public static final String DEFAULT_SECURITY_API_URL =
             FreedomRemoteConfig.DEFAULT_SECURITY_API_URL;
     public static final long LEASE_DURATION_SECS = 72L * 3600L;
