@@ -421,9 +421,20 @@ public final class FreedomCrashReporter {
                 gfxTier = "preset=" + preset;
             } catch (Throwable ignored) {}
             int totalRamMb = readTotalRamMb(ctx);
-            String trimmedLog = fullLog != null && fullLog.length() > MAX_LOG_CHARS
-                    ? fullLog.substring(0, MAX_LOG_CHARS) + "\n...[truncated]"
-                    : safeStr(fullLog);
+            String latestPerf = "";
+            try { latestPerf = dev.horizon.android.HorizonActivity.getLatestPerfJson(); } catch (Throwable ignored) {}
+            String logTail = readLatestLogTail(ctx, 6000);
+            StringBuilder combined = new StringBuilder(safeStr(fullLog));
+            if (latestPerf != null && !latestPerf.isEmpty()) {
+                combined.append("\n\n--- LATEST PERF SNAPSHOT ---\n").append(latestPerf);
+            }
+            if (!logTail.isEmpty()) {
+                combined.append("\n\n--- LATEST.LOG TAIL ---\n").append(logTail);
+            }
+            String combinedStr = combined.toString();
+            String trimmedLog = combinedStr.length() > MAX_LOG_CHARS
+                    ? combinedStr.substring(0, MAX_LOG_CHARS) + "\n...[truncated]"
+                    : combinedStr;
 
             obj.put("report_id", reportId);
             obj.put("timestamp", timestampSec > 0 ? timestampSec : (System.currentTimeMillis() / 1000L));
@@ -576,5 +587,66 @@ public final class FreedomCrashReporter {
 
     private static String safeStr(String s) {
         return s == null ? "" : s.trim();
+    }
+
+    public static String readLatestLogTail(Context ctx, int maxChars) {
+        try {
+            File f = new File(new File(ctx.getApplicationContext().getFilesDir(), "logs"), "latest.log");
+            if (!f.isFile() || f.length() <= 0) return "";
+            long len = f.length();
+            long readLen = Math.min(len, (long) maxChars * 2L);
+            byte[] buf = new byte[(int) readLen];
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r")) {
+                raf.seek(Math.max(0L, len - readLen));
+                int n = raf.read(buf);
+                if (n <= 0) return "";
+                String s = new String(buf, 0, n, StandardCharsets.UTF_8);
+                return s.length() > maxChars ? s.substring(s.length() - maxChars) : s;
+            }
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static void sendManualDiagnosticsAsync(final Context ctx, final String perfJson) {
+        if (ctx == null) return;
+        final Context appCtx = ctx.getApplicationContext();
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String username = appCtx.getSharedPreferences(ACCOUNT_PREFS, Context.MODE_PRIVATE)
+                            .getString(KEY_USERNAME, "Unknown");
+                    String tail = readLatestLogTail(appCtx, 6000);
+                    StringBuilder sb = new StringBuilder();
+                    if (perfJson != null && !perfJson.trim().isEmpty()) {
+                        sb.append("=== PERF SNAPSHOT ===\n").append(perfJson.trim()).append("\n\n");
+                    }
+                    if (!tail.isEmpty()) {
+                        sb.append("=== LATEST.LOG TAIL ===\n").append(tail);
+                    }
+                    long nowSec = System.currentTimeMillis() / 1000L;
+                    JSONObject report = new JSONObject();
+                    report.put("report_id", "diag_" + nowSec + "_" + safeStr(username));
+                    report.put("timestamp", nowSec);
+                    report.put("username", safeStr(username).isEmpty() ? "Unknown" : safeStr(username));
+                    report.put("device_hash", FreedomSecurityManager.computeDeviceHash(appCtx));
+                    report.put("device_model", Build.MANUFACTURER + " " + Build.MODEL);
+                    report.put("android_version", Build.VERSION.RELEASE);
+                    report.put("api_level", Build.VERSION.SDK_INT);
+                    report.put("app_version", BuildConfig.VERSION_NAME);
+                    report.put("version_code", BuildConfig.VERSION_CODE);
+                    report.put("total_ram_mb", (int) FreedomGraphicsProbe.getTotalRamMb(appCtx));
+                    report.put("rss_mb", 0);
+                    report.put("active_shader", FreedomGraphicsProbe.getActiveShader(appCtx));
+                    report.put("graphics_tier", "android");
+                    report.put("crash_type", "MANUAL_DIAG");
+                    report.put("summary", "Manual FPS & Logs upload");
+                    report.put("log", sb.toString());
+                    FreedomSecurityManager.apiPost(appCtx, "/api/security/crash-report", report, 6000);
+                } catch (Throwable ignored) {}
+            }
+        }, "freedom-diag-upload");
+        t.setDaemon(true);
+        t.start();
     }
 }

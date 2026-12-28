@@ -18443,6 +18443,67 @@ impl Game<'_> {
                                 ms(render),
                             ];
                             self.frame_stats.record_phases(phases);
+                            if self.screen == Screen::Playing {
+                                horizon_client::perf_telemetry::ensure_sampling_enabled();
+                                let frame_ms = ms(elapsed);
+                                let cpu_ms = ms(cpu);
+                                let gpu_wait_ms = ms(r.last_wait).min(frame_ms);
+                                let mobs_n = self.mobs.len();
+                                let rd = self.settings.render_distance;
+                                let shader_name = self.settings.horizon.shader_pack.clone();
+                                let renderer_ref = &*r;
+                                horizon_client::perf_telemetry::record_frame(
+                                    frame_ms,
+                                    cpu_ms,
+                                    gpu_wait_ms,
+                                    || {
+                                        let (dc, ds, tpd, scale_pct, pm, lat, gpu, backend) =
+                                            renderer_ref.perf_metrics();
+                                        let preset_lbl = horizon_client::freedom_bridge::preset_name(
+                                            horizon_client::freedom_bridge::active_preset(),
+                                        )
+                                        .to_owned();
+                                        let app_ver = std::env::var("FREEDOM_APP_VERSION")
+                                            .unwrap_or_else(|_| "3.0.0".to_owned());
+                                        #[cfg(not(target_os = "android"))]
+                                        let (dev_model, ram_total_mb, rss_mb) = (
+                                            horizon_client::freedom_pc::detect_device_model(&gpu),
+                                            horizon_client::freedom_pc::system_total_ram_mb(),
+                                            horizon_client::freedom_pc::current_ram_mb(),
+                                        );
+                                        #[cfg(target_os = "android")]
+                                        let (dev_model, ram_total_mb, rss_mb) = (
+                                            std::env::var("FREEDOM_DEVICE_MODEL")
+                                                .unwrap_or_else(|_| "Android".to_owned()),
+                                            std::env::var("FREEDOM_TOTAL_RAM_MB")
+                                                .ok()
+                                                .and_then(|s| s.parse::<u64>().ok())
+                                                .unwrap_or(0),
+                                            0u64,
+                                        );
+                                        horizon_client::perf_telemetry::PerfContext {
+                                            username: horizon_client::freedom_bridge::current_username(),
+                                            device_model: dev_model,
+                                            app_version: app_ver,
+                                            gpu,
+                                            backend: backend.to_owned(),
+                                            draw_calls: dc,
+                                            drawn_sections: ds,
+                                            terrain_pass_draws: tpd,
+                                            entity_count: mobs_n,
+                                            render_distance: rd,
+                                            resolution_scale: scale_pct,
+                                            preset: preset_lbl,
+                                            shader: shader_name,
+                                            present_mode: pm.to_owned(),
+                                            desired_latency: lat,
+                                            ram_total_mb,
+                                            rss_mb,
+                                            thermal_status: horizon_client::freedom_bridge::thermal_status(),
+                                        }
+                                    },
+                                );
+                            }
                             #[cfg(target_os = "android")]
                             {
                                 performance_sample = crate::performance::record(
@@ -22541,7 +22602,10 @@ impl Game<'_> {
             }
             if let Some(shader) = horizon_client::freedom_bridge::saved_active_shader_from_env() {
                 let lower = shader.trim().to_ascii_lowercase();
-                if lower != "off" && lower != "vanilla" && lower != "none" {
+                if lower == "off" || lower == "vanilla" || lower == "none" {
+                    horizon_client::freedom_bridge::set_visual_polish_flags(0);
+                    horizon_client::freedom_bridge::queue_shader_pack("off".to_owned());
+                } else {
                     horizon_client::freedom_bridge::queue_shader_pack(shader);
                 }
             }
@@ -22558,6 +22622,7 @@ impl Game<'_> {
                 // Drain any seeded shader so PRESET_VANILLA is never immediately overridden.
                 let _ = horizon_client::freedom_bridge::take_pending_shader_pack();
                 self.native_shaders.picked.clear();
+                horizon_client::freedom_bridge::set_visual_polish_flags(0);
                 horizon_client::freedom_bridge::set_shader_runtime_status("OFF (Vanilla)");
             }
             let vsync = self.settings.vsync;
@@ -22574,6 +22639,7 @@ impl Game<'_> {
                 if cleared_shader {
                     renderer.drop_shader_packs();
                     renderer.set_builtin_shader_style(0);
+                    renderer.set_visual_polish_flags(0);
                 }
                 renderer.set_present_mode(vsync, present_mode);
             }
@@ -22597,9 +22663,15 @@ impl Game<'_> {
             if let Some((style, label)) = builtin {
                 self.settings.horizon.shader_pack.clear();
                 self.native_shaders.picked.clear();
+                if style == 0 {
+                    horizon_client::freedom_bridge::set_visual_polish_flags(0);
+                }
                 if let Some(renderer) = &mut self.renderer {
                     renderer.drop_shader_packs();
                     renderer.set_builtin_shader_style(style);
+                    if style == 0 {
+                        renderer.set_visual_polish_flags(0);
+                    }
                 } else if style > 0 {
                     // No renderer yet: re-queue so the restored built-in
                     // style is applied on a later frame instead of lost.
@@ -22608,8 +22680,10 @@ impl Game<'_> {
                 horizon_client::freedom_bridge::set_shader_runtime_status(label);
             } else {
                 self.settings.horizon.shader_pack = trimmed.clone();
+                horizon_client::freedom_bridge::set_visual_polish_flags(0);
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_builtin_shader_style(0);
+                    renderer.set_visual_polish_flags(0);
                     renderer.drop_shader_packs();
                 }
                 self.native_shaders = native_shaders::NativeShaders::picking(&trimmed);
@@ -22636,9 +22710,10 @@ impl Game<'_> {
             let upload_throttle = enabled
                 && (flags & horizon_client::freedom_bridge::PERF_FLAG_UPLOAD_THROTTLE) != 0;
 
-            // Pillar 1: Keep CPU VisGraph BFS cave culling and entity culling ON by default.
-            self.settings.horizon.cave_culling = if enabled { cave } else { true };
-            self.settings.horizon.entity_culling = true;
+            if enabled {
+                self.settings.horizon.cave_culling = cave;
+                self.settings.horizon.entity_culling = true;
+            }
             if enabled && leaf_entity {
                 self.settings.cutout_leaves = false;
                 self.settings.entity_shadows = false;

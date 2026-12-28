@@ -215,6 +215,8 @@ enum HitAct {
     ToggleCornerMap,
     ToggleXyzHud,
     ToggleFpsPill,
+    TogglePerfProfiler,
+    SendLogsAndFps,
 }
 
 pub(super) struct FreedomPcState {
@@ -577,6 +579,26 @@ impl Game<'_> {
         horizon_client::glb_avatars::set_local_username(&local_name);
         horizon_client::glb_avatars::set_local_model(&self.freedom_pc.cfg.model_3d);
         horizon_client::glb_avatars::set_quality(self.freedom_pc.cfg.models_quality);
+        horizon_client::perf_telemetry::set_overlay_enabled(self.freedom_pc.cfg.show_perf_profiler);
+        if let Some(perf_json) = horizon_client::perf_telemetry::take_pending_upload() {
+            let host = self.freedom_pc.cfg.security_udp_host.clone();
+            let port = self.freedom_pc.cfg.security_udp_port;
+            if !host.trim().is_empty() && port > 0 {
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-perf".into())
+                    .spawn(move || {
+                        let _ = net_api::udp_api_proxy(
+                            &host,
+                            port,
+                            "POST",
+                            "/api/security/perf-live",
+                            "",
+                            &perf_json,
+                            Duration::from_secs(3),
+                        );
+                    });
+            }
+        }
         if let Some(r) = &self.remote {
             let addr = r.session.address.clone();
             let user = r.profile_name.clone();
@@ -1536,6 +1558,26 @@ impl Game<'_> {
                 freedom_bridge::queue_fps_overlay(self.freedom_pc.cfg.show_fps_pill);
                 self.freedom_pc.cfg.save(&self.freedom_pc.home);
             }
+            HitAct::TogglePerfProfiler => {
+                self.freedom_pc.cfg.show_perf_profiler = !self.freedom_pc.cfg.show_perf_profiler;
+                horizon_client::perf_telemetry::set_overlay_enabled(self.freedom_pc.cfg.show_perf_profiler);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::SendLogsAndFps => {
+                let home = self.freedom_pc.home.clone();
+                let host = self.freedom_pc.cfg.security_udp_host.clone();
+                let port = self.freedom_pc.cfg.security_udp_port;
+                let user = self.options.player_name();
+                let gpu = self.freedom_pc.active_gpu_name.clone();
+                let shader = self.freedom_pc.cfg.shader_pack.clone();
+                let perf_json = horizon_client::perf_telemetry::latest_snapshot_json();
+                self.freedom_pc.show_toast("Sending FPS & logs...", SKY);
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-diag".into())
+                    .spawn(move || {
+                        let _ = net_api::send_manual_diagnostics(&home, &host, port, &user, &gpu, &shader, &perf_json);
+                    });
+            }
         }
     }
 
@@ -1619,6 +1661,17 @@ impl Game<'_> {
             ui.rounded(8.0, 34.0, vw, 19.0, 5.0, color::hex(0x0E131D, 200));
             ui.rounded(14.0, 40.5, 6.0, 6.0, 3.0, v_col);
             ui.text(Face::Mono, 9.5, 24.0, 37.5, TEXT_SEC, v_lbl);
+
+            if self.freedom_pc.cfg.show_perf_profiler {
+                let p_line = horizon_client::perf_telemetry::overlay_summary();
+                if !p_line.is_empty() {
+                    let mw = (ui.measure(Face::Mono, 9.0, &p_line) + 16.0).min(ui.w - 16.0);
+                    let fit = ui.fit_text(Face::Mono, 9.0, &p_line, mw - 12.0);
+                    ui.rounded(8.0, 57.0, mw, 18.0, 5.0, color::hex(0x05080F, 215));
+                    ui.border(8.0, 57.0, mw, 18.0, 5.0, color::hex(0x38BDF8, 120));
+                    ui.text(Face::Mono, 9.0, 14.0, 61.0, SKY, &fit);
+                }
+            }
         }
 
         // Crisp corner minimap + floating `F · Hub` button (Android floating orb counterpart)

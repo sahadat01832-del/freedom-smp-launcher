@@ -352,11 +352,10 @@ pub fn render_thread_enabled() -> bool {
     *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_RENDER_THREAD", false))
 }
 
-/// `FREEDOM_AUTO_LOD` (default on): automatic far-LOD ring when the real render
-/// distance is 8 chunks or less.
+/// `FREEDOM_AUTO_LOD` (default OFF so stock upstream Horizon rendering matches 1:1).
 pub fn auto_lod_enabled() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_AUTO_LOD", true))
+    *CACHED.get_or_init(|| phase4_env_flag("FREEDOM_AUTO_LOD", false))
 }
 
 /// Effective Phase 4 flags for diagnostics: `NAME=0|1` pairs.
@@ -371,7 +370,7 @@ pub fn phase4_flags_summary() -> String {
         flag("FREEDOM_RENDER_THREAD", false),
         flag("FREEDOM_FRAME_GOVERNOR", false),
         flag("FREEDOM_PIPELINE_CACHE", true),
-        flag("FREEDOM_AUTO_LOD", true),
+        flag("FREEDOM_AUTO_LOD", false),
     )
 }
 
@@ -1088,7 +1087,7 @@ pub const POLISH_ALL: u32 = 7;
 
 static MINIMAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NAMEPLATE_HUD_ENABLED: AtomicBool = AtomicBool::new(true);
-static VISUAL_POLISH_FLAGS: AtomicU32 = AtomicU32::new(POLISH_ALL);
+static VISUAL_POLISH_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 struct MinimapSnapshot {
     argb: Vec<u32>,
@@ -1253,10 +1252,10 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
     QualityPreset {
         id: PRESET_VERY_LOW,
         name: "Very Low",
-        detail: "3 chunks • 50% scale",
-        render_distance: 3,
+        detail: "4 chunks • 65% scale • Fast leaves",
+        render_distance: 4,
         simulation_distance: 5,
-        resolution_scale: 50,
+        resolution_scale: 65,
         vanilla_preset: "fast",
         clouds: "false",
         cloud_range: 32,
@@ -1276,15 +1275,15 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
     QualityPreset {
         id: PRESET_LOW,
         name: "Low",
-        detail: "4 chunks • 60% scale",
-        render_distance: 4,
+        detail: "6 chunks • 75% scale • Fast leaves",
+        render_distance: 6,
         simulation_distance: 5,
-        resolution_scale: 60,
+        resolution_scale: 75,
         vanilla_preset: "fast",
         clouds: "fast",
         cloud_range: 32,
         particles: 2,
-        entity_distance: 0.5,
+        entity_distance: 0.75,
         entity_shadows: false,
         smooth_lighting: false,
         cutout_leaves: false,
@@ -1299,56 +1298,33 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
     QualityPreset {
         id: PRESET_MEDIUM,
         name: "Medium",
-        detail: "5 chunks • 70% scale",
-        render_distance: 5,
-        simulation_distance: 5,
-        resolution_scale: 70,
-        vanilla_preset: "fast",
+        detail: "8 chunks • 85% scale • Fancy leaves",
+        render_distance: 8,
+        simulation_distance: 6,
+        resolution_scale: 85,
+        vanilla_preset: "fancy",
         clouds: "fast",
-        cloud_range: 32,
-        particles: 2,
-        entity_distance: 0.75,
+        cloud_range: 64,
+        particles: 1,
+        entity_distance: 0.85,
         entity_shadows: false,
         smooth_lighting: true,
-        cutout_leaves: false,
+        cutout_leaves: true,
         mipmap_levels: 2,
         biome_blend: 1,
         menu_blur: 0,
-        weather_radius: 5,
+        weather_radius: 8,
         chunk_updates: 4,
         upload_budget_kib: 1024,
         max_fps: 260,
     },
     QualityPreset {
         id: PRESET_STANDARD,
-        name: "Standard",
-        detail: "6 chunks • 80% scale • shadows • 120 FPS",
-        render_distance: 6,
-        simulation_distance: 6,
-        resolution_scale: 80,
-        vanilla_preset: "fancy",
-        clouds: "fast",
-        cloud_range: 64,
-        particles: 1,
-        entity_distance: 1.0,
-        entity_shadows: true,
-        smooth_lighting: true,
-        cutout_leaves: true,
-        mipmap_levels: 3,
-        biome_blend: 2,
-        menu_blur: 2,
-        weather_radius: 8,
-        chunk_updates: 4,
-        upload_budget_kib: 2048,
-        max_fps: 120,
-    },
-    QualityPreset {
-        id: PRESET_HIGH,
-        name: "High",
-        detail: "8 chunks • 90% scale • shadows • 260 FPS cap",
+        name: "Normal",
+        detail: "8 chunks • 100% scale • Stock Horizon",
         render_distance: 8,
-        simulation_distance: 8,
-        resolution_scale: 90,
+        simulation_distance: 6,
+        resolution_scale: 100,
         vanilla_preset: "fancy",
         clouds: "true",
         cloud_range: 64,
@@ -1357,12 +1333,35 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
         entity_shadows: true,
         smooth_lighting: true,
         cutout_leaves: true,
-        mipmap_levels: 3,
+        mipmap_levels: 4,
         biome_blend: 2,
-        menu_blur: 3,
+        menu_blur: 2,
         weather_radius: 10,
-        chunk_updates: 4,
-        upload_budget_kib: 2048,
+        chunk_updates: 0,
+        upload_budget_kib: 0,
+        max_fps: 260,
+    },
+    QualityPreset {
+        id: PRESET_HIGH,
+        name: "High",
+        detail: "12 chunks • 100% scale • Stock Fancy",
+        render_distance: 12,
+        simulation_distance: 8,
+        resolution_scale: 100,
+        vanilla_preset: "fancy",
+        clouds: "true",
+        cloud_range: 64,
+        particles: 0,
+        entity_distance: 1.0,
+        entity_shadows: true,
+        smooth_lighting: true,
+        cutout_leaves: true,
+        mipmap_levels: 4,
+        biome_blend: 2,
+        menu_blur: 4,
+        weather_radius: 10,
+        chunk_updates: 0,
+        upload_budget_kib: 0,
         max_fps: 260,
     },
     QualityPreset {
@@ -1503,11 +1502,10 @@ pub fn apply_graphics_preset(
     settings.horizon.resolution_scale = p.resolution_scale;
     settings.horizon.chunk_updates = p.chunk_updates;
     settings.horizon.upload_budget_kib = p.upload_budget_kib;
-    settings.horizon.cave_culling = true;
-    settings.horizon.entity_culling = true;
     settings.horizon.present_mode = crate::graphics::PresentMode::Fifo;
     if preset_id == PRESET_VANILLA {
         settings.horizon.shader_pack.clear();
+        set_visual_polish_flags(0);
     }
     Some(p.resolution_scale)
 }

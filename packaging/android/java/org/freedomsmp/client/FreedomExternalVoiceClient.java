@@ -69,6 +69,15 @@ public final class FreedomExternalVoiceClient {
     private volatile String statusText = "Idle";
     private volatile short[] pendingPlay = new short[320];
     private volatile boolean hasPendingPlay = false;
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> peerMuted = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, Float> peerVolume = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public void setPlayerAudio(String name, float volume, boolean muted) {
+        if (name == null || name.trim().isEmpty()) return;
+        String key = name.trim().toLowerCase(java.util.Locale.ROOT);
+        peerMuted.put(key, muted);
+        peerVolume.put(key, Math.max(0f, Math.min(2f, volume)));
+    }
 
     private int encPred = 0;
     private int encIdx = 0;
@@ -250,6 +259,16 @@ public final class FreedomExternalVoiceClient {
         if (off + 9 > len) return;
         float gain = (buf[off + 4] & 0xFF) / 255.0f;
         int nlen = buf[off + 8] & 0xFF;
+        if (off + 9 + nlen > len) return;
+        String senderName = nlen > 0
+                ? new String(buf, off + 9, nlen, StandardCharsets.UTF_8).trim().toLowerCase(java.util.Locale.ROOT)
+                : "";
+        if (!senderName.isEmpty()) {
+            Boolean m = peerMuted.get(senderName);
+            if (Boolean.TRUE.equals(m)) return;
+            Float pv = peerVolume.get(senderName);
+            if (pv != null) gain *= pv;
+        }
         int pOff = off + 9 + nlen;
         if (pOff + 2 > len) return;
         int adpcmLen = (buf[pOff] & 0xFF) | ((buf[pOff + 1] & 0xFF) << 8);

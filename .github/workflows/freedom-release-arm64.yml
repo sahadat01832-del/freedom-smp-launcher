@@ -344,8 +344,8 @@ jobs:
           badging="$("$aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep '^package:' || true
           case "$badging" in
-            *"versionCode='52'"*) echo "versionCode 52 OK" ;;
-            *) echo "::error::Expected versionCode='52' in aapt2 badging"; exit 1 ;;
+            *"versionCode='53'"*) echo "versionCode 53 OK" ;;
+            *) echo "::error::Expected versionCode='53' in aapt2 badging"; exit 1 ;;
           esac
           case "$badging" in
             *"versionName='3.0.0'"*) echo "versionName 3.0.0 OK" ;;

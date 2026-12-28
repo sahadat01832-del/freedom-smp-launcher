@@ -53,7 +53,7 @@ android {
         applicationId providers.gradleProperty('appId').getOrElse('org.freedomsmp.client')
         minSdk providers.gradleProperty('minSdk').getOrElse('28').toInteger()
         targetSdk 35
-        versionCode providers.gradleProperty('devVersionCode').getOrElse('52').toInteger()
+        versionCode providers.gradleProperty('devVersionCode').getOrElse('53').toInteger()
         versionName '3.0.0' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
         buildConfigField "String", "PRIMARY_CONFIG_URL", '"' + providers.gradleProperty('primaryConfigUrl').getOrElse('https://sahadat01832-del.github.io/freedom-smp-config/config.json') + '"'
         buildConfigField "String", "BACKUP_GITHUB_CONFIG_URL", '"https://sahadat01832-del.github.io/freedom-smp-config/config.json"'

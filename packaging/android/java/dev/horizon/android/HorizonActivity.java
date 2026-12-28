@@ -39,6 +39,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private native void nativeSetDisplayHz(int hz);
     private native void nativeSetRenderDistance(int chunks);
     private native String nativeGetLiveDiagInfo();
+    private native String nativeTakePendingPerfUpload();
+    private native String nativeGetLatestPerfSnapshot();
+    private native String nativeGetPerfOverlaySummary();
+    private native void nativeSetPerfProfilerEnabled(boolean enabled);
     private native void nativeSubmitPin(String pin);
     public native void nativeRequestVoiceCommand();
     private native void nativeSetPerformanceBoost(boolean enabled, int flags);
@@ -315,14 +319,24 @@ public final class HorizonActivity extends android.app.NativeActivity {
                     String rustChoice = new String(
                             java.nio.file.Files.readAllBytes(rustShaderFile.toPath()),
                             java.nio.charset.StandardCharsets.UTF_8).trim();
+                    String lower = rustChoice.toLowerCase(java.util.Locale.ROOT);
+                    if ("off".equals(lower) || "vanilla".equals(lower) || "none".equals(lower)) {
+                        rustChoice = "";
+                    }
                     if (!rustChoice.equals(savedShader)) {
                         savedShader = rustChoice;
                         org.freedomsmp.client.FreedomGraphicsProbe.saveActiveShader(this, savedShader);
                     }
                 }
             } catch (Throwable ignored) {}
-            android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", savedShader != null ? savedShader : "", true);
+            if (savedShader == null || savedShader.trim().isEmpty()) {
+                android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", "off", true);
+            } else {
+                android.system.Os.setenv("FREEDOM_ACTIVE_SHADER", savedShader.trim(), true);
+            }
             android.system.Os.setenv("FREEDOM_APP_VERSION_CODE", String.valueOf(BuildConfig.VERSION_CODE), true);
+            android.system.Os.setenv("FREEDOM_DEVICE_MODEL", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL, true);
+            android.system.Os.setenv("FREEDOM_TOTAL_RAM_MB", String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(this)), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
@@ -401,12 +415,20 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         // Persist first so the choice survives a relaunch: a
                         // non-empty name becomes pending+active (pending is
                         // cleared once frames prove the boot healthy), and
-                        // "" (OFF) clears the saved active shader.
+                        // "" / "off" clears the saved active shader permanently.
+                        String norm = shaderFile == null ? "" : shaderFile.trim();
+                        String lower = norm.toLowerCase(java.util.Locale.ROOT);
+                        boolean turningOff = lower.isEmpty() || "off".equals(lower) || "vanilla".equals(lower) || "none".equals(lower);
                         try {
                             org.freedomsmp.client.FreedomGraphicsProbe
-                                    .markShaderPending(HorizonActivity.this, shaderFile);
+                                    .markShaderPending(HorizonActivity.this, turningOff ? "" : norm);
+                            java.io.File f = new java.io.File(getFilesDir(), "freedom_active_shader.txt");
+                            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(f)) {
+                                fos.write((turningOff ? "off" : norm).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            }
                         } catch (Throwable ignored) {}
-                        try { nativeApplyShader(shaderFile != null ? shaderFile : ""); } catch (Throwable ignored) {}
+                        try { nativeSetVisualPolish(0); } catch (Throwable ignored) {}
+                        try { nativeApplyShader(turningOff ? "off" : norm); } catch (Throwable ignored) {}
                     }
                     @Override public void onToggleFps(boolean enabled) {
                         try { nativeSetFpsOverlay(enabled); } catch (Throwable ignored) {}
@@ -451,6 +473,21 @@ public final class HorizonActivity extends android.app.NativeActivity {
                             if (info != null && !info.isEmpty()) return info;
                         } catch (Throwable ignored) {}
                         return getGpuDebugInfo();
+                    }
+                    @Override public String getPerfOverlaySummary() {
+                        try {
+                            String s = nativeGetPerfOverlaySummary();
+                            return s != null ? s : "";
+                        } catch (Throwable ignored) { return ""; }
+                    }
+                    @Override public String getLatestPerfSnapshotJson() {
+                        try {
+                            String s = nativeGetLatestPerfSnapshot();
+                            return s != null ? s : "";
+                        } catch (Throwable ignored) { return ""; }
+                    }
+                    @Override public void onSetPerfProfilerEnabled(boolean enabled) {
+                        try { nativeSetPerfProfilerEnabled(enabled); } catch (Throwable ignored) {}
                     }
                     @Override public String getGpuDebugInfo() {
                         try {
@@ -504,6 +541,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 freedomPreset,
                 freedomUsername);
         freedomMenu.attach();
+        startLivePerfTelemetryWorker();
         org.freedomsmp.client.FreedomControlsManager.applySavedOnBoot(this, controlsCallbacks);
         // 30-second Crash-Safe Boot tracking
         org.freedomsmp.client.FreedomGraphicsProbe.markSessionStarted(this);
@@ -1688,6 +1726,42 @@ public final class HorizonActivity extends android.app.NativeActivity {
     }
 
     @SuppressWarnings("deprecation")
+    private static volatile boolean sPerfWorkerStarted = false;
+    private static volatile String sLatestPerfJson = "";
+
+    public static String getLatestPerfJson() {
+        return sLatestPerfJson;
+    }
+
+    private void startLivePerfTelemetryWorker() {
+        if (sPerfWorkerStarted) return;
+        sPerfWorkerStarted = true;
+        final android.content.Context appCtx = getApplicationContext();
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (!isFinishing() && !isDestroyed()) {
+                    try {
+                        Thread.sleep(5000L);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                    try {
+                        String json = nativeTakePendingPerfUpload();
+                        if (json != null && !json.trim().isEmpty()) {
+                            sLatestPerfJson = json.trim();
+                            org.json.JSONObject obj = new org.json.JSONObject(sLatestPerfJson);
+                            org.freedomsmp.client.FreedomSecurityManager.apiPost(
+                                    appCtx, "/api/security/perf-live", obj, 3000);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                sPerfWorkerStarted = false;
+            }
+        }, "freedom-perf-live");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private static boolean verifyApkMatchesReleaseSigner(android.content.Context ctx, String apkPath) {
         try {
             android.content.pm.PackageManager pm = ctx.getPackageManager();

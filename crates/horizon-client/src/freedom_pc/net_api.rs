@@ -1330,6 +1330,20 @@ pub fn scan_and_flush_crash_reports(
                 } else {
                     text
                 };
+                let log_tail = read_latest_log_tail(home, 6_000);
+                let perf_snap = crate::perf_telemetry::latest_snapshot_json();
+                let combined_log = {
+                    let mut s = trimmed_log;
+                    if !perf_snap.is_empty() {
+                        s.push_str("\n\n--- LATEST PERF SNAPSHOT ---\n");
+                        s.push_str(&perf_snap);
+                    }
+                    if !log_tail.is_empty() {
+                        s.push_str("\n\n--- LATEST.LOG TAIL ---\n");
+                        s.push_str(&log_tail);
+                    }
+                    s
+                };
                 queue.insert(
                     0,
                     json!({
@@ -1348,7 +1362,7 @@ pub fn scan_and_flush_crash_reports(
                         "graphics_tier": gfx_tier,
                         "crash_type": "PC_CRASH",
                         "summary": summary,
-                        "log": trimmed_log,
+                        "log": combined_log,
                     }),
                 );
                 queue.truncate(MAX_PENDING_CRASH_REPORTS);
@@ -1401,6 +1415,77 @@ pub fn scan_and_flush_crash_reports(
     }
 
     newest_ui
+}
+
+pub fn read_latest_log_tail(home: &std::path::Path, max_chars: usize) -> String {
+    let path = home.join("logs").join("latest.log");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let total = text.chars().count();
+    if total <= max_chars {
+        text.into_owned()
+    } else {
+        text.chars().skip(total - max_chars).collect()
+    }
+}
+
+pub fn send_manual_diagnostics(
+    home: &std::path::Path,
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    active_shader: &str,
+    perf_json: &str,
+) -> bool {
+    if udp_host.trim().is_empty() || udp_port == 0 {
+        return false;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tail = read_latest_log_tail(home, 6_000);
+    let mut log_body = String::new();
+    if !perf_json.trim().is_empty() {
+        log_body.push_str("=== PERF SNAPSHOT ===\n");
+        log_body.push_str(perf_json);
+        log_body.push_str("\n\n");
+    }
+    if !tail.is_empty() {
+        log_body.push_str("=== LATEST.LOG TAIL ===\n");
+        log_body.push_str(&tail);
+    }
+    let report = json!({
+        "report_id": format!("diag_{ts}_{}", username.trim()),
+        "timestamp": ts,
+        "username": if username.trim().is_empty() { "Unknown" } else { username.trim() },
+        "device_hash": pc_device_hash(username),
+        "device_model": super::detect_device_model(gpu_name),
+        "android_version": super::detect_os_version(),
+        "api_level": 0,
+        "app_version": LAUNCHER_VERSION,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "total_ram_mb": super::system_total_ram_mb(),
+        "rss_mb": super::current_ram_mb(),
+        "active_shader": active_shader,
+        "graphics_tier": if cfg!(windows) { "windows" } else { "linux" },
+        "crash_type": "MANUAL_DIAG",
+        "summary": "Manual FPS & Logs upload",
+        "log": log_body,
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/security/crash-report",
+        "",
+        &report.to_string(),
+        Duration::from_secs(6),
+    )
+    .is_some_and(|(s, body)| (200..300).contains(&s) && (body.contains("\"ok\":true") || body.contains("\"ok\": true")))
 }
 
 #[cfg(test)]

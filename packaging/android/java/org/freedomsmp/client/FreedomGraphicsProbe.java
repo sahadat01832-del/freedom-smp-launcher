@@ -57,7 +57,7 @@ public final class FreedomGraphicsProbe {
     /** Refresh-rate selector value meaning Auto/Uncapped (highest supported panel mode). */
     public static final int DISPLAY_HZ_AUTO = 0;
     private static final int[] DISPLAY_HZ_OPTIONS = {0, 40, 60, 70, 90, 120};
-    private static final int PRESET_MODEL = 2;
+    private static final int PRESET_MODEL = 3;
 
     public static final int VULKAN_1_1 = 0x401000;
 
@@ -244,9 +244,8 @@ public final class FreedomGraphicsProbe {
         }
 
         // Default tier per device, used only until the player picks a preset:
-        // safe mode -> Very Low, <=4.2GB RAM or PowerVR -> Very Low / Low (rd 3-4)
-        // to stay safely under Android RMS OOM kill thresholds (~500 MB RSS),
-        // potato GPU -> Low, budget phone -> Medium, everything else -> Standard.
+        // safe mode -> Very Low, <=4.2GB RAM or PowerVR -> Very Low / Low,
+        // potato GPU -> Low, budget phone -> Medium, 6-8GB+ phones -> Normal (8 chunks, 100% scale, stock Horizon).
         boolean lowRam4Gb = (ramMb > 0L && ramMb <= 4200L);
         boolean powerVr = isPowerVrGpu(renderer, vendor);
         int defaultPreset;
@@ -254,7 +253,7 @@ public final class FreedomGraphicsProbe {
             defaultPreset = PRESET_VERY_LOW;
         } else if (lowRam4Gb || powerVr || chosenTier >= TIER_4_GLES_POTATO) {
             defaultPreset = PRESET_LOW;
-        } else if (budgetDev) {
+        } else if (budgetDev && ramMb > 0L && ramMb <= 5500L) {
             defaultPreset = PRESET_MEDIUM;
         } else {
             defaultPreset = PRESET_STANDARD;
@@ -395,12 +394,14 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void markShaderPending(Context ctx, String shaderFile) {
-        if (shaderFile == null || shaderFile.trim().isEmpty()) {
+        String norm = shaderFile == null ? "" : shaderFile.trim();
+        String lower = norm.toLowerCase(Locale.ROOT);
+        if (lower.isEmpty() || "off".equals(lower) || "vanilla".equals(lower) || "none".equals(lower)) {
             prefs(ctx).edit().remove(KEY_SHADER_PENDING).putString(KEY_ACTIVE_SHADER, "").apply();
         } else {
             prefs(ctx).edit()
-                    .putString(KEY_SHADER_PENDING, shaderFile.trim())
-                    .putString(KEY_ACTIVE_SHADER, shaderFile.trim())
+                    .putString(KEY_SHADER_PENDING, norm)
+                    .putString(KEY_ACTIVE_SHADER, norm)
                     .apply();
         }
     }
@@ -421,7 +422,12 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void saveActiveShader(Context ctx, String shaderFile) {
-        prefs(ctx).edit().putString(KEY_ACTIVE_SHADER, shaderFile == null ? "" : shaderFile.trim()).apply();
+        String norm = shaderFile == null ? "" : shaderFile.trim();
+        String lower = norm.toLowerCase(Locale.ROOT);
+        if (lower.isEmpty() || "off".equals(lower) || "vanilla".equals(lower) || "none".equals(lower)) {
+            norm = "";
+        }
+        prefs(ctx).edit().putString(KEY_ACTIVE_SHADER, norm).apply();
     }
 
     // ---- Display refresh rate (Hz) preference ----
@@ -561,11 +567,11 @@ public final class FreedomGraphicsProbe {
 
     public static int presetRenderDistance(int preset) {
         switch (preset) {
-            case PRESET_VERY_LOW: return 3;
-            case PRESET_LOW: return 4;
-            case PRESET_MEDIUM: return 5;
-            case PRESET_STANDARD: return 6;
-            case PRESET_HIGH: return 8;
+            case PRESET_VERY_LOW: return 4;
+            case PRESET_LOW: return 6;
+            case PRESET_MEDIUM: return 8;
+            case PRESET_STANDARD: return 8;
+            case PRESET_HIGH: return 12;
             case PRESET_VERY_HIGH: return 10;
             case PRESET_ULTRA: return 12;
             case PRESET_MAX: return 16;
@@ -576,11 +582,11 @@ public final class FreedomGraphicsProbe {
 
     public static int presetResolutionScale(int preset) {
         switch (preset) {
-            case PRESET_VERY_LOW: return 50;
-            case PRESET_LOW: return 60;
-            case PRESET_MEDIUM: return 70;
-            case PRESET_STANDARD: return 80;
-            case PRESET_HIGH: return 90;
+            case PRESET_VERY_LOW: return 65;
+            case PRESET_LOW: return 75;
+            case PRESET_MEDIUM: return 85;
+            case PRESET_STANDARD: return 100;
+            case PRESET_HIGH: return 100;
             case PRESET_VERY_HIGH: return 100;
             case PRESET_ULTRA: return 100;
             case PRESET_MAX: return 100;

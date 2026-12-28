@@ -17,7 +17,7 @@ pub use horizon_client_render::{
     hud_layout, hud_overlays, inventory_effects, java_text, jigsaw_block, level_loading, light,
     lod, logging, memory_governor, menu_blur, mesher, minimap, mipmap, mod_browser, mod_list, model_library, models,
     multiline_edit, native_emissive, options_file, options_fixes, options_ui, overlay, pack_screen,
-    packs, par, particles, poi_sections, post_chain, potent_sulfur, preedit, providers,
+    packs, par, particles, perf_telemetry, poi_sections, post_chain, potent_sulfur, preedit, providers,
     screen_draw, screen_effects, sculk, section_mask, settings, shader_options, shader_pack_list,
     signs, skins, sound_engine, sound_events, sound_preview, spans, split_layout, split_profiles,
     sprites, streaming, structure_block, tab_list, telemetry, test_block, test_instance_block,

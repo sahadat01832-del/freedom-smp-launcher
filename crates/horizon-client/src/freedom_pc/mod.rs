@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const LAUNCHER_VERSION: &str = "3.0.0";
-pub const LAUNCHER_VERSION_CODE: u32 = 52;
+pub const LAUNCHER_VERSION_CODE: u32 = 53;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -124,6 +124,8 @@ pub struct PcConfig {
     pub models_quality: u8,
     /// Selected 3D `.glb` avatar model id (`""` = 2D skin).
     pub model_3d: String,
+    /// Toggleable Live Perf Profiler bottleneck overlay.
+    pub show_perf_profiler: bool,
 }
 
 impl Default for PcConfig {
@@ -136,9 +138,9 @@ impl Default for PcConfig {
             server_port: DEFAULT_SERVER_PORT,
             skin_id: "freedom_knight.png".to_owned(),
             skin_model: "classic".to_owned(),
-            shader_pack: "freedom_native.hshader".to_owned(),
+            shader_pack: String::new(),
             // Auto-tune for silky-smooth pacing out of the box (Smooth VSync locked to monitor Hz,
-            // Fast shadowless shader, Entity Culling & Shadow Cache ON; MAX FPS selectable in 1 click).
+            // pure Vanilla ON/OFF default, Entity Culling & Shadow Cache ON; shaders opt-in).
             shader_tier: 0,
             shader_style: 0,
             waving_world: false,
@@ -146,7 +148,7 @@ impl Default for PcConfig {
             fog_density: 1.0,
             graphics_api: "auto".to_owned(),
             present_mode: "fifo".to_owned(),
-            render_scale: if low_ram { 75 } else { 90 },
+            render_scale: if low_ram { 75 } else { 100 },
             max_fps: 0,
             render_distance: if low_ram { 6 } else { 8 },
             simulation_distance: if low_ram { 6 } else { 8 },
@@ -180,6 +182,7 @@ impl Default for PcConfig {
             custom_resources_path: String::new(),
             models_quality: 0,
             model_3d: String::new(),
+            show_perf_profiler: false,
         }
     }
 }
@@ -332,12 +335,12 @@ impl PcConfig {
             1 => (1, 0, 0, 0), // Balanced: 512px shadows, 56m
             _ => (1, 1, 1, 1), // Ultra: 1024px shadows, 96m + planar water mirror
         };
+        let bloom_val = if self.shader_tier == 0 { 0 } else { u8::from(self.bloom) };
         let text = format!(
-            "perf_tier={}\nvisual_style={}\nwaving_world={}\nbloom={}\nfog_density={:.1}\nshadow_mode={shadow_mode}\nshadow_res={shadow_res}\nshadow_dist={shadow_dist}\nwater_mirror={water_mirror}\n",
+            "perf_tier={}\nvisual_style={}\nwaving_world={}\nbloom={bloom_val}\nfog_density={:.1}\nshadow_mode={shadow_mode}\nshadow_res={shadow_res}\nshadow_dist={shadow_dist}\nwater_mirror={water_mirror}\n",
             self.shader_tier,
             self.shader_style,
             u8::from(self.waving_world),
-            u8::from(self.bloom),
             self.fog_density,
         );
         let _ = std::fs::write(crate::shader_pack_list::values_path(&pack_path), text);

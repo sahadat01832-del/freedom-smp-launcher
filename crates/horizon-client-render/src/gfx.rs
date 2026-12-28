@@ -2095,11 +2095,6 @@ impl Renderer {
                 config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
             }
             config.format = surface_format(&caps.formats, config.format);
-            // Android: one frame of latency (keep Fifo). Two frames doubles the
-            // delay between input and the presented frame on a slow panel.
-            // One frame of latency on every platform: two frames doubles input
-            // delay and causes visible micro-stutter on slower iGPUs.
-            config.desired_maximum_frame_latency = 1;
             config.view_formats = vec![config.format.remove_srgb_suffix()];
             // Screenshots copy the presented frame back from the swapchain.
             if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -2119,6 +2114,14 @@ impl Renderer {
                         wgpu::PresentMode::Fifo
                     }
                 });
+            // Keep CPU and GPU pipelined cleanly (2 frames on Fifo/desktop, 3 on non-Fifo Android)
+            // instead of serializing into 26-40 FPS half-VSync stalls.
+            config.desired_maximum_frame_latency =
+                if cfg!(target_os = "android") && config.present_mode != wgpu::PresentMode::Fifo {
+                    3
+                } else {
+                    2
+                };
             if previous.is_none() {
                 startup_step(format_args!(
                     "device ready; configuring the surface ({}x{} {:?}, {:?})",
@@ -2160,7 +2163,7 @@ impl Renderer {
                 width: size.width.clamp(1, max_side),
                 height: size.height.clamp(1, max_side),
                 present_mode: wgpu::PresentMode::Immediate,
-                desired_maximum_frame_latency: 1,
+                desired_maximum_frame_latency: 2,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![format],
                 color_space: wgpu::SurfaceColorSpace::default(),
@@ -4159,7 +4162,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             sprite_sampler,
             texture_filtering: 0,
             builtin_shader_style: 0,
-            visual_polish_flags: 7,
+            visual_polish_flags: 0,
             max_anisotropy: 1,
             lightmap_view,
             lightmap_sampler,
@@ -4906,11 +4909,12 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 _ => wgpu::PresentMode::Fifo,
             }
         };
-        let desired_latency = if cfg!(target_os = "android") && !(vsync || force_fifo) {
-            3
-        } else {
-            1
-        };
+        let desired_latency =
+            if cfg!(target_os = "android") && mode != wgpu::PresentMode::Fifo {
+                3
+            } else {
+                2
+            };
         if self.config.present_mode != mode
             || self.config.desired_maximum_frame_latency != desired_latency
         {
@@ -6788,9 +6792,6 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     self.window.pre_present_notify();
                 }
                 self.queue.present(surface_frame);
-                if !cfg!(target_os = "android") && !self.paced_elsewhere {
-                    self.wait_in_flight();
-                }
                 if reconfigure {
                     self.configure_surface();
                 }
@@ -9620,9 +9621,6 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             }
             self.in_flight.push_back(submission);
             self.queue.present(surface_frame);
-            if !cfg!(target_os = "android") && !self.paced_elsewhere {
-                self.wait_in_flight();
-            }
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
@@ -9729,6 +9727,34 @@ impl Renderer {
                 timeout: Some(std::time::Duration::from_millis(2)),
             });
         }
+    }
+    /// Compact read-only metrics for real-time bottleneck telemetry.
+    pub fn perf_metrics(&self) -> (usize, usize, [u32; 3], u32, &'static str, u32, String, &'static str) {
+        let pm = match self.config.present_mode {
+            wgpu::PresentMode::Fifo => "fifo",
+            wgpu::PresentMode::Mailbox => "mailbox",
+            wgpu::PresentMode::Immediate => "immediate",
+            wgpu::PresentMode::FifoRelaxed => "fifo_relaxed",
+            _ => "other",
+        };
+        let backend = match self.info.backend {
+            wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Gl => "opengl",
+            wgpu::Backend::Dx12 => "dx12",
+            wgpu::Backend::Metal => "metal",
+            _ => "other",
+        };
+        let scale_pct = (self.world_post.scale * 100.0).round().clamp(25.0, 200.0) as u32;
+        (
+            self.section_draw_calls,
+            self.drawn_sections,
+            self.terrain_pass_draws.unwrap_or([0, 0, 0]),
+            scale_pct,
+            pm,
+            self.config.desired_maximum_frame_latency,
+            self.info.name.clone(),
+            backend,
+        )
     }
     /// Take a screenshot request: queue the frame's copy, or report why the
     /// frame cannot be read back.

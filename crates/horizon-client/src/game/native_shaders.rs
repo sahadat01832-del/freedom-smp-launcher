@@ -96,6 +96,7 @@ impl Game<'_> {
                     0 => {
                         set_opt(&mut values, "shadow_mode", 0.0);
                         set_opt(&mut values, "water_mirror", 0.0);
+                        set_opt(&mut values, "bloom", 0.0);
                     }
                     1 => {
                         set_opt(&mut values, "shadow_mode", 1.0);

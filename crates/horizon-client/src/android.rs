@@ -214,6 +214,48 @@ pub extern "system" fn freedom_native_get_live_diag_info<'local>(
         .unwrap_or(std::ptr::null_mut())
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTakePendingPerfUpload")]
+pub extern "system" fn freedom_native_take_pending_perf_upload<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::perf_telemetry::take_pending_upload().unwrap_or_default();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetLatestPerfSnapshot")]
+pub extern "system" fn freedom_native_get_latest_perf_snapshot<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let json = horizon_client::perf_telemetry::latest_snapshot_json();
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeGetPerfOverlaySummary")]
+pub extern "system" fn freedom_native_get_perf_overlay_summary<'local>(
+    env: jni::JNIEnv<'local>,
+    _class: jni::objects::JObject<'local>,
+) -> jni::sys::jstring {
+    let text = horizon_client::perf_telemetry::overlay_summary();
+    env.new_string(text)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetPerfProfilerEnabled")]
+pub extern "system" fn freedom_native_set_perf_profiler_enabled(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    enabled: jni::sys::jboolean,
+) {
+    horizon_client::perf_telemetry::set_overlay_enabled(enabled != 0);
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeReadMapSnapshot")]
 pub extern "system" fn freedom_native_read_map_snapshot<'local>(
     mut env: jni::JNIEnv<'local>,

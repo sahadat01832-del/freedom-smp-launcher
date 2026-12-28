@@ -542,19 +542,22 @@ fn draw_graphics_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
         toggle_btn(ui, st, x, tyy, half, label, on, act);
     }
     y += 80.0;
-    let hud_toggles: [(&str, bool, HitAct); 5] = [
+    let hud_toggles: [(&str, bool, HitAct); 6] = [
         ("Nameplate HUD", st.cfg.nameplate_hud, HitAct::ToggleNameplateHud),
         ("Walk Shake", st.view_bobbing_mirror, HitAct::ToggleViewBobbing),
         ("Corner Minimap", st.cfg.show_corner_minimap, HitAct::ToggleCornerMap),
         ("XYZ HUD", st.cfg.show_xyz_hud, HitAct::ToggleXyzHud),
         ("FPS Pill", st.cfg.show_fps_pill, HitAct::ToggleFpsPill),
+        ("Live Perf Profiler", st.cfg.show_perf_profiler, HitAct::TogglePerfProfiler),
     ];
     for (i, (label, on, act)) in hud_toggles.into_iter().enumerate() {
         let x = if i % 2 == 0 { cx } else { right };
         let tyy = y + (i / 2) as f32 * 36.0;
         toggle_btn(ui, st, x, tyy, half, label, on, act);
     }
-    let qy = y + 110.0;
+    let diag_y = y + 108.0;
+    draw_btn(ui, st, [cx, diag_y, 170.0, 26.0], "Send Logs & FPS", BG_CARD, SKY, HitAct::SendLogsAndFps);
+    let qy = diag_y + 34.0;
     ui.text(Face::Medium, 10.0, cx, qy + 6.0, TEXT, "3D Models Quality:");
     let q_labels = ["Auto", "Low", "Med", "High", "Off"];
     for (i, lbl) in q_labels.iter().enumerate() {

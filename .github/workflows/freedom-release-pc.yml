@@ -70,7 +70,7 @@ jobs:
           FREEDOM_HANDSHAKE_SECRET: ${{ secrets.FREEDOM_HANDSHAKE_SECRET }}
         run: |
           cargo test -p horizon-shader-api --lib --test bundled_shaders -- --nocapture
-          cargo test -p horizon-client-render --lib -- shader_compat_tests gfx::native_material::tests gfx::native_sky::tests memory_governor::tests --nocapture
+          cargo test -p horizon-client-render --lib -- shader_compat_tests gfx::native_material::tests gfx::native_sky::tests memory_governor::tests glb_models:: perf_telemetry::tests --nocapture
 
       - name: Check horizon-client desktop library & run Freedom PC unit tests
         env:

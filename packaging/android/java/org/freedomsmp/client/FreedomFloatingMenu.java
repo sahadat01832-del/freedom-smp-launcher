@@ -21,6 +21,9 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
@@ -83,6 +86,9 @@ public final class FreedomFloatingMenu {
         void onSetDisplayHz(int hz);
         void onSetRenderDistance(int chunks);
         String getLiveDiagInfo();
+        default String getPerfOverlaySummary() { return ""; }
+        default String getLatestPerfSnapshotJson() { return ""; }
+        default void onSetPerfProfilerEnabled(boolean enabled) {}
         String getGpuDebugInfo();
         String getInventoryJson();
         String getPlayerPosJson();
@@ -178,12 +184,18 @@ public final class FreedomFloatingMenu {
     private int activeTier;
     private static final String KEY_VISUAL_POLISH = "visual_polish_flags";
     private static final String KEY_NAMEPLATE_HUD = "nameplate_hud_enabled";
+    private static final String KEY_MIC_VOLUME_PCT = "voice_mic_volume_pct";
+    private static final String KEY_NOISE_GATE_PCT = "voice_noise_gate_pct";
+    private static final String KEY_LIVE_PERF_PROFILER = "live_perf_profiler_enabled";
     private static final int POLISH_HORIZON_FOG = 1;
     private static final int POLISH_WATER_SHIMMER = 2;
     private static final int POLISH_COLOR_GRADE = 4;
     private static final int POLISH_ALL = 7;
     private int activeTab = 0; // 0=Play&TPA, 1=Shop&Trade, 2=Voice&Team, 3=Map&Skins, 4=Graphics&Boost, 5=Controls, 6=Admin
-    private int visualPolishFlags = POLISH_ALL;
+    private int visualPolishFlags = 0;
+    private boolean livePerfEnabled = false;
+    private final java.util.concurrent.ConcurrentHashMap<String, Boolean> localMutedOverrides = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, Integer> localVolOverrides = new java.util.concurrent.ConcurrentHashMap<>();
     private boolean nameplateHudEnabled = true;
     private boolean masterHudHidden = false;
     private View restoreCornerPill;
@@ -278,8 +290,9 @@ public final class FreedomFloatingMenu {
     private View micMeterFill = null;
     private StarkHudKit.SegmentedMeterView micSegmentedMeter = null;
     private TextView micMeterLabel = null;
-    private int noiseGatePct = 12;
-    private int micVolumePct = 100;
+    private volatile int noiseGatePct = 15;
+    private volatile int micVolumePct = 100;
+    private volatile long noiseGateHangoverUntilMs = 0L;
     private int gfxSubTab = 0; // 0=Presets, 1=Shaders, 2=Display, 3=Boost
     private FreedomGlassKit.SleekOrbDrawable sleekOrbDrawable = null;
     private TextView topCoinsView = null;
@@ -335,12 +348,13 @@ public final class FreedomFloatingMenu {
     private void writeFreedomNativeShaderOptions(int tier, int style) {
         int t = Math.max(0, Math.min(2, tier));
         int s = Math.max(0, Math.min(2, style));
+        int bloomVal = t == 0 ? 0 : 1;
         int shMode = t == 0 ? 0 : 1;
         int shRes = t >= 2 ? 1 : 0;
         int shDist = t >= 2 ? 1 : 0;
         int mirror = t >= 2 ? 1 : 0;
         String txt = "perf_tier=" + t + "\nvisual_style=" + s
-                + "\nwaving_world=1\nbloom=1\nfog_density=1.0"
+                + "\nwaving_world=1\nbloom=" + bloomVal + "\nfog_density=1.0"
                 + "\nshadow_mode=" + shMode + "\nshadow_res=" + shRes
                 + "\nshadow_dist=" + shDist + "\nwater_mirror=" + mirror + "\n";
         try {
@@ -515,8 +529,11 @@ public final class FreedomFloatingMenu {
         this.autoFpsTunerEnabled = isAutoFpsTunerEnabledPref(activity);
         this.perfBoostFlags = getPerfBoostFlagsPref(activity);
         SharedPreferences uiSp = activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE);
-        this.visualPolishFlags = uiSp.getInt(KEY_VISUAL_POLISH, POLISH_ALL) & POLISH_ALL;
+        this.visualPolishFlags = uiSp.getInt(KEY_VISUAL_POLISH, 0) & POLISH_ALL;
         this.nameplateHudEnabled = uiSp.getBoolean(KEY_NAMEPLATE_HUD, true);
+        this.noiseGatePct = Math.max(0, Math.min(60, uiSp.getInt(KEY_NOISE_GATE_PCT, 15)));
+        this.micVolumePct = Math.max(0, Math.min(150, uiSp.getInt(KEY_MIC_VOLUME_PCT, 100)));
+        this.livePerfEnabled = uiSp.getBoolean(KEY_LIVE_PERF_PROFILER, false);
         try { callbacks.onSetVisualPolish(this.visualPolishFlags); } catch (Throwable ignored) {}
         try { callbacks.onSetNameplateHud(this.nameplateHudEnabled); } catch (Throwable ignored) {}
         if (!this.activeShader.isEmpty()) {
@@ -1468,9 +1485,25 @@ public final class FreedomFloatingMenu {
         }
     }
 
+    private static short softClipPcm(int sample) {
+        if (sample > 30000) {
+            int over = sample - 30000;
+            sample = 30000 + (over * 2767) / (over + 4096);
+        } else if (sample < -30000) {
+            int over = -sample - 30000;
+            sample = -(30000 + (over * 2767) / (over + 4096));
+        }
+        return (short) Math.max(-32767, Math.min(32767, sample));
+    }
+
     private AudioRecord openSafeAudioRecord(int minBuf) {
         int bufSize = Math.max(minBuf * 2, FRAME_SAMPLES * 8);
-        int[] sources = { MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION };
+        // VOICE_COMMUNICATION activates hardware DSP echo cancellation & noise suppression first.
+        int[] sources = {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+        };
         for (int src : sources) {
             AudioRecord candidate = null;
             try {
@@ -1516,7 +1549,29 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 activeRec = rec;
+                AcousticEchoCanceler aec = null;
+                NoiseSuppressor ns = null;
+                AutomaticGainControl agc = null;
                 try {
+                    int sessionId = rec.getAudioSessionId();
+                    try {
+                        if (AcousticEchoCanceler.isAvailable()) {
+                            aec = AcousticEchoCanceler.create(sessionId);
+                            if (aec != null) aec.setEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        if (NoiseSuppressor.isAvailable()) {
+                            ns = NoiseSuppressor.create(sessionId);
+                            if (ns != null) ns.setEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
+                    try {
+                        if (AutomaticGainControl.isAvailable()) {
+                            agc = AutomaticGainControl.create(sessionId);
+                            if (agc != null) agc.setEnabled(true);
+                        }
+                    } catch (Throwable ignored) {}
                     rec.startRecording();
                     if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
                         android.util.Log.w("FreedomVoice", "AudioRecord failed to enter RECORDING state");
@@ -1537,18 +1592,30 @@ public final class FreedomFloatingMenu {
                         consecutiveErrors = 0;
                         NativeVoiceEngine eng = voice;
                         if (n == FRAME_SAMPLES && eng != null) {
-                            boolean tx = !micMuted && !deafened && (!pttMode || pttHeld);
+                            boolean rawTx = !micMuted && !deafened && (!pttMode || pttHeld);
+                            float gain = Math.max(0f, Math.min(1.5f, micVolumePct / 100.0f));
                             double sumSq = 0.0;
-                            if (tx) {
-                                for (int i = 0; i < n; i += 4) {
-                                    double v = buf[i];
-                                    sumSq += v * v;
+                            if (rawTx) {
+                                for (int i = 0; i < n; i++) {
+                                    short g = softClipPcm(Math.round(buf[i] * gain));
+                                    buf[i] = g;
+                                    if ((i & 3) == 0) {
+                                        double v = g;
+                                        sumSq += v * v;
+                                    }
                                 }
                             }
-                            double rms = tx ? Math.sqrt(sumSq / (n / 4.0)) : 0.0;
-                            int pct = tx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
-                            micRmsPercent = pct;
-                            selfSpeaking = tx && (rms > 420.0);
+                            double rms = rawTx ? Math.sqrt(sumSq / (n / 4.0)) : 0.0;
+                            int pct = rawTx ? (int) Math.min(100, Math.round((rms / 3200.0) * 100.0)) : 0;
+                            long nowMs = System.currentTimeMillis();
+                            double gateThreshold = (noiseGatePct / 100.0) * 3200.0;
+                            boolean gateOpen = (noiseGatePct <= 0) || (rms >= gateThreshold);
+                            if (rawTx && gateOpen) {
+                                noiseGateHangoverUntilMs = nowMs + 180L;
+                            }
+                            boolean tx = rawTx && (gateOpen || nowMs < noiseGateHangoverUntilMs || (pttMode && pttHeld));
+                            micRmsPercent = tx ? pct : 0;
+                            selfSpeaking = tx && (rms > Math.max(280.0, gateThreshold));
                             try {
                                 if (extVoice.isConnected()) {
                                     if (tx) extVoice.sendPcmFrame(buf, currentRange);
@@ -1556,10 +1623,9 @@ public final class FreedomFloatingMenu {
                                     eng.pushMicPcm(buf, tx, pttMode && pttHeld);
                                 }
                             } catch (Throwable ignored) {}
-                            long nowMs = System.currentTimeMillis();
                             if (panelOpen && activeTab == 2 && "voice".equals(hubState.voiceSubTab) && (nowMs - lastUiMeterMs) >= 110L) {
                                 lastUiMeterMs = nowMs;
-                                pendingMeterPct = pct;
+                                pendingMeterPct = micRmsPercent;
                                 ui.post(meterUpdateTask);
                             }
                         }
@@ -1569,6 +1635,9 @@ public final class FreedomFloatingMenu {
                 } finally {
                     selfSpeaking = false;
                     micRmsPercent = 0;
+                    if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
+                    if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
+                    if (agc != null) { try { agc.release(); } catch (Throwable ignored) {} }
                     if (activeRec == rec) activeRec = null;
                     try { rec.stop(); } catch (Throwable ignored) {}
                     try { rec.release(); } catch (Throwable ignored) {}
@@ -1625,7 +1694,7 @@ public final class FreedomFloatingMenu {
                         if (extVoice.isConnected() && !deafened) {
                             if (extVoice.pollDecodedAudio(extMonoBuf)) {
                                 for (int i = 0; i < FRAME_SAMPLES; i++) {
-                                    short s = extMonoBuf[i];
+                                    short s = softClipPcm(extMonoBuf[i]);
                                     stereo[i * 2] = s;
                                     stereo[i * 2 + 1] = s;
                                 }
@@ -1636,6 +1705,9 @@ public final class FreedomFloatingMenu {
                             }
                         } else if (eng != null && !deafened) {
                             try { eng.mixStereoPcm(stereo); } catch (Throwable ignored) {}
+                            for (int i = 0; i < stereo.length; i++) {
+                                stereo[i] = softClipPcm(stereo[i]);
+                            }
                             int wrote = track.write(stereo, 0, stereo.length);
                             if (wrote <= 0) {
                                 consecutiveErrors++;
@@ -2417,6 +2489,14 @@ public final class FreedomFloatingMenu {
               .append(':').append(deafened).append(':').append(currentRange)
               .append(':').append(st.teamMode).append(':').append(st.teamName)
               .append(':').append(st.onlinePlayers.size()).append(':').append(st.invites.size());
+            for (NativeVoiceEngine.OnlinePlayer op : st.onlinePlayers) {
+                String k = op.name != null ? op.name.trim().toLowerCase(java.util.Locale.ROOT) : "";
+                Boolean ovM = localMutedOverrides.get(k);
+                Integer ovV = localVolOverrides.get(k);
+                boolean effM = ovM != null ? ovM : op.localMuted;
+                int effV = ovV != null ? ovV : op.volumePct;
+                sb.append('|').append(k).append(':').append(effM).append(':').append(effV);
+            }
             return sb.toString();
         } else if (tab == 3) {
             return "3:" + FreedomSkinsTab.getSelectedSkinId(activity) + ":" + FreedomSkinsTab.getSelectedModel(activity) + ":" + nameplateHudEnabled + ":" + (mapOverlay != null && mapOverlay.isVisible());
@@ -2898,11 +2978,14 @@ public final class FreedomFloatingMenu {
         StarkHudKit.styleSeekBar(ngBar, StarkHudKit.COL_CYAN);
         ngBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                noiseGatePct = p;
-                ngLbl.setText("Noise Gate: " + p + "%");
+                noiseGatePct = Math.max(0, Math.min(60, p));
+                ngLbl.setText("Noise Gate: " + noiseGatePct + "%");
             }
             @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {
+                activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_NOISE_GATE_PCT, noiseGatePct).apply();
+            }
         });
         ngBox.addView(ngLbl);
         ngBox.addView(ngBar);
@@ -2913,16 +2996,19 @@ public final class FreedomFloatingMenu {
         final TextView mvLbl = makeInfoText("Mic Vol: " + micVolumePct + "%", COL_GOLD_BRIGHT);
         mvLbl.setTextSize(8.8f);
         SeekBar mvBar = new SeekBar(activity);
-        mvBar.setMax(200);
-        mvBar.setProgress(micVolumePct);
+        mvBar.setMax(150);
+        mvBar.setProgress(Math.max(0, Math.min(150, micVolumePct)));
         StarkHudKit.styleSeekBar(mvBar, StarkHudKit.COL_GOLD);
         mvBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                micVolumePct = p;
-                mvLbl.setText("Mic Vol: " + p + "%");
+                micVolumePct = Math.max(0, Math.min(150, p));
+                mvLbl.setText("Mic Vol: " + micVolumePct + "%");
             }
             @Override public void onStartTrackingTouch(SeekBar s) {}
-            @Override public void onStopTrackingTouch(SeekBar s) {}
+            @Override public void onStopTrackingTouch(SeekBar s) {
+                activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                        .edit().putInt(KEY_MIC_VOLUME_PCT, micVolumePct).apply();
+            }
         });
         mvBox.addView(mvLbl);
         mvBox.addView(mvBar);
@@ -3005,10 +3091,27 @@ public final class FreedomFloatingMenu {
                         + (!op.team.isEmpty() ? (" [" + op.team + "]") : "");
                 TextView pName = makeInfoText(label, isSpeaking ? COL_EMERALD : COL_TEXT);
                 top.addView(pName, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                top.addView(makeSmallBtn(op.localMuted ? "Muted" : "Mute", op.localMuted ? COL_ROSE : COL_BORDER, new View.OnClickListener() {
+                final String peerKey = op.name != null ? op.name.trim().toLowerCase(java.util.Locale.ROOT) : "";
+                final Boolean ovMute = localMutedOverrides.get(peerKey);
+                final Integer ovVol = localVolOverrides.get(peerKey);
+                final boolean effMuted = ovMute != null ? ovMute : op.localMuted;
+                final int effVolPct = ovVol != null ? ovVol : Math.max(0, Math.min(200, op.volumePct));
+                final Button muteBtn = makeSmallBtn(effMuted ? "Muted" : "Mute", effMuted ? COL_ROSE : COL_BORDER, null);
+                muteBtn.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
-                        final boolean nextMute = !op.localMuted;
-                        final float vol = op.volumePct / 100f;
+                        Boolean curOv = localMutedOverrides.get(peerKey);
+                        final boolean nextMute = !(curOv != null ? curOv : op.localMuted);
+                        Integer curV = localVolOverrides.get(peerKey);
+                        final int curVolPct = curV != null ? curV : Math.max(0, Math.min(200, op.volumePct));
+                        final float vol = curVolPct / 100f;
+                        localMutedOverrides.put(peerKey, nextMute);
+                        lastTabRenderSig = "";
+                        // Instant 0 ms optimistic visual feedback
+                        muteBtn.setText(nextMute ? "Muted" : "Mute");
+                        muteBtn.setBackground(StarkHudKit.pillBg(
+                                activity, nextMute ? COL_ROSE : COL_BORDER,
+                                nextMute ? COL_ROSE : StarkHudKit.COL_BORDER, 5f));
+                        extVoice.setPlayerAudio(op.name, vol, nextMute);
                         runVoiceTask(new Runnable() {
                             @Override public void run() {
                                 NativeVoiceEngine eng = voice;
@@ -3017,20 +3120,26 @@ public final class FreedomFloatingMenu {
                         });
                         pollVoiceAsync();
                     }
-                }));
+                });
+                top.addView(muteBtn);
                 pCard.addView(top);
 
                 SeekBar volBar = new SeekBar(activity);
                 StarkHudKit.styleSeekBar(volBar, StarkHudKit.COL_CYAN);
                 volBar.setMax(200);
-                volBar.setProgress(Math.max(0, Math.min(200, op.volumePct)));
+                volBar.setProgress(effVolPct);
                 volBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                     @Override public void onProgressChanged(SeekBar sb, final int prog, boolean fromUser) {
                         if (fromUser) {
+                            Boolean curM = localMutedOverrides.get(peerKey);
+                            final boolean effM = curM != null ? curM : op.localMuted;
+                            localVolOverrides.put(peerKey, prog);
+                            lastTabRenderSig = "";
+                            extVoice.setPlayerAudio(op.name, prog / 100f, effM);
                             runVoiceTask(new Runnable() {
                                 @Override public void run() {
                                     NativeVoiceEngine eng = voice;
-                                    if (eng != null) eng.setPlayerAudio(op.name, prog / 100f, op.localMuted);
+                                    if (eng != null) eng.setPlayerAudio(op.name, prog / 100f, effM);
                                 }
                             });
                         }
@@ -3227,15 +3336,11 @@ public final class FreedomFloatingMenu {
         contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE)"));
 
         final String[][] presetCards = {
-            {"0", "Very Low", "3 Chunks • 50% Scale"},
-            {"1", "Low", "4 Chunks • 60% Scale"},
-            {"2", "Medium", "5 Chunks • 70% Scale"},
-            {"3", "Standard", "6 Chunks • 80% • Shadows"},
-            {"4", "High", "8 Chunks • 90% • Shadows"},
-            {"5", "Very High", "10 Chunks • 100% • Full Detail"},
-            {"6", "Ultra", "12 Chunks • 100% • Max Detail"},
-            {"7", "Max", "16 Chunks • Fabulous Transparency"},
-            {"8", "Vanilla", "Stock Minecraft Fancy • 12 Chunks"}
+            {"0", "Very Low", "4 Chunks • 65% Scale • Fast"},
+            {"1", "Low", "6 Chunks • 75% Scale • Fast"},
+            {"2", "Medium", "8 Chunks • 85% Scale • Fancy Leaves"},
+            {"3", "Normal", "8 Chunks • 100% Scale • Stock Horizon"},
+            {"4", "High", "12 Chunks • 100% Scale • Stock Fancy"}
         };
 
         // Clean 2-column grid of compact quality preset tiles.
@@ -3268,11 +3373,15 @@ public final class FreedomFloatingMenu {
                         @Override public void onClick(View v) {
                             activePreset = pid;
                             FreedomGraphicsProbe.savePreset(activity, pid);
-                            if (pid == FreedomGraphicsProbe.PRESET_VANILLA) {
-                                activeShader = "";
-                            }
                             callbacks.onApplyGraphicsPreset(pid);
-                            shaderRuntimeStatus = title;
+                            // Never re-enable shaders when Shaders = OFF.
+                            if (activeShader == null || activeShader.isEmpty()) {
+                                visualPolishFlags = 0;
+                                activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                                        .edit().putInt(KEY_VISUAL_POLISH, 0).apply();
+                                try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
+                                shaderRuntimeStatus = "OFF (Vanilla)";
+                            }
                             lastTabRenderSig = "";
                             renderGraphicsTab();
                         }
@@ -3326,9 +3435,15 @@ public final class FreedomFloatingMenu {
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         activeShader = "";
-                        writeFreedomActiveShaderFile("");
-                        shaderRuntimeStatus = "OFF (Vanilla Standard)";
-                        callbacks.onApplyShader("");
+                        FreedomGraphicsProbe.saveActiveShader(activity, "");
+                        FreedomGraphicsProbe.clearShaderPending(activity);
+                        writeFreedomActiveShaderFile("off");
+                        visualPolishFlags = 0;
+                        activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                                .edit().putInt(KEY_VISUAL_POLISH, 0).apply();
+                        try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
+                        shaderRuntimeStatus = "OFF (Vanilla)";
+                        callbacks.onApplyShader("off");
                         lastTabRenderSig = "";
                         renderGraphicsTab();
                     }
@@ -3340,6 +3455,11 @@ public final class FreedomFloatingMenu {
                     @Override public void onClick(View v) {
                         writeFreedomNativeShaderOptions(curTier, curStyle);
                         writeFreedomActiveShaderFile("freedom_native.hshader");
+                        FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                        visualPolishFlags = 0;
+                        activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                                .edit().putInt(KEY_VISUAL_POLISH, 0).apply();
+                        try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
                         activeShader = "freedom_native.hshader";
                         shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[curStyle] + ")";
                         callbacks.onApplyShader("freedom_native.hshader");
@@ -3361,6 +3481,9 @@ public final class FreedomFloatingMenu {
                         @Override public void onClick(View v) {
                             writeFreedomNativeShaderOptions(tVal, curStyle);
                             writeFreedomActiveShaderFile("freedom_native.hshader");
+                            FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                            visualPolishFlags = 0;
+                            try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
                             activeShader = "freedom_native.hshader";
                             shaderRuntimeStatus = "Freedom Native (" + tierNames[tVal] + " • " + styleNames[curStyle] + ")";
                             callbacks.onApplyShader("freedom_native.hshader");
@@ -3383,6 +3506,9 @@ public final class FreedomFloatingMenu {
                         @Override public void onClick(View v) {
                             writeFreedomNativeShaderOptions(curTier, sVal);
                             writeFreedomActiveShaderFile("freedom_native.hshader");
+                            FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                            visualPolishFlags = 0;
+                            try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
                             activeShader = "freedom_native.hshader";
                             shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[sVal] + ")";
                             callbacks.onApplyShader("freedom_native.hshader");
@@ -3685,6 +3811,41 @@ public final class FreedomFloatingMenu {
 
         contentContainer.addView(toggleRow, fullLp(4));
 
+        LinearLayout perfRow = makeRow();
+        perfRow.addView(makePillBtn(
+                livePerfEnabled ? "Live Perf Profiler: ON" : "Live Perf Profiler: OFF",
+                livePerfEnabled ? COL_CYAN : COL_CARD,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        livePerfEnabled = !livePerfEnabled;
+                        activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                                .edit().putBoolean(KEY_LIVE_PERF_PROFILER, livePerfEnabled).apply();
+                        try { callbacks.onSetPerfProfilerEnabled(livePerfEnabled); } catch (Throwable ignored) {}
+                        Toast.makeText(activity,
+                                livePerfEnabled ? "Live Perf Profiler ON" : "Live Perf Profiler OFF",
+                                Toast.LENGTH_SHORT).show();
+                        lastTabRenderSig = "";
+                        renderGraphicsTab();
+                    }
+                }), weightLp(1.2f));
+        perfRow.addView(makePillBtn("Send Logs & FPS", COL_GOLD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                String snap = "";
+                try { snap = callbacks.getLatestPerfSnapshotJson(); } catch (Throwable ignored) {}
+                FreedomCrashReporter.sendManualDiagnosticsAsync(activity, snap);
+                Toast.makeText(activity, "Sending FPS & logs to server...", Toast.LENGTH_SHORT).show();
+            }
+        }), weightLp(1f));
+        contentContainer.addView(perfRow, fullLp(4));
+
+        String profSummary = "";
+        try { profSummary = callbacks.getPerfOverlaySummary(); } catch (Throwable ignored) {}
+        if (livePerfEnabled && profSummary != null && !profSummary.isEmpty()) {
+            TextView pTv = makeInfoText(profSummary, COL_CYAN);
+            pTv.setTextSize(9.2f);
+            pTv.setTypeface(Typeface.MONOSPACE);
+            contentContainer.addView(pTv, fullLp(2));
+        }
 
         contentContainer.addView(makeSectionLabel("COMPATIBILITY DIAGNOSTICS"));
         LinearLayout diagRow = makeCardRow();
