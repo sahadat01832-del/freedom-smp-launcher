@@ -1,6 +1,8 @@
 package org.freedomsmp.client;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -12,11 +14,13 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -45,6 +49,60 @@ public final class FreedomHubTabs {
     private static final int COL_ROSE = 0xFFF43F5E;
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
+
+    // Real Minecraft pixel-art item/block icon cache (nearest-neighbour, zero network).
+    private static final Map<String, Bitmap> ITEM_ICON_CACHE =
+            new LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+                    return size() > 160;
+                }
+            };
+
+    private static String itemTextureStem(String key) {
+        String k = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
+        if (k.startsWith("minecraft:")) k = k.substring("minecraft:".length());
+        int cut = k.indexOf('[');
+        if (cut >= 0) k = k.substring(0, cut);
+        cut = k.indexOf('{');
+        if (cut >= 0) k = k.substring(0, cut);
+        if (k.equals("grass_block")) return "grass_block_side";
+        if (k.equals("crafting_table")) return "crafting_table_front";
+        if (k.equals("furnace") || k.equals("blast_furnace") || k.equals("smoker")) return k + "_front";
+        if (k.endsWith("_log")) return k + "_side";
+        return k;
+    }
+
+    private static Bitmap loadItemBitmap(Activity activity, String key) {
+        String stem = itemTextureStem(key);
+        if (stem.isEmpty()) return null;
+        Bitmap cached = ITEM_ICON_CACHE.get(stem);
+        if (cached != null) return cached;
+        try {
+            File root = new File(activity.getFilesDir(), ".local/horizon-client/26.3/assets/minecraft/textures");
+            File f = new File(root, "item/" + stem + ".png");
+            if (!f.isFile()) f = new File(root, "block/" + stem + ".png");
+            if (!f.isFile()) return null;
+            Bitmap raw = BitmapFactory.decodeFile(f.getAbsolutePath());
+            if (raw == null) return null;
+            Bitmap scaled = Bitmap.createScaledBitmap(raw, 32, 32, false);
+            if (scaled != raw) raw.recycle();
+            ITEM_ICON_CACHE.put(stem, scaled);
+            return scaled;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static View makeItemIcon(Activity a, String itemKey, String category) {
+        Bitmap bmp = loadItemBitmap(a, itemKey);
+        if (bmp == null) return makeCategoryBadge(a, category);
+        ImageView iv = new ImageView(a);
+        iv.setImageBitmap(bmp);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setPadding(dp(a, 2), dp(a, 2), dp(a, 2), dp(a, 2));
+        iv.setBackground(null);
+        return iv;
+    }
 
     public interface Host {
         void onRequestFocusable(boolean focusable);
@@ -262,7 +320,7 @@ public final class FreedomHubTabs {
         sheet.setBackground(bg);
 
         LinearLayout hdr = makeRow(activity, 0);
-        TextView icon = makeCategoryBadge(activity, card.category);
+        View icon = makeItemIcon(activity, card.itemKey, card.category);
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34));
         ilp.rightMargin = dp(activity, 10);
         hdr.addView(icon, ilp);
@@ -694,8 +752,8 @@ public final class FreedomHubTabs {
                 LinearLayout head = new LinearLayout(activity);
                 head.setOrientation(LinearLayout.HORIZONTAL);
                 head.setGravity(Gravity.CENTER_VERTICAL);
-                TextView badge = makeCategoryBadge(activity, card.category);
-                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(activity, 24), dp(activity, 24));
+                View badge = makeItemIcon(activity, card.itemKey, card.category);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(dp(activity, 28), dp(activity, 28));
                 blp.rightMargin = dp(activity, 6);
                 head.addView(badge, blp);
                 TextView nm = makeInfo(activity, card.name, COL_TEXT);

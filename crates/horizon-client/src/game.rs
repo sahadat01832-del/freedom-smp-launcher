@@ -17594,6 +17594,11 @@ impl Game<'_> {
                         MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
                         MouseScrollDelta::PixelDelta(p) => (p.x / 30.0, p.y / 30.0),
                     };
+                    #[cfg(not(target_os = "android"))]
+                    if self.freedom_pc.overlay_open() {
+                        self.freedom_pc.scroll_by(raw_y as f32);
+                        return Ok(());
+                    }
                     // MouseHandler.onScroll: discrete scrolling and the wheel sensitivity.
                     let discrete = self.settings.discrete_scroll;
                     let wheel_sensitivity = f64::from(self.settings.mouse_wheel_sensitivity);
@@ -17718,8 +17723,7 @@ impl Game<'_> {
                 #[cfg(not(target_os = "android"))]
                 WindowEvent::MouseInput { state, button, .. }
                     if self.freedom_pc.overlay_open()
-                        || (self.screen != Screen::Playing
-                            && self.freedom_pc.hub_pill_hit(self.cursor)) =>
+                        || self.freedom_pc.hub_pill_hit(self.cursor) =>
                 {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.freedom_pc_click();

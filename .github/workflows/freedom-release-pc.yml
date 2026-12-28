@@ -9,7 +9,7 @@ on:
       version:
         description: 'PC release version (without pc-v prefix)'
         required: false
-        default: '2.8.1'
+        default: '2.9.0'
       publish_release:
         description: 'Create/update GitHub Release on this repository'
         type: boolean
@@ -78,10 +78,10 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           set -euo pipefail
-          cargo check -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice
-          cargo check -p horizon-client --bin horizon-client --no-default-features --features audio,controllers,desktop-voice
+          cargo check -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice,mods
+          cargo check -p horizon-client --bin horizon-client --no-default-features --features audio,controllers,desktop-voice,mods
           # Note: horizon-client --lib test target has pre-existing unrelated test errors (commit 8127993).
-          cargo test -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice -- freedom_pc:: freedom_bridge::bridge_codec_tests --nocapture \
+          cargo test -p horizon-client --lib --no-default-features --features audio,controllers,desktop-voice,mods -- freedom_pc:: freedom_bridge::bridge_codec_tests --nocapture \
             || echo "::warning::Skipped horizon-client lib tests due to pre-existing unrelated test compile error (see commit 8127993)"
 
   build-linux:
@@ -131,12 +131,12 @@ jobs:
           set -euo pipefail
           cargo build --release --target x86_64-unknown-linux-gnu \
             -p horizon-client --bin horizon-client \
-            --no-default-features --features audio,controllers,desktop-voice
+            --no-default-features --features audio,controllers,desktop-voice,mods
 
       - name: Package Linux portable archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '2.8.1' }}"
+          ver="${{ inputs.version || '2.9.0' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-x64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/x86_64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
@@ -204,14 +204,14 @@ jobs:
           set -euo pipefail
           cargo build --release --target x86_64-pc-windows-msvc \
             -p horizon-client --bin horizon-client \
-            --no-default-features --features audio,controllers,desktop-voice
+            --no-default-features --features audio,controllers,desktop-voice,mods
 
       - name: Package Windows portable archive & checksum
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.8.1" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.9.0" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-x64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
@@ -275,7 +275,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '2.8.1' }}"
+          ver="${{ inputs.version || '2.9.0' }}"
           tag="pc-v${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist-out/* --clobber -R "$GITHUB_REPOSITORY"

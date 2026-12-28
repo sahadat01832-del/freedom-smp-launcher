@@ -8,6 +8,9 @@
 //! - Cross-server isolated 3D/Team Voice (`V` PTT/Open-Mic, `M` Mute).
 //! - Fullscreen 2D/2.5D World Map (`N`) + Waypoints + Privacy toggle + `XYZ` HUD & Minimap.
 
+#[path = "freedom_pc_hub.rs"]
+mod hub;
+
 use super::{Dim, Game, Screen};
 use horizon_client::freedom_bridge;
 use horizon_client::freedom_pc::{
@@ -22,6 +25,7 @@ use horizon_client::hud::HudBatch;
 use horizon_client::shader_pack_list::{self, Entry as ShaderEntry, Kind as ShaderKind};
 use horizon_client::ui_theme::{Face, Ui, color};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -59,6 +63,8 @@ enum HubTab {
     Trade,
     Pay,
     Teams,
+    Players,
+    Graphics,
     Shaders,
     Skins,
     Voice,
@@ -73,6 +79,8 @@ impl HubTab {
             HubTab::Trade => "Trade",
             HubTab::Pay => "Pay",
             HubTab::Teams => "Teams",
+            HubTab::Players => "Players",
+            HubTab::Graphics => "Graphics",
             HubTab::Shaders => "Shaders",
             HubTab::Skins => "Skins",
             HubTab::Voice => "Voice",
@@ -131,6 +139,8 @@ enum BgUpdate {
     Catalog(Vec<ShopCatalogItem>),
     Balance(i64),
     Online(Vec<OnlinePlayer>),
+    Profile(net_api::ProfileStats),
+    TpaInbox(Vec<net_api::TpaEntry>),
     ApiAction(EconomyApiResult),
     SkinStatus(String),
 }
@@ -184,6 +194,22 @@ enum HitAct {
     ToggleViewBobbing,
     SetPresentMode(String),
     RefreshShaders,
+    ToggleShopSort,
+    ToggleCaveCulling,
+    ToggleEntityCullingCfg,
+    ToggleShadowCacheCfg,
+    ToggleVisualPolish,
+    ToggleNameplateHud,
+    StepRenderDist(i32),
+    StepSimDist(i32),
+    StepRenderScale(i32),
+    CycleMaxFps,
+    TpaSend(String, bool),
+    TpaRespond(String, String),
+    PayTo(String),
+    ToggleCornerMap,
+    ToggleXyzHud,
+    ToggleFpsPill,
 }
 
 pub(super) struct FreedomPcState {
@@ -233,6 +259,12 @@ pub(super) struct FreedomPcState {
     frame_ms_peak: f32,
     frame_ms_shown: f32,
     frame_ms_reset_at: Instant,
+    scroll: f32,
+    hit_clip: Option<[f32; 4]>,
+    shop_sort_asc: bool,
+    icon_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    profile: Option<net_api::ProfileStats>,
+    tpa_inbox: Vec<net_api::TpaEntry>,
 }
 
 impl Default for FreedomPcState {
@@ -300,6 +332,12 @@ impl Default for FreedomPcState {
             frame_ms_peak: 0.0,
             frame_ms_shown: 0.0,
             frame_ms_reset_at: Instant::now(),
+            scroll: 0.0,
+            hit_clip: None,
+            shop_sort_asc: true,
+            icon_cache: HashMap::new(),
+            profile: None,
+            tpa_inbox: Vec::new(),
         }
     }
 }
@@ -307,6 +345,27 @@ impl Default for FreedomPcState {
 impl FreedomPcState {
     pub fn overlay_open(&self) -> bool {
         self.hub_open || self.map_open
+    }
+
+    /// Mouse-wheel scrolling inside the open Hub / panel.
+    pub fn scroll_by(&mut self, dy: f32) {
+        if self.hub_open && self.lock.is_none() && self.qty_card.is_none() {
+            self.scroll = (self.scroll - dy * 44.0).clamp(0.0, 4000.0);
+        }
+    }
+
+    /// Records a clickable region; regions scrolled outside the content clip are ignored.
+    fn push_hit(&mut self, r: [f32; 4], act: HitAct) {
+        if self.hit_clip.is_some() || !self.overlay_open() {
+            if let Some([x, y, w, h]) = self.hit_clip {
+                let cx = r[0] + r[2] * 0.5;
+                let cy = r[1] + r[3] * 0.5;
+                if cx < x || cx > x + w || cy < y || cy > y + h {
+                    return;
+                }
+            }
+        }
+        self.hits.push((r, act));
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, col: u32) {
@@ -321,8 +380,11 @@ impl FreedomPcState {
         self.native_catalog.clear();
         self.native_balance = 0;
         self.native_online.clear();
+        self.profile = None;
+        self.tpa_inbox.clear();
         self.lock = None;
         self.qty_card = None;
+        self.scroll = 0.0;
         self.active_addr = addr.to_owned();
         self.session.enter_server(addr, addr);
         self.map.switch_server(&self.home, &self.session.server_id);
@@ -380,6 +442,7 @@ impl FreedomPcState {
         let port = self.cfg.security_udp_port;
         let user = username.to_owned();
         let tx = self.bg_tx.clone();
+        let home = self.home.clone();
         self.last_refresh = Instant::now();
         let _ = std::thread::Builder::new()
             .name("freedom-pc-eco-sync".into())
@@ -395,6 +458,12 @@ impl FreedomPcState {
                 if !online.is_empty() {
                     let _ = tx.send(BgUpdate::Online(online));
                 }
+                if let Some(profile) = net_api::fetch_profile(&host, port, &user) {
+                    let _ = tx.send(BgUpdate::Profile(profile));
+                }
+                let tpa = net_api::fetch_tpa_inbox(&host, port, &user);
+                let _ = tx.send(BgUpdate::TpaInbox(tpa));
+                net_api::sync_active_event(&home, &host, &port);
             });
     }
 
@@ -447,7 +516,8 @@ impl FreedomPcState {
                 .collect()
         };
         let cat_low = cat_filter.to_ascii_lowercase();
-        raw.into_iter()
+        let mut list: Vec<ShopCard> = raw
+            .into_iter()
             .filter(|c| {
                 let c_cat = c.category.to_ascii_lowercase();
                 let cat_ok = if cat_filter == "All" {
@@ -464,7 +534,12 @@ impl FreedomPcState {
                     || c.key.to_ascii_lowercase().contains(&q);
                 cat_ok && q_ok
             })
-            .collect()
+            .collect();
+        list.sort_by(|a, b| {
+            let ord = a.unit_buy.partial_cmp(&b.unit_buy).unwrap_or(std::cmp::Ordering::Equal);
+            if self.shop_sort_asc { ord } else { ord.reverse() }
+        });
+        list
     }
 
     pub(super) fn hub_pill_hit(&self, cursor: (f32, f32)) -> bool {
@@ -574,6 +649,8 @@ impl Game<'_> {
                 BgUpdate::Catalog(cat) => self.freedom_pc.native_catalog = cat,
                 BgUpdate::Balance(bal) => self.freedom_pc.native_balance = bal,
                 BgUpdate::Online(list) => self.freedom_pc.native_online = list,
+                BgUpdate::Profile(p) => self.freedom_pc.profile = Some(p),
+                BgUpdate::TpaInbox(list) => self.freedom_pc.tpa_inbox = list,
                 BgUpdate::ApiAction(res) => {
                     if let Some(bal) = res.balance {
                         self.freedom_pc.native_balance = bal;
@@ -686,6 +763,7 @@ impl Game<'_> {
                 self.freedom_pc.focus = InputBox::None;
                 self.freedom_pc.lock = None;
                 self.freedom_pc.qty_card = None;
+                self.freedom_pc.scroll = 0.0;
                 self.capture(!self.freedom_pc.overlay_open());
                 if self.freedom_pc.hub_open {
                     if self.freedom_pc.session.mode == SessionMode::FreedomSmp {
@@ -801,6 +879,7 @@ impl Game<'_> {
                 self.freedom_pc.tab = t;
                 self.freedom_pc.focus = InputBox::None;
                 self.freedom_pc.qty_card = None;
+                self.freedom_pc.scroll = 0.0;
                 if t == HubTab::Shaders {
                     self.freedom_pc.shader_packs =
                         shader_pack_list::scan(&self.freedom_pc.home.join("shaderpacks"));
@@ -1229,6 +1308,153 @@ impl Game<'_> {
                     SKY,
                 );
             }
+            HitAct::ToggleShopSort => {
+                self.freedom_pc.shop_sort_asc = !self.freedom_pc.shop_sort_asc;
+                self.freedom_pc.scroll = 0.0;
+            }
+            HitAct::ToggleCaveCulling => {
+                self.freedom_pc.cfg.cave_culling = !self.freedom_pc.cfg.cave_culling;
+                self.settings.horizon.cave_culling = self.freedom_pc.cfg.cave_culling;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+                self.freedom_pc.show_toast(
+                    format!("Cave Culling: {}", if self.freedom_pc.cfg.cave_culling { "ON" } else { "OFF" }),
+                    SKY,
+                );
+            }
+            HitAct::ToggleEntityCullingCfg => {
+                self.freedom_pc.cfg.entity_culling = !self.freedom_pc.cfg.entity_culling;
+                self.settings.horizon.entity_culling = self.freedom_pc.cfg.entity_culling;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+            }
+            HitAct::ToggleShadowCacheCfg => {
+                self.freedom_pc.cfg.shadow_cache = !self.freedom_pc.cfg.shadow_cache;
+                self.settings.horizon.shadow_cache = self.freedom_pc.cfg.shadow_cache;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+            }
+            HitAct::ToggleVisualPolish => {
+                self.freedom_pc.cfg.visual_polish = !self.freedom_pc.cfg.visual_polish;
+                let flags = if self.freedom_pc.cfg.visual_polish
+                    && !self.freedom_pc.cfg.shader_pack.trim().is_empty()
+                {
+                    7
+                } else {
+                    0
+                };
+                freedom_bridge::set_visual_polish_flags(flags);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleNameplateHud => {
+                self.freedom_pc.cfg.nameplate_hud = !self.freedom_pc.cfg.nameplate_hud;
+                freedom_bridge::set_nameplate_hud_enabled(self.freedom_pc.cfg.nameplate_hud);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::StepRenderDist(d) => {
+                let mut v = self.settings.render_distance + d;
+                v = v.clamp(4, 16);
+                self.settings.render_distance = v;
+                self.freedom_pc.cfg.render_distance = v;
+                if self.settings.simulation_distance > v {
+                    self.settings.simulation_distance = v;
+                    self.freedom_pc.cfg.simulation_distance = v;
+                }
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+            }
+            HitAct::StepSimDist(d) => {
+                let max = self.settings.render_distance.clamp(4, 16);
+                let v = (self.settings.simulation_distance + d).clamp(4, max);
+                self.settings.simulation_distance = v;
+                self.freedom_pc.cfg.simulation_distance = v;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+            }
+            HitAct::StepRenderScale(d) => {
+                let v = (self.settings.horizon.resolution_scale as i32 + d * 5).clamp(75, 100) as u32;
+                self.settings.horizon.resolution_scale = v;
+                self.freedom_pc.cfg.render_scale = v;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+            }
+            HitAct::CycleMaxFps => {
+                const STEPS: [u32; 5] = [0, 60, 120, 144, 240];
+                let cur = self.freedom_pc.cfg.max_fps;
+                let idx = STEPS.iter().position(|&v| v == cur).unwrap_or(0);
+                let next = STEPS[(idx + 1) % STEPS.len()];
+                self.freedom_pc.cfg.max_fps = next;
+                self.settings.max_fps = if next == 0 { 260 } else { next };
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.settings.save(&Self::options_path());
+                self.apply_settings();
+                self.freedom_pc.show_toast(
+                    if next == 0 { "Max FPS: Unlimited".to_owned() } else { format!("Max FPS: {next}") },
+                    SKY,
+                );
+            }
+            HitAct::TpaSend(target, here) => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_quick_cmd(if here { "tpahere" } else { "tpa" }, Some(&target));
+                } else if self.freedom_pc.session.mode == SessionMode::FreedomSmp {
+                    let host = self.freedom_pc.cfg.security_udp_host.clone();
+                    let port = self.freedom_pc.cfg.security_udp_port;
+                    let tx = self.freedom_pc.bg_tx.clone();
+                    let user = username.clone();
+                    let mode = if here { "tpahere" } else { "tpa" };
+                    self.freedom_pc.show_toast(format!("TPA request -> {target}"), SKY);
+                    let _ = std::thread::Builder::new()
+                        .name("freedom-pc-tpa".into())
+                        .spawn(move || {
+                            let res = net_api::tpa_send(&host, port, &user, &target, mode);
+                            let _ = tx.send(BgUpdate::ApiAction(res));
+                        });
+                } else if self.remote.is_some() {
+                    self.send_unattended_command(&format!("{} {target}", if here { "tpahere" } else { "tpa" }));
+                }
+            }
+            HitAct::TpaRespond(id, action) => {
+                if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
+                    session::send_quick_cmd("tpaccept", Some(&id));
+                } else {
+                    let host = self.freedom_pc.cfg.security_udp_host.clone();
+                    let port = self.freedom_pc.cfg.security_udp_port;
+                    let tx = self.freedom_pc.bg_tx.clone();
+                    let user = username.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("freedom-pc-tpa-resp".into())
+                        .spawn(move || {
+                            let res = net_api::tpa_respond(&host, port, &user, &id, &action);
+                            let _ = tx.send(BgUpdate::ApiAction(res));
+                        });
+                }
+                self.freedom_pc.tpa_inbox.retain(|t| t.id != id);
+            }
+            HitAct::PayTo(target) => {
+                self.freedom_pc.pay_target = target;
+                self.freedom_pc.tab = HubTab::Pay;
+                self.freedom_pc.scroll = 0.0;
+            }
+            HitAct::ToggleCornerMap => {
+                self.freedom_pc.cfg.show_corner_minimap = !self.freedom_pc.cfg.show_corner_minimap;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleXyzHud => {
+                self.freedom_pc.cfg.show_xyz_hud = !self.freedom_pc.cfg.show_xyz_hud;
+                freedom_bridge::set_show_coordinates(self.freedom_pc.cfg.show_xyz_hud);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
+            HitAct::ToggleFpsPill => {
+                self.freedom_pc.cfg.show_fps_pill = !self.freedom_pc.cfg.show_fps_pill;
+                freedom_bridge::queue_fps_overlay(self.freedom_pc.cfg.show_fps_pill);
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+            }
         }
     }
 
@@ -1356,7 +1582,18 @@ impl Game<'_> {
 
         // Freedom Hub (`Right Shift` / `F8`)
         if self.freedom_pc.hub_open {
-            draw_freedom_hub(&mut ui, &mut self.freedom_pc);
+            let res_root = self.options.resources.clone();
+            hub::draw_freedom_hub(&mut ui, &mut self.freedom_pc, &res_root);
+            // Always-visible close pill so the Hub can be closed with the same F·Hub click.
+            let bw = 96.0f32;
+            let bh = 28.0f32;
+            let bx = ui.w - bw - 10.0;
+            let by = 10.0;
+            let hovered = hit_rect(ui.cursor, [bx, by, bw, bh]);
+            ui.rounded(bx, by, bw, bh, 14.0, if hovered { color::hex(0x162033, 240) } else { color::hex(0x0B1120, 220) });
+            ui.border(bx, by, bw, bh, 14.0, if hovered { ACCENT } else { color::hex(0xF59E0B, 140) });
+            ui.text_centered(Face::SemiBold, 10.5, bx + bw * 0.5, by + 7.0, TEXT, "Close Hub");
+            self.freedom_pc.hits.push(([bx, by, bw, bh], HitAct::CloseOverlay));
         }
 
         // Lock Modal (`🔒`)
@@ -1413,7 +1650,7 @@ fn draw_btn(ui: &mut Ui, st: &mut FreedomPcState, r: [f32; 4], label: &str, fill
     let fit = ui.fit_text(Face::Medium, 10.5, label, r[2] - 8.0);
     let tw = ui.measure(Face::Medium, 10.5, &fit);
     ui.text(Face::Medium, 10.5, r[0] + (r[2] - tw) * 0.5, r[1] + (r[3] - 14.0) * 0.5, ink, &fit);
-    st.hits.push((r, act));
+    st.push_hit(r, act);
 }
 
 fn draw_input(ui: &mut Ui, st: &mut FreedomPcState, r: [f32; 4], val: &str, placeholder: &str, box_id: InputBox) {
@@ -1436,9 +1673,12 @@ fn draw_input(ui: &mut Ui, st: &mut FreedomPcState, r: [f32; 4], val: &str, plac
         if val.is_empty() && !active { TEXT_SEC } else { TEXT },
         &fit,
     );
-    st.hits.push((r, HitAct::Focus(box_id)));
+    st.push_hit(r, HitAct::Focus(box_id));
 }
 
+#[cfg(any())]
+mod legacy_hub {
+use super::*;
 fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
     ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
     let sw = (ui.w - 48.0).clamp(520.0, 860.0);
@@ -1528,7 +1768,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
                         ui.text(Face::Medium, 10.5, rx + 8.0, gy + 8.0, TEXT, &nm);
                         let pr = format!("Buy {:.0} | Sell {:.0}", card.unit_buy, card.unit_sell);
                         ui.text(Face::Mono, 9.0, rx + 8.0, gy + 28.0, ACCENT, &pr);
-                        st.hits.push(([rx, gy, card_w, 54.0], HitAct::OpenQty(card.clone())));
+                        st.push_hit([rx, gy, card_w, 54.0], HitAct::OpenQty(card.clone()));
                     }
                     gy += 62.0;
                 }
@@ -1785,6 +2025,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
     }
 }
 
+}
 fn draw_fullscreen_map(ui: &mut Ui, st: &mut FreedomPcState, pos: [f64; 3]) {
     ui.fill(0.0, 0.0, ui.w, ui.h, BG_BACKDROP);
     let mx = 24.0;

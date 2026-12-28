@@ -864,6 +864,215 @@ pub fn fetch_online_players(udp_host: &str, udp_port: u16) -> Vec<OnlinePlayer> 
         .unwrap_or_default()
 }
 
+/// Achievement level card (`/api/features/profile`), matching Android `FreedomSkinsTab`.
+#[derive(Clone, Debug, Default)]
+pub struct ProfileStats {
+    pub level: u32,
+    pub ap: u64,
+    pub next_level_ap: u64,
+    pub playtime_secs: u64,
+    pub badges: u32,
+}
+
+pub fn fetch_profile(udp_host: &str, udp_port: u16, username: &str) -> Option<ProfileStats> {
+    let query = format!("username={}&device_hash={}", username, pc_device_hash(username));
+    let (status, body) = udp_api_proxy(
+        udp_host,
+        udp_port,
+        "GET",
+        "/api/features/profile",
+        &query,
+        "",
+        Duration::from_secs(5),
+    )?;
+    if !(200..300).contains(&status) {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&body).ok()?;
+    if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let ap = val.get("ap").and_then(Value::as_u64).unwrap_or(0);
+    Some(ProfileStats {
+        level: val.get("level").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+        ap,
+        next_level_ap: val
+            .get("next_level_ap")
+            .and_then(Value::as_u64)
+            .unwrap_or(ap + 100)
+            .max(ap + 1),
+        playtime_secs: val.get("playtime_secs").and_then(Value::as_u64).unwrap_or(0),
+        badges: val
+            .get("achievements")
+            .and_then(Value::as_array)
+            .map_or(0, |a| a.len() as u32),
+    })
+}
+
+/// One incoming TPA request (`/api/features/tpa/inbox`).
+#[derive(Clone, Debug, Default)]
+pub struct TpaEntry {
+    pub id: String,
+    pub requester: String,
+    pub target: String,
+    pub mode: String,
+}
+
+pub fn fetch_tpa_inbox(udp_host: &str, udp_port: u16, username: &str) -> Vec<TpaEntry> {
+    let query = format!("username={}&device_hash={}", username, pc_device_hash(username));
+    let Some((status, body)) = udp_api_proxy(
+        udp_host,
+        udp_port,
+        "GET",
+        "/api/features/tpa/inbox",
+        &query,
+        "",
+        Duration::from_secs(4),
+    ) else {
+        return Vec::new();
+    };
+    if !(200..300).contains(&status) {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return Vec::new();
+    };
+    val.get("incoming")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let id = o.get("tpa_id").and_then(Value::as_str)?.to_owned();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(TpaEntry {
+                        id,
+                        requester: o.get("requester").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        target: o.get("target").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        mode: o.get("mode").and_then(Value::as_str).unwrap_or("tpa").to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn tpa_send(udp_host: &str, udp_port: u16, username: &str, target: &str, mode: &str) -> EconomyApiResult {
+    economy_post(
+        udp_host,
+        udp_port,
+        "/api/features/tpa/send",
+        json!({ "target": target, "mode": if mode == "tpahere" { "tpahere" } else { "tpa" } }),
+        username,
+    )
+}
+
+pub fn tpa_respond(udp_host: &str, udp_port: u16, username: &str, tpa_id: &str, action: &str) -> EconomyApiResult {
+    economy_post(
+        udp_host,
+        udp_port,
+        "/api/features/tpa/respond",
+        json!({ "tpa_id": tpa_id, "action": if action == "accept" { "accept" } else { "deny" } }),
+        username,
+    )
+}
+
+/// Downloads and SHA-256 verifies the active event resource pack / mod (`/api/features/event/active`),
+/// matching Android `FreedomSkinsTab.syncManualEventAsync`.
+pub fn sync_active_event(home: &std::path::Path, udp_host: &str, udp_port: u16) {
+    let Some((status, body)) = udp_api_proxy(
+        udp_host,
+        udp_port,
+        "GET",
+        "/api/features/event/active",
+        "",
+        "",
+        Duration::from_secs(5),
+    ) else {
+        return;
+    };
+    if !(200..300).contains(&status) {
+        return;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return;
+    };
+    let marker = home.join("freedom_event_pack.txt");
+    let old = std::fs::read_to_string(&marker).unwrap_or_default();
+    if !val.get("active").and_then(Value::as_bool).unwrap_or(false) {
+        if !old.is_empty() {
+            for (kind, name) in old.lines().filter_map(|l| l.split_once('|')) {
+                let sub = if kind == "hmod" { "horizon-mods" } else { "resourcepacks" };
+                let _ = std::fs::remove_file(home.join(sub).join(name));
+            }
+            let _ = std::fs::remove_file(&marker);
+        }
+        return;
+    }
+    let id = val.get("id").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let url = val.get("pack_url").and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    let sha = val
+        .get("pack_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = val.get("kind").and_then(Value::as_str).unwrap_or("resourcepack").trim().to_ascii_lowercase();
+    if id.is_empty() || !url.starts_with("https://") || sha.len() != 64 {
+        return;
+    }
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect();
+    if safe_id.is_empty() {
+        return;
+    }
+    let is_hmod = kind == "hmod";
+    let fname = format!(
+        "freedom_event_{}{}",
+        safe_id,
+        if is_hmod { ".hmod" } else { ".zip" }
+    );
+    if old.trim() == format!("{fname}|{id}") && home.join(if is_hmod { "horizon-mods" } else { "resourcepacks" }).join(&fname).is_file() {
+        return;
+    }
+    let Ok(resp) = ureq::get(&url).timeout(Duration::from_secs(15)).call() else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    if resp
+        .into_reader()
+        .take(24 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 24 * 1024 * 1024
+    {
+        return;
+    }
+    let digest = Sha256::digest(&bytes);
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if hex != sha {
+        return;
+    }
+    let sub = home.join(if is_hmod { "horizon-mods" } else { "resourcepacks" });
+    let _ = std::fs::create_dir_all(&sub);
+    let dst = sub.join(&fname);
+    let part = dst.with_extension(format!("{}.part", dst.extension().and_then(|e| e.to_str()).unwrap_or("tmp")));
+    if std::fs::write(&part, &bytes).is_ok() && std::fs::rename(&part, &dst).is_ok() {
+        if !old.is_empty() && old.trim() != format!("{fname}|{id}") {
+            for (okind, oname) in old.lines().filter_map(|l| l.split_once('|')) {
+                let osub = home.join(if okind == "hmod" { "horizon-mods" } else { "resourcepacks" });
+                let _ = std::fs::remove_file(osub.join(oname));
+            }
+        }
+        let _ = std::fs::write(&marker, format!("{fname}|{id}"));
+    }
+}
+
 /// Syncs selected skin PNG (`<= 64 KB`) to Freedom SMP so Android & PC players see each other's skins.
 pub fn upload_skin_sync(
     udp_host: &str,

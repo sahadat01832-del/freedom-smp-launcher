@@ -136,6 +136,11 @@ enum ClickAct {
     ImportShader,
     RefreshShaders,
     ToggleMod(String),
+    ToggleInstalledMod(String),
+    ImportMod,
+    ImportPack,
+    DeleteMod(String),
+    DeletePack(String),
     OpenModsDir,
     OpenPacksDir,
     SetSkinGroup(usize),
@@ -1586,10 +1591,75 @@ impl PcLauncherApp {
 
     fn draw_mods(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Official Horizon Mods");
+        ry += 22.0;
         for (id, name, desc) in OFFICIAL_MODS {
             let on = self.cfg.enabled_mods.iter().any(|m| m == id);
             self.toggle_row(ui, x, ry, w, name, desc, on, ClickAct::ToggleMod(id.to_owned()));
             ry += 54.0;
+        }
+        ry += 4.0;
+        self.btn(ui, x, ry, 168.0, 34.0, "Import .hmod Mod", true, Some(Icon::Plus), ClickAct::ImportMod);
+        self.btn(ui, x + 178.0, ry, 178.0, 34.0, "Import .zip Pack", false, Some(Icon::Plus), ClickAct::ImportPack);
+        self.btn(ui, x + 366.0, ry, 130.0, 34.0, "Modrinth", false, None, ClickAct::OpenUrl("https://modrinth.com/".to_owned()));
+        ry += 46.0;
+
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Installed Mods (horizon-mods/)");
+        ry += 22.0;
+        let mut mods: Vec<String> = std::fs::read_dir(self.home.join("horizon-mods"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let n = p.file_name()?.to_string_lossy().to_string();
+                        let ok = n.ends_with(".hmod")
+                            || n.ends_with(".hnmod")
+                            || (p.is_dir() && p.join("horizon-mod.toml").is_file());
+                        ok.then_some(n)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        mods.sort();
+        let list = horizon_client::mod_list::ModList::load(&self.home);
+        if mods.is_empty() {
+            ui.text(Face::Regular, 10.0, x, ry + 4.0, TEXT_MUTED, "No custom mods yet. Drop a .hmod here or click Import.");
+            ry += 28.0;
+        }
+        for name in &mods {
+            let id = name.trim_end_matches(".hmod").trim_end_matches(".hnmod").to_owned();
+            let on = list.enabled.contains(&id);
+            ui.rounded(x, ry, w, 34.0, 7.0, BG_CARD);
+            ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, &name);
+            self.btn(ui, x + w - 208.0, ry + 4.0, 90.0, 26.0, if on { "Enabled" } else { "Disabled" }, on, None, ClickAct::ToggleInstalledMod(id));
+            self.btn(ui, x + w - 110.0, ry + 4.0, 98.0, 26.0, "Delete", false, None, ClickAct::DeleteMod(name.clone()));
+            ry += 40.0;
+        }
+        ry += 12.0;
+
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Resource Packs (resourcepacks/)");
+        ry += 22.0;
+        let mut packs: Vec<String> = std::fs::read_dir(self.home.join("resourcepacks"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let n = p.file_name()?.to_string_lossy().to_string();
+                        (n.ends_with(".zip") || p.is_dir()).then_some(n)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        packs.sort();
+        if packs.is_empty() {
+            ui.text(Face::Regular, 10.0, x, ry + 4.0, TEXT_MUTED, "No resource packs yet. Drop a .zip here or click Import.");
+            ry += 28.0;
+        }
+        for name in &packs {
+            ui.rounded(x, ry, w, 34.0, 7.0, BG_CARD);
+            ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, name);
+            self.btn(ui, x + w - 110.0, ry + 4.0, 98.0, 26.0, "Delete", false, None, ClickAct::DeletePack(name.clone()));
+            ry += 40.0;
         }
         ry += 10.0;
         self.btn(ui, x, ry, 182.0, 36.0, "Open Mods Folder", false, Some(Icon::Folder), ClickAct::OpenModsDir);
@@ -1929,6 +1999,52 @@ impl PcLauncherApp {
                     self.cfg.enabled_mods.push(id);
                 }
                 self.cfg.save(&self.home);
+            }
+            ClickAct::ToggleInstalledMod(id) => {
+                let mut list = horizon_client::mod_list::ModList::load(&self.home);
+                if !list.enabled.remove(&id) {
+                    list.enabled.insert(id.clone());
+                }
+                list.save(&self.home);
+                self.show_toast(format!("Mod {} toggled", id), SKY);
+            }
+            ClickAct::ImportMod => {
+                if let Some(p) = freedom_pc::pick_file("Import Horizon mod (.hmod)", "hmod") {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let dir = self.home.join("horizon-mods");
+                        let _ = std::fs::create_dir_all(&dir);
+                        match std::fs::copy(&p, dir.join(name)) {
+                            Ok(_) => self.show_toast(format!("Imported mod {name}"), EMERALD),
+                            Err(e) => self.show_toast(format!("Import failed: {e}"), CORAL),
+                        }
+                    }
+                }
+            }
+            ClickAct::ImportPack => {
+                if let Some(p) = freedom_pc::pick_file("Import resource pack (.zip)", "zip") {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        let dir = self.home.join("resourcepacks");
+                        let _ = std::fs::create_dir_all(&dir);
+                        match std::fs::copy(&p, dir.join(name)) {
+                            Ok(_) => self.show_toast(format!("Imported resource pack {name}"), EMERALD),
+                            Err(e) => self.show_toast(format!("Import failed: {e}"), CORAL),
+                        }
+                    }
+                }
+            }
+            ClickAct::DeleteMod(name) => {
+                if !name.contains('/') && !name.contains('\\') {
+                    let p = self.home.join("horizon-mods").join(&name);
+                    let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                    self.show_toast(if ok { format!("Deleted {name}") } else { format!("Could not delete {name}") }, if ok { SKY } else { CORAL });
+                }
+            }
+            ClickAct::DeletePack(name) => {
+                if !name.contains('/') && !name.contains('\\') {
+                    let p = self.home.join("resourcepacks").join(&name);
+                    let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                    self.show_toast(if ok { format!("Deleted {name}") } else { format!("Could not delete {name}") }, if ok { SKY } else { CORAL });
+                }
             }
             ClickAct::OpenModsDir => freedom_pc::open_folder(&self.home.join("horizon-mods")),
             ClickAct::OpenPacksDir => freedom_pc::open_folder(&self.home.join("resourcepacks")),
@@ -2315,7 +2431,7 @@ impl ApplicationHandler for PcLauncherApp {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y * 30.0,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                self.scroll = (self.scroll - dy).clamp(0.0, 640.0);
+                self.scroll = (self.scroll - dy).clamp(0.0, 2000.0);
                 self.dirty = true;
                 window.request_redraw();
             }

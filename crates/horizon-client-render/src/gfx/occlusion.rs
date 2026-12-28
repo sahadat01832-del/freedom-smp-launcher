@@ -611,10 +611,9 @@ impl Occlusion {
             return true;
         };
         // Never occlusion-cull the player's own vertical chunk column or its
-        // immediate 3x3 Chebyshev neighbors on Android (prevents ground voids
-        // and floating mobs when looking steeply up/down near trees).
-        if cfg!(target_os = "android")
-            && (0..g.sections).contains(&key.1)
+        // immediate 3x3 Chebyshev neighbors on any platform (prevents ground
+        // voids and floating mobs when looking steeply up/down near trees).
+        if (0..g.sections).contains(&key.1)
             && (key.0 - g.from.0).abs() <= 1
             && (key.2 - g.from.2).abs() <= 1
         {

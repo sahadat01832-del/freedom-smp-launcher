@@ -3,6 +3,10 @@
 //!
 //! Strict memory safety: bounded LRU region cache (max 64 tiles of 128x128), zero leaks across
 //! servers (reset cleanly whenever `server_id` changes).
+//!
+//! Rendering is GPU-cached: the minimap tile is baked into one small RGBA texture (64x64)
+//! only when the snapshot revision or view mode changes, then drawn as a single textured
+//! quad by `ui_theme::Ui::map_texture`. No per-frame CPU `Ui::fill` quad flood.
 
 use crate::freedom_bridge;
 use serde::{Deserialize, Serialize};
@@ -11,6 +15,7 @@ use std::path::Path;
 
 pub const TILE_SIZE: usize = freedom_bridge::MINIMAP_TEX_SIZE; // 128
 const MAX_TILES: usize = 64;
+const MAP_TEX: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Waypoint {
@@ -46,6 +51,10 @@ pub struct WorldMapState {
     pub next_wp_id: u64,
     argb_scratch: Vec<i32>,
     height_scratch: Vec<i16>,
+    map_rgba: Vec<u8>,
+    map_revision: u32,
+    map_baked: u32,
+    map_baked_iso: bool,
 }
 
 impl Default for WorldMapState {
@@ -69,6 +78,10 @@ impl WorldMapState {
             next_wp_id: 1,
             argb_scratch: vec![0i32; freedom_bridge::MINIMAP_TEX_LEN],
             height_scratch: vec![0i16; freedom_bridge::MINIMAP_TEX_LEN],
+            map_rgba: vec![0u8; MAP_TEX * MAP_TEX * 4],
+            map_revision: 0,
+            map_baked: u32::MAX,
+            map_baked_iso: false,
         }
     }
 
@@ -85,6 +98,8 @@ impl WorldMapState {
         self.tiles.clear();
         self.last_snapshot = None;
         self.last_seen_seq = 0;
+        self.map_revision = 0;
+        self.map_baked = u32::MAX;
         self.pan_x = 0.0;
         self.pan_z = 0.0;
         self.load_waypoints(home);
@@ -188,6 +203,7 @@ impl WorldMapState {
         }
         self.tiles.insert(key, tile.clone());
         self.last_snapshot = Some(tile);
+        self.map_revision = self.map_revision.wrapping_add(1).max(1);
     }
 
     /// Facing cardinal string from Minecraft yaw degrees.
@@ -212,61 +228,49 @@ impl WorldMapState {
         }
     }
 
-    /// Draws a crisp pixel-sampled hill-shaded 2D map slice OR 2.5D isometric view inside `rect`.
-    /// Downsamples neatly so even fullscreen maps draw at 60+ FPS with `Ui::fill`.
-    pub fn draw_map_surface(
-        &self,
-        ui: &mut crate::ui_theme::Ui,
-        rect: [f32; 4],
-        sample_step: usize,
-        iso_3d: bool,
-    ) {
-        let [rx, ry, rw, rh] = rect;
-        ui.rounded(rx, ry, rw, rh, 8.0, crate::ui_theme::color::hex(0x0B111B, 240));
-        let Some(tile) = &self.last_snapshot else {
-            ui.text_centered(
-                crate::ui_theme::Face::Medium,
-                12.0,
-                rx + rw * 0.5,
-                ry + rh * 0.5 - 6.0,
-                crate::ui_theme::color::hex(0x94A3B8, 255),
-                "Exploring terrain...",
-            );
+    /// Bakes the current snapshot into the cached 64x64 RGBA texture (only on change).
+    fn bake_map_texture(&mut self, iso: bool) {
+        if self.map_baked == self.map_revision && self.map_baked_iso == iso {
             return;
-        };
-
-        let step = sample_step.max(2);
-        let grid = TILE_SIZE / step;
-        if iso_3d {
-            let tile_w = (rw * 0.72 / grid as f32).max(2.0);
-            let tile_h = tile_w * 0.5;
-            let cx = rx + rw * 0.5;
-            let cy = ry + rh * 0.24;
-            let base_y = tile.height[TILE_SIZE * (TILE_SIZE / 2) + (TILE_SIZE / 2)] as f32;
-            ui.clipped(rect, |ui| {
-                for gz in 0..grid {
-                    for gx in 0..grid {
-                        let idx = (gz * step) * TILE_SIZE + (gx * step);
+        }
+        self.map_rgba.fill(0);
+        if let Some(tile) = &self.last_snapshot {
+            if iso {
+                // 2.5D isometric diamonds, painter's order (back to front).
+                let base_h = tile.height[TILE_SIZE * (TILE_SIZE / 2) + (TILE_SIZE / 2)] as f32;
+                for gz in 0..32usize {
+                    for gx in 0..32usize {
+                        let x = (gx * 4).min(TILE_SIZE - 1);
+                        let z = (gz * 4).min(TILE_SIZE - 1);
+                        let idx = z * TILE_SIZE + x;
                         let raw = tile.argb[idx];
-                        let a = (raw >> 24) & 0xFF;
-                        if a == 0 {
+                        if ((raw >> 24) & 0xFF) == 0 {
                             continue;
                         }
-                        let h = (tile.height[idx] as f32 - base_y).clamp(-24.0, 24.0);
-                        let sx = cx + (gx as f32 - gz as f32) * tile_w * 0.5;
-                        let sy = cy + (gx as f32 + gz as f32) * tile_h * 0.5 - h * 1.1;
-                        let col = crate::ui_theme::color::hex(shade_argb(raw, h), 255);
-                        ui.fill(sx - tile_w * 0.5, sy, tile_w + 0.6, tile_h + (h.max(0.0) * 0.3) + 2.0, col);
+                        let h = (tile.height[idx] as f32 - base_h).clamp(-24.0, 24.0);
+                        let col = shade_argb(raw, h * 0.9);
+                        let sx = 30 + gx as i32 - gz as i32;
+                        let sy = 8 + ((gx + gz) as i32) / 2 - (h * 0.3) as i32;
+                        for dy in 0..2i32 {
+                            for dx in 0..2i32 {
+                                let px = sx + dx;
+                                let py = sy + dy;
+                                if (0..MAP_TEX as i32).contains(&px) && (0..MAP_TEX as i32).contains(&py) {
+                                    let o = ((py as usize) * MAP_TEX + px as usize) * 4;
+                                    self.map_rgba[o] = ((col >> 16) & 0xFF) as u8;
+                                    self.map_rgba[o + 1] = ((col >> 8) & 0xFF) as u8;
+                                    self.map_rgba[o + 2] = (col & 0xFF) as u8;
+                                    self.map_rgba[o + 3] = 255;
+                                }
+                            }
+                        }
                     }
                 }
-            });
-        } else {
-            let cw = rw / grid as f32;
-            let ch = rh / grid as f32;
-            ui.clipped(rect, |ui| {
-                for gz in 0..grid {
-                    let z = gz * step;
-                    for gx in 0..grid {
+            } else {
+                let step = TILE_SIZE / MAP_TEX;
+                for gy in 0..MAP_TEX {
+                    let z = gy * step;
+                    for gx in 0..MAP_TEX {
                         let x = gx * step;
                         let idx = z * TILE_SIZE + x;
                         let raw = tile.argb[idx];
@@ -280,12 +284,53 @@ impl WorldMapState {
                             h_cur
                         };
                         let slope = (h_cur - h_prev).clamp(-6, 6) as f32 * 4.5;
-                        let col = crate::ui_theme::color::hex(shade_argb(raw, slope), 255);
-                        ui.fill(rx + gx as f32 * cw, ry + gz as f32 * ch, cw + 0.4, ch + 0.4, col);
+                        let col = shade_argb(raw, slope);
+                        let o = (gy * MAP_TEX + gx) * 4;
+                        self.map_rgba[o] = ((col >> 16) & 0xFF) as u8;
+                        self.map_rgba[o + 1] = ((col >> 8) & 0xFF) as u8;
+                        self.map_rgba[o + 2] = (col & 0xFF) as u8;
+                        self.map_rgba[o + 3] = 255;
                     }
                 }
-            });
+            }
         }
+        self.map_baked = self.map_revision;
+        self.map_baked_iso = iso;
+    }
+
+    /// Draws the GPU-cached 2D / 2.5D hill-shaded map inside `rect` with a single textured quad.
+    pub fn draw_map_surface(
+        &mut self,
+        ui: &mut crate::ui_theme::Ui,
+        rect: [f32; 4],
+        _sample_step: usize,
+        iso_3d: bool,
+    ) {
+        let [rx, ry, rw, rh] = rect;
+        ui.rounded(rx, ry, rw, rh, 8.0, crate::ui_theme::color::hex(0x0B111B, 240));
+        if self.last_snapshot.is_none() {
+            ui.text_centered(
+                crate::ui_theme::Face::Medium,
+                12.0,
+                rx + rw * 0.5,
+                ry + rh * 0.5 - 6.0,
+                crate::ui_theme::color::hex(0x94A3B8, 255),
+                "Exploring terrain...",
+            );
+            return;
+        }
+        self.bake_map_texture(iso_3d);
+        let revision = self.map_revision ^ u32::from(iso_3d);
+        ui.map_texture(
+            "freedom_minimap",
+            MAP_TEX as u32,
+            &self.map_rgba,
+            revision,
+            rx,
+            ry,
+            rw,
+            rh,
+        );
     }
 }
 

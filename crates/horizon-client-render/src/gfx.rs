@@ -2095,10 +2095,9 @@ impl Renderer {
             config.format = surface_format(&caps.formats, config.format);
             // Android: one frame of latency (keep Fifo). Two frames doubles the
             // delay between input and the presented frame on a slow panel.
-            #[cfg(target_os = "android")]
-            {
-                config.desired_maximum_frame_latency = 1;
-            }
+            // One frame of latency on every platform: two frames doubles input
+            // delay and causes visible micro-stutter on slower iGPUs.
+            config.desired_maximum_frame_latency = 1;
             config.view_formats = vec![config.format.remove_srgb_suffix()];
             // Screenshots copy the presented frame back from the swapchain.
             if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -2159,7 +2158,7 @@ impl Renderer {
                 width: size.width.clamp(1, max_side),
                 height: size.height.clamp(1, max_side),
                 present_mode: wgpu::PresentMode::Immediate,
-                desired_maximum_frame_latency: if cfg!(target_os = "android") { 1 } else { 2 },
+                desired_maximum_frame_latency: 1,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 view_formats: vec![format],
                 color_space: wgpu::SurfaceColorSpace::default(),
@@ -4907,7 +4906,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         let desired_latency = if cfg!(target_os = "android") && !(vsync || force_fifo) {
             3
         } else {
-            2
+            1
         };
         if self.config.present_mode != mode
             || self.config.desired_maximum_frame_latency != desired_latency
@@ -9707,9 +9706,10 @@ impl Renderer {
     pub fn wait_in_flight(&mut self) {
         while self.in_flight.len() > 2 {
             let index = self.in_flight.pop_front();
+            // Never block the CPU for long: a slow GPU frame must not freeze input.
             let _ = self.device.poll(wgpu::PollType::Wait {
                 submission_index: index,
-                timeout: Some(std::time::Duration::from_secs(5)),
+                timeout: Some(std::time::Duration::from_millis(2)),
             });
         }
     }

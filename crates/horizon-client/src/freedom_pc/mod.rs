@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.8.1";
-pub const LAUNCHER_VERSION_CODE: u32 = 48;
+pub const LAUNCHER_VERSION: &str = "2.9.0";
+pub const LAUNCHER_VERSION_CODE: u32 = 49;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -45,7 +45,9 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 7] = [
+pub const PC_CHANGELOG: [&str; 8] = [
+    "v2.9.0 — PC mods runtime ON + bundled official mods, dynamic Mods/Packs Manager, real Minecraft item icons in Smart Shop.",
+    "True Vanilla OFF purity, GPU-cached minimap (no per-frame quad flood), scrollable Hub tabs, Graphics & Players tabs.",
     "v2.8.1 — Unified release: fixed mannequin/NPC & remote player skins (HTTPS + WebPKI + pack & relay fallback).",
     "v2.8.0 PC Edition — Live Shaders tab inside Freedom Hub (R-Shift / F8 / F·Hub button)!",
     "Fixed 150->30 FPS stutter: capped desktop GPU queue to 2 frames & Smooth VSync (Fifo) default.",
@@ -76,9 +78,13 @@ pub struct PcConfig {
     pub render_scale: u32,    // 75..=100
     pub max_fps: u32,         // 0 = uncapped, or 60/90/120/144/165/240
     pub render_distance: i32, // 4..=16
+    pub simulation_distance: i32, // 4..=16 (always clamped <= render_distance)
     pub pipeline_cache: bool,
+    pub cave_culling: bool,
     pub entity_culling: bool,
     pub shadow_cache: bool,
+    pub visual_polish: bool,
+    pub nameplate_hud: bool,
     pub show_floating_hub_btn: bool,
     pub perf_profile_version: u8,
     pub show_xyz_hud: bool,
@@ -126,9 +132,13 @@ impl Default for PcConfig {
             render_scale: if low_ram { 75 } else { 90 },
             max_fps: 0,
             render_distance: if low_ram { 6 } else { 8 },
+            simulation_distance: if low_ram { 6 } else { 8 },
             pipeline_cache: true,
+            cave_culling: true,
             entity_culling: true,
             shadow_cache: true,
+            visual_polish: false,
+            nameplate_hud: true,
             show_floating_hub_btn: true,
             perf_profile_version: 3,
             show_xyz_hud: true,
@@ -204,6 +214,14 @@ impl PcConfig {
         self.shader_style = self.shader_style.min(2);
         self.render_scale = self.render_scale.clamp(75, 100);
         self.render_distance = self.render_distance.clamp(4, 16);
+        if self.simulation_distance <= 0 {
+            self.simulation_distance = self.render_distance;
+        }
+        self.simulation_distance = self.simulation_distance.clamp(4, 16).min(self.render_distance);
+        self.max_fps = match self.max_fps {
+            0 | 30 | 60 | 90 | 120 | 144 | 165 | 240 => self.max_fps,
+            other => other.clamp(30, 260),
+        };
         self.fog_density = self.fog_density.clamp(0.4, 2.0);
         self.voice_mic_gain = self.voice_mic_gain.clamp(0.0, 2.0);
         self.voice_noise_gate = self.voice_noise_gate.clamp(0.0, 0.25);
@@ -258,13 +276,22 @@ impl PcConfig {
         settings.horizon.api = self.graphics_api_enum();
         settings.horizon.present_mode = self.present_mode_enum();
         settings.vsync = self.present_mode_enum() == PresentMode::Fifo;
-        settings.horizon.cave_culling = true;
+        settings.horizon.cave_culling = self.cave_culling;
         settings.horizon.entity_culling = self.entity_culling;
         settings.horizon.shadow_cache = self.shadow_cache;
         settings.horizon.resolution_scale = self.render_scale;
         settings.max_fps = if self.max_fps == 0 { 260 } else { self.max_fps.clamp(30, 260) };
         settings.render_distance = self.render_distance.clamp(4, 16);
-        settings.horizon.shader_pack = self.shader_pack.clone();
+        settings.simulation_distance = self.simulation_distance.clamp(4, 16).min(settings.render_distance);
+        settings.horizon.shader_pack = self.shader_pack.trim().to_owned();
+        // True Vanilla OFF: no hidden visual polish when shaders are off.
+        let polish = if settings.horizon.shader_pack.is_empty() || !self.visual_polish {
+            0
+        } else {
+            7
+        };
+        crate::freedom_bridge::set_visual_polish_flags(polish);
+        crate::freedom_bridge::set_nameplate_hud_enabled(self.nameplate_hud);
         settings.mods.enabled = self.enabled_mods.iter().cloned().collect();
         settings.mods.disabled = OFFICIAL_MODS
             .iter()
@@ -303,6 +330,13 @@ impl PcConfig {
         }
         crate::freedom_bridge::set_show_coordinates(self.show_xyz_hud);
         crate::freedom_bridge::queue_fps_overlay(self.show_fps_pill);
+        crate::freedom_bridge::set_nameplate_hud_enabled(self.nameplate_hud);
+        let polish = if self.shader_pack.trim().is_empty() || !self.visual_polish {
+            0
+        } else {
+            7
+        };
+        crate::freedom_bridge::set_visual_polish_flags(polish);
         crate::freedom_bridge::queue_render_scale(self.render_scale as i32);
         crate::freedom_bridge::queue_render_distance(self.render_distance);
         if !self.shader_pack.trim().is_empty() {
@@ -855,8 +889,11 @@ mod tests {
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;
         cfg.shader_tier = 9;
+        cfg.render_distance = 6;
+        cfg.simulation_distance = 12;
         cfg.sanitize();
         assert_eq!(cfg.render_scale, 75);
         assert_eq!(cfg.shader_tier, 2);
+        assert!(cfg.simulation_distance <= cfg.render_distance);
     }
 }

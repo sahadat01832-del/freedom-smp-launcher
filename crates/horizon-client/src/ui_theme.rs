@@ -203,6 +203,8 @@ struct Cache {
     fonts: Fonts,
     entries: HashMap<Key, Cached>,
     images: HashMap<String, Rect>,
+    /// Long-lived GPU-cached textures (the minimap) updated in place when their revision changes.
+    maps: HashMap<String, (Rect, u32)>,
     shelf: (u32, u32, u32),
     image_shelf: (u32, u32, u32),
     pending: Vec<crate::font::Patch>,
@@ -225,6 +227,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
             fonts: Fonts::load(),
             entries: HashMap::with_capacity(512),
             images: HashMap::with_capacity(64),
+            maps: HashMap::with_capacity(4),
             shelf: (0, 0, 0),
             image_shelf: (0, 320, 0),
             pending: Vec::with_capacity(64),
@@ -235,6 +238,7 @@ fn with_cache<R>(atlas: &HudAtlas, f: impl FnOnce(&mut Cache) -> R) -> R {
             cache.atlas = id;
             cache.entries.clear();
             cache.images.clear();
+            cache.maps.clear();
             cache.shelf = (0, 0, 0);
             cache.image_shelf = (0, 320, 0);
             cache.pending.clear();
@@ -798,7 +802,7 @@ impl Cache {
         }
         rect
     }
-    fn image(&mut self, atlas: &HudAtlas, key: &str, w: u32, h: u32, rgba: &[u8]) -> Option<Rect> {
+    fn image(&mut self, atlas: &HudAtlas, key: &str, w: u32, h: u32, rgba: &[u8], rounded: bool) -> Option<Rect> {
         if let Some(&rect) = self.images.get(key) {
             return Some(rect);
         }
@@ -829,6 +833,7 @@ impl Cache {
         // Apply a soft rounded-corner mask to project icons so they sit cleanly in cards.
         let r = (tw.min(th) as f32 * 0.22).max(2.0);
         let (wf, hf) = (tw as f32, th as f32);
+        if rounded {
         for y in 0..th {
             for x in 0..tw {
                 let px = x as f32 + 0.5;
@@ -855,8 +860,33 @@ impl Cache {
                 }
             }
         }
+        }
         let rect = self.upload_image_rgba(atlas, tw, th, masked)?;
         self.images.insert(key.to_owned(), rect);
+        Some(rect)
+    }
+    /// A stable atlas slot whose pixels are replaced in place only when `revision` changes.
+    fn map_texture(&mut self, atlas: &HudAtlas, key: &str, w: u32, h: u32, rgba: &[u8], revision: u32) -> Option<Rect> {
+        if w == 0 || h == 0 || rgba.len() != (w * h * 4) as usize {
+            return None;
+        }
+        if let Some(&(rect, seen)) = self.maps.get(key) {
+            if seen != revision {
+                let ax = (rect.u0 * atlas.width as f32).round() as u32;
+                let ay = (rect.v0 * atlas.height as f32).round() as u32;
+                self.pending.push(crate::font::Patch {
+                    x: ax,
+                    y: ay,
+                    width: rect.w,
+                    height: rect.h,
+                    rgba: rgba.to_vec(),
+                });
+                self.maps.insert(key.to_owned(), (rect, revision));
+            }
+            return Some(rect);
+        }
+        let rect = self.upload_rgba(atlas, w, h, rgba.to_vec())?;
+        self.maps.insert(key.to_owned(), (rect, revision));
         Some(rect)
     }
 }
@@ -1955,8 +1985,67 @@ impl<'a> Ui<'a> {
         dw: f32,
         dh: f32,
     ) -> bool {
+        self.image_with_mask(key, w, h, rgba, x, y, dw, dh, true)
+    }
+
+    /// Draw a pixel-art image without the rounded-corner mask (item and block icons).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pixel_image(
+        &mut self,
+        key: &str,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        x: f32,
+        y: f32,
+        dw: f32,
+        dh: f32,
+    ) -> bool {
+        self.image_with_mask(key, w, h, rgba, x, y, dw, dh, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_with_mask(
+        &mut self,
+        key: &str,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        x: f32,
+        y: f32,
+        dw: f32,
+        dh: f32,
+        rounded: bool,
+    ) -> bool {
         let atlas = self.atlas;
-        let Some(rect) = with_cache(atlas, |c| c.image(atlas, key, w, h, rgba)) else {
+        let Some(rect) = with_cache(atlas, |c| c.image(atlas, key, w, h, rgba, rounded)) else {
+            return false;
+        };
+        let (x0, y0, x1, y1) = (
+            self.px_x(x),
+            self.px_y(y),
+            self.px_x(x + dw),
+            self.px_y(y + dh),
+        );
+        self.emit_clipped_uv(x0, y0, x1, y1, rect.u0, rect.v0, rect.u1, rect.v1, u32::MAX);
+        true
+    }
+
+    /// Draw one GPU-cached RGBA texture (size x size), re-uploading only when `revision` changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_texture(
+        &mut self,
+        key: &str,
+        size: u32,
+        rgba: &[u8],
+        revision: u32,
+        x: f32,
+        y: f32,
+        dw: f32,
+        dh: f32,
+    ) -> bool {
+        let atlas = self.atlas;
+        let Some(rect) = with_cache(atlas, |c| c.map_texture(atlas, key, size, size, rgba, revision)) else {
             return false;
         };
         let (x0, y0, x1, y1) = (
