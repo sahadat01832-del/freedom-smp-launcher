@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.2";
-pub const LAUNCHER_VERSION_CODE: u32 = 55;
+pub const LAUNCHER_VERSION: &str = "3.0.3";
+pub const LAUNCHER_VERSION_CODE: u32 = 56;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -87,7 +87,7 @@ pub struct PcConfig {
     pub bloom: bool,
     pub fog_density: f32,
     pub graphics_api: String, // "auto" | "vulkan" | "dx12" | "opengl"
-    pub present_mode: String, // "fifo" | "mailbox" | "immediate"
+    pub present_mode: String, // "auto" | "fifo" | "mailbox" | "immediate"
     pub render_scale: u32,    // 75..=100
     pub max_fps: u32,         // 0 = uncapped, or 60/90/120/144/165/240
     pub render_distance: i32, // 4..=16
@@ -139,27 +139,28 @@ impl Default for PcConfig {
             skin_id: "freedom_knight.png".to_owned(),
             skin_model: "classic".to_owned(),
             shader_pack: String::new(),
-            // Auto-tune for silky-smooth pacing out of the box (Smooth VSync locked to monitor Hz,
-            // pure Vanilla ON/OFF default, Entity Culling & Shadow Cache ON; shaders opt-in).
+            // Stock upstream Horizon 1:1 defaults: Auto present mode (no forced Fifo 30/15 FPS
+            // cliff on OpenGL), 100% native scale (no forced offscreen world_post FBO penalty),
+            // upstream entity_culling/shadow_cache defaults (false), and opt-in mods/shaders.
             shader_tier: 0,
             shader_style: 0,
             waving_world: false,
             bloom: false,
             fog_density: 1.0,
             graphics_api: "auto".to_owned(),
-            present_mode: "fifo".to_owned(),
-            render_scale: if low_ram { 75 } else { 100 },
+            present_mode: "auto".to_owned(),
+            render_scale: 100,
             max_fps: 0,
             render_distance: if low_ram { 6 } else { 8 },
             simulation_distance: if low_ram { 6 } else { 8 },
             pipeline_cache: true,
             cave_culling: true,
-            entity_culling: true,
-            shadow_cache: true,
+            entity_culling: false,
+            shadow_cache: false,
             visual_polish: false,
             nameplate_hud: true,
             show_floating_hub_btn: true,
-            perf_profile_version: 3,
+            perf_profile_version: 4,
             show_xyz_hud: true,
             show_fps_pill: true,
             show_corner_minimap: !low_ram,
@@ -178,7 +179,7 @@ impl Default for PcConfig {
             voice_range_mode: 1,
             voice_team_mode: 0,
             voice_team_name: String::new(),
-            enabled_mods: vec!["fps-overlay".to_owned(), "zoom".to_owned(), "recipes".to_owned()],
+            enabled_mods: Vec::new(),
             custom_resources_path: String::new(),
             models_quality: 0,
             model_3d: String::new(),
@@ -194,27 +195,31 @@ impl PcConfig {
             .ok()
             .and_then(|t| serde_json::from_str::<PcConfig>(&t).ok())
             .unwrap_or_default();
-        // One-time migration to v2.8 silky-smooth defaults (Fifo VSync matches monitor Hz on
-        // X11/Wayland/Windows without Mailbox beat-frequency judder; Entity & Shadow culling ON).
-        if cfg.perf_profile_version < 3 {
-            cfg.entity_culling = true;
-            cfg.shadow_cache = true;
-            cfg.show_floating_hub_btn = true;
-            if cfg.present_mode == "mailbox" && cfg.max_fps == 0 {
-                cfg.present_mode = "fifo".to_owned();
-            } else if cfg.present_mode == "fifo" && (cfg.max_fps == 120 || cfg.max_fps == 60) {
-                cfg.max_fps = 0;
+        // One-time migration to v3.0.3 stock Horizon 1:1 PC defaults: Auto present mode
+        // (avoids OpenGL Fifo 30/15 FPS cliffs), 100% native scale on all PCs (avoids offscreen
+        // world_post FBO overhead on low-RAM iGPUs), and upstream culling/shadow_cache defaults.
+        if cfg.perf_profile_version < 4 {
+            if cfg.present_mode == "fifo" || (cfg.present_mode == "mailbox" && cfg.max_fps == 0) {
+                cfg.present_mode = "auto".to_owned();
             }
-            if cfg.shader_pack == "freedom_native.hshader"
-                && cfg.shader_tier == 1
-                && cfg.waving_world
-                && cfg.bloom
-            {
-                cfg.shader_tier = 0;
-                cfg.waving_world = false;
-                cfg.bloom = false;
+            if cfg.render_scale == 75 && is_low_ram_pc() {
+                cfg.render_scale = 100;
             }
-            cfg.perf_profile_version = 3;
+            if cfg.perf_profile_version < 3 {
+                cfg.show_floating_hub_btn = true;
+                if cfg.shader_pack == "freedom_native.hshader"
+                    && cfg.shader_tier == 1
+                    && cfg.waving_world
+                    && cfg.bloom
+                {
+                    cfg.shader_tier = 0;
+                    cfg.waving_world = false;
+                    cfg.bloom = false;
+                }
+            }
+            cfg.entity_culling = false;
+            cfg.shadow_cache = false;
+            cfg.perf_profile_version = 4;
         }
         cfg.sanitize();
         cfg
@@ -905,10 +910,15 @@ mod tests {
     #[test]
     fn desktop_config_clamps_bounds() {
         let mut cfg = PcConfig::default();
-        assert_eq!(cfg.shader_pack, "freedom_native.hshader");
+        assert_eq!(cfg.shader_pack, "");
+        assert_eq!(cfg.present_mode, "auto");
+        assert_eq!(cfg.render_scale, 100);
+        assert!(!cfg.entity_culling);
+        assert!(!cfg.shadow_cache);
+        assert!(cfg.enabled_mods.is_empty());
+        assert_eq!(cfg.perf_profile_version, 4);
         assert!(cfg.shader_tier <= 1);
         assert_eq!(cfg.shader_style, 0);
-        assert!((75..=100).contains(&cfg.render_scale));
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;
         cfg.shader_tier = 9;

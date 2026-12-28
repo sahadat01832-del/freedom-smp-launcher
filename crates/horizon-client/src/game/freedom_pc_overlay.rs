@@ -277,6 +277,18 @@ pub(super) struct FreedomPcState {
     synced_models_quality: u8,
     synced_perf_profiler: bool,
     in_singleplayer_session: bool,
+    hud_pill_key: (i32, i32, i32, &'static str, i32, i32, bool),
+    hud_pill_text: String,
+    hud_pill_width: f32,
+    hud_pill_rim: u32,
+    hud_pill_scale_bits: u32,
+    hud_pill_updated_at: Option<Instant>,
+    hud_voice_lbl: &'static str,
+    hud_voice_width: f32,
+    hud_voice_scale_bits: u32,
+    hud_perf_text: String,
+    hud_perf_width: f32,
+    hud_perf_updated_at: Option<Instant>,
 }
 
 impl Default for FreedomPcState {
@@ -361,6 +373,18 @@ impl Default for FreedomPcState {
             synced_models_quality: u8::MAX,
             synced_perf_profiler: false,
             in_singleplayer_session: false,
+            hud_pill_key: (i32::MIN, i32::MIN, i32::MIN, "", -1, -1, false),
+            hud_pill_text: String::new(),
+            hud_pill_width: 0.0,
+            hud_pill_rim: BORDER,
+            hud_pill_scale_bits: 0,
+            hud_pill_updated_at: None,
+            hud_voice_lbl: "",
+            hud_voice_width: 0.0,
+            hud_voice_scale_bits: 0,
+            hud_perf_text: String::new(),
+            hud_perf_width: 0.0,
+            hud_perf_updated_at: None,
         }
     }
 }
@@ -1631,12 +1655,46 @@ impl Game<'_> {
         if self.title.is_some() || self.player.is_none() {
             return;
         }
+        let has_active_toast = if let Some((_, _, until)) = &self.freedom_pc.toast {
+            if Instant::now() < *until {
+                true
+            } else {
+                self.freedom_pc.toast = None;
+                false
+            }
+        } else {
+            false
+        };
+        let draw_top_left = !self.ui.hide_gui && self.freedom_pc.cfg.show_xyz_hud && !self.debug;
+        let draw_corner_map = !self.ui.hide_gui
+            && self.freedom_pc.cfg.show_corner_minimap
+            && !self.freedom_pc.map_open
+            && !self.freedom_pc.hub_open;
+        let draw_hub_btn = !self.ui.hide_gui
+            && self.freedom_pc.cfg.show_floating_hub_btn
+            && !self.freedom_pc.map_open
+            && !self.freedom_pc.hub_open
+            && !self.debug;
+        let draw_any = draw_top_left
+            || draw_corner_map
+            || draw_hub_btn
+            || self.freedom_pc.map_open
+            || self.freedom_pc.hub_open
+            || self.freedom_pc.lock.is_some()
+            || self.freedom_pc.qty_card.is_some()
+            || has_active_toast;
+        if !draw_any {
+            self.freedom_pc.hits.clear();
+            return;
+        }
+
         let cursor = self.cursor;
         let atlas = &self.gui.atlas;
         let fps = self.fps;
         let yaw = self.yaw;
         let pos = self.player.as_ref().map(|p| [p.position.x, p.position.y, p.position.z]).unwrap_or([0.0; 3]);
         let scale = batch.scale;
+        let scale_bits = scale.to_bits();
         let density = (batch.width * scale / 1040.0)
             .min(batch.height * scale / 700.0)
             .clamp(1.0, 4.0);
@@ -1646,73 +1704,122 @@ impl Game<'_> {
 
         // Top-left sleek XYZ + Facing + FPS/frame-time pill + Voice indicator (when F1 HUD visible)
         let now = Instant::now();
-        if let Some(prev) = self.freedom_pc.last_draw_at {
-            let dt_ms = (now - prev).as_secs_f32() * 1000.0;
-            if dt_ms < 500.0 {
-                self.freedom_pc.frame_ms_peak = self.freedom_pc.frame_ms_peak.max(dt_ms);
+        if draw_top_left && self.freedom_pc.cfg.show_fps_pill {
+            if let Some(prev) = self.freedom_pc.last_draw_at {
+                let dt_ms = (now - prev).as_secs_f32() * 1000.0;
+                if dt_ms < 500.0 {
+                    self.freedom_pc.frame_ms_peak = self.freedom_pc.frame_ms_peak.max(dt_ms);
+                }
+            }
+            self.freedom_pc.last_draw_at = Some(now);
+            if now.duration_since(self.freedom_pc.frame_ms_reset_at) >= Duration::from_secs(1) {
+                self.freedom_pc.frame_ms_shown = self.freedom_pc.frame_ms_peak;
+                self.freedom_pc.frame_ms_peak = 0.0;
+                self.freedom_pc.frame_ms_reset_at = now;
             }
         }
-        self.freedom_pc.last_draw_at = Some(now);
-        if self.freedom_pc.frame_ms_reset_at.elapsed() >= Duration::from_secs(1) {
-            self.freedom_pc.frame_ms_shown = self.freedom_pc.frame_ms_peak;
-            self.freedom_pc.frame_ms_peak = 0.0;
-            self.freedom_pc.frame_ms_reset_at = now;
+        if self.freedom_pc.hub_open {
+            self.freedom_pc.view_bobbing_mirror = self.settings.view_bobbing;
         }
-        self.freedom_pc.view_bobbing_mirror = self.settings.view_bobbing;
 
-        if !self.ui.hide_gui && self.freedom_pc.cfg.show_xyz_hud && !self.debug {
+        if draw_top_left {
             let facing = WorldMapState::facing_cardinal(yaw);
             let peak_ms = self.freedom_pc.frame_ms_shown;
-            let txt = if self.freedom_pc.cfg.show_fps_pill {
-                if peak_ms > 0.5 {
-                    format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS • {:.0}ms", pos[0], pos[1], pos[2], fps, peak_ms)
+            let show_fps = self.freedom_pc.cfg.show_fps_pill;
+            let key = (
+                pos[0].floor() as i32,
+                pos[1].floor() as i32,
+                pos[2].floor() as i32,
+                facing,
+                fps.round() as i32,
+                peak_ms.round() as i32,
+                show_fps,
+            );
+            let force_rebuild = scale_bits != self.freedom_pc.hud_pill_scale_bits
+                || show_fps != self.freedom_pc.hud_pill_key.6
+                || self.freedom_pc.hud_pill_updated_at.is_none();
+            let throttled_ok = self
+                .freedom_pc
+                .hud_pill_updated_at
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250));
+            if force_rebuild || (key != self.freedom_pc.hud_pill_key && throttled_ok) {
+                self.freedom_pc.hud_pill_text = if show_fps {
+                    if peak_ms > 0.5 {
+                        format!(
+                            "XYZ {} {} {} ({facing}) • {} FPS • {}ms",
+                            key.0, key.1, key.2, key.4, key.5
+                        )
+                    } else {
+                        format!("XYZ {} {} {} ({facing}) • {} FPS", key.0, key.1, key.2, key.4)
+                    }
                 } else {
-                    format!("XYZ {:.0} {:.0} {:.0} ({facing}) • {:.0} FPS", pos[0], pos[1], pos[2], fps)
-                }
-            } else {
-                format!("XYZ {:.0} {:.0} {:.0} ({facing})", pos[0], pos[1], pos[2])
-            };
-            let fps_rim = if !self.freedom_pc.cfg.show_fps_pill || peak_ms <= 0.5 {
-                BORDER
-            } else if peak_ms <= 18.0 {
-                EMERALD
-            } else if peak_ms <= 33.0 {
-                ACCENT
-            } else {
-                CORAL
-            };
-            let pw = ui.measure(Face::Mono, 10.5, &txt) + 18.0;
+                    format!("XYZ {} {} {} ({facing})", key.0, key.1, key.2)
+                };
+                self.freedom_pc.hud_pill_rim = if !show_fps || peak_ms <= 0.5 {
+                    BORDER
+                } else if peak_ms <= 18.0 {
+                    EMERALD
+                } else if peak_ms <= 33.0 {
+                    ACCENT
+                } else {
+                    CORAL
+                };
+                self.freedom_pc.hud_pill_width =
+                    ui.measure(Face::Mono, 10.5, &self.freedom_pc.hud_pill_text) + 18.0;
+                self.freedom_pc.hud_pill_key = key;
+                self.freedom_pc.hud_pill_scale_bits = scale_bits;
+                self.freedom_pc.hud_pill_updated_at = Some(now);
+            }
+            let pw = self.freedom_pc.hud_pill_width;
             ui.rounded(8.0, 8.0, pw, 22.0, 6.0, color::hex(0x0E131D, 210));
-            ui.border(8.0, 8.0, pw, 22.0, 6.0, fps_rim);
-            ui.text(Face::Mono, 10.5, 17.0, 12.0, TEXT, &txt);
+            ui.border(8.0, 8.0, pw, 22.0, 6.0, self.freedom_pc.hud_pill_rim);
+            ui.text(Face::Mono, 10.5, 17.0, 12.0, TEXT, &self.freedom_pc.hud_pill_text);
 
             let (connected, speaking, muted, open_mic) = self.freedom_pc.voice.hud_flags();
             let v_col = if muted { CORAL } else if speaking { EMERALD } else if connected { SKY } else { TEXT_SEC };
             let v_lbl = if muted { "MUTED (M)" } else if speaking { "SPEAKING" } else if open_mic { "OPEN MIC" } else { "PTT (V)" };
-            let vw = ui.measure(Face::Mono, 9.5, v_lbl) + 22.0;
+            if v_lbl != self.freedom_pc.hud_voice_lbl
+                || scale_bits != self.freedom_pc.hud_voice_scale_bits
+            {
+                self.freedom_pc.hud_voice_lbl = v_lbl;
+                self.freedom_pc.hud_voice_scale_bits = scale_bits;
+                self.freedom_pc.hud_voice_width = ui.measure(Face::Mono, 9.5, v_lbl) + 22.0;
+            }
+            let vw = self.freedom_pc.hud_voice_width;
             ui.rounded(8.0, 34.0, vw, 19.0, 5.0, color::hex(0x0E131D, 200));
             ui.rounded(14.0, 40.5, 6.0, 6.0, 3.0, v_col);
             ui.text(Face::Mono, 9.5, 24.0, 37.5, TEXT_SEC, v_lbl);
 
             if self.freedom_pc.cfg.show_perf_profiler {
-                let p_line = horizon_client::perf_telemetry::overlay_summary();
-                if !p_line.is_empty() {
-                    let mw = (ui.measure(Face::Mono, 9.0, &p_line) + 16.0).min(ui.w - 16.0);
-                    let fit = ui.fit_text(Face::Mono, 9.0, &p_line, mw - 12.0);
+                if self
+                    .freedom_pc
+                    .hud_perf_updated_at
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250))
+                {
+                    let p_line = horizon_client::perf_telemetry::overlay_summary();
+                    if p_line.is_empty() {
+                        self.freedom_pc.hud_perf_text.clear();
+                        self.freedom_pc.hud_perf_width = 0.0;
+                    } else {
+                        let mw = (ui.measure(Face::Mono, 9.0, &p_line) + 16.0).min(ui.w - 16.0);
+                        self.freedom_pc.hud_perf_text =
+                            ui.fit_text(Face::Mono, 9.0, &p_line, mw - 12.0);
+                        self.freedom_pc.hud_perf_width = mw;
+                    }
+                    self.freedom_pc.hud_perf_updated_at = Some(now);
+                }
+                if !self.freedom_pc.hud_perf_text.is_empty() {
+                    let mw = self.freedom_pc.hud_perf_width.min(ui.w - 16.0);
                     ui.rounded(8.0, 57.0, mw, 18.0, 5.0, color::hex(0x05080F, 215));
                     ui.border(8.0, 57.0, mw, 18.0, 5.0, color::hex(0x38BDF8, 120));
-                    ui.text(Face::Mono, 9.0, 14.0, 61.0, SKY, &fit);
+                    ui.text(Face::Mono, 9.0, 14.0, 61.0, SKY, &self.freedom_pc.hud_perf_text);
                 }
             }
         }
 
         // Crisp corner minimap + floating `F · Hub` button (Android floating orb counterpart)
         let mut right_y = 10.0f32;
-        if !self.ui.hide_gui
-            && self.freedom_pc.cfg.show_corner_minimap
-            && !self.freedom_pc.map_open
-            && !self.freedom_pc.hub_open
-        {
+        if draw_corner_map {
             let ms = 96.0f32;
             let mx = ui.w - ms - 10.0;
             let my = right_y;
@@ -1721,12 +1828,7 @@ impl Game<'_> {
             ui.rounded(mx + ms * 0.5 - 2.5, my + ms * 0.5 - 2.5, 5.0, 5.0, 2.5, ACCENT);
             right_y += ms + 8.0;
         }
-        if !self.ui.hide_gui
-            && self.freedom_pc.cfg.show_floating_hub_btn
-            && !self.freedom_pc.map_open
-            && !self.freedom_pc.hub_open
-            && !self.debug
-        {
+        if draw_hub_btn {
             let bw = 96.0f32;
             let bh = 28.0f32;
             let bx = ui.w - bw - 10.0;

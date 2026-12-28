@@ -528,12 +528,14 @@ impl GlbRenderer {
     }
 
     /// Draws all prepared avatars. Call inside the world pass after the entity draw.
-    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+    /// Returns `true` when at least one avatar was drawn (so the caller restores bind group 0).
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> bool {
         if self.draws.is_empty() {
-            return;
+            return false;
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.globals_bind, &[]);
+        let mut drew = false;
         for (slot_index, key) in &self.draws {
             let Some(gpu) = self.models.get(key) else {
                 continue;
@@ -546,7 +548,9 @@ impl GlbRenderer {
             pass.set_vertex_buffer(0, gpu.vertex.slice(..));
             pass.set_index_buffer(gpu.index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..gpu.index_count, 0, 0..1);
+            drew = true;
         }
+        drew
     }
 }
 

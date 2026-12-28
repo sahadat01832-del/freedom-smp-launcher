@@ -18463,7 +18463,7 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.2".to_owned());
+                                            .unwrap_or_else(|_| "3.0.3".to_owned());
                                         #[cfg(not(target_os = "android"))]
                                         let (dev_model, ram_total_mb, rss_mb) = (
                                             horizon_client::freedom_pc::detect_device_model(&gpu),

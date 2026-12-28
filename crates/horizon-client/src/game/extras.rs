@@ -203,10 +203,23 @@ impl Game<'_> {
         let freedom_map = horizon_client::freedom_bridge::is_freedom_minimap_active()
             && self.title.is_none()
             && self.player.is_some();
-        // Explored-chunk recorder: even with the map HUD closed, remember
+        // On PC, only scan/compose minimap tiles while the corner minimap,
+        // fullscreen map, or a minimap mod is actually visible (0.0 ms when closed).
+        #[cfg(not(target_os = "android"))]
+        if mod_map.is_none() && !freedom_map {
+            if self.extras.minimap_dim.is_some()
+                && (self.minimap_wanted().is_none() || self.player.is_none())
+            {
+                self.extras.minimap.clear();
+                self.extras.minimap_dim = None;
+            }
+            return;
+        }
+        // Explored-chunk recorder (Android): even with the map HUD closed, remember
         // every chunk the player explores (a new chunk or a block revision),
         // throttled to a few times a second so idle cost stays near zero.
-        let explore = !freedom_map
+        let explore = cfg!(target_os = "android")
+            && !freedom_map
             && self.title.is_none()
             && self.screen == Screen::Playing
             && self.player.is_some()

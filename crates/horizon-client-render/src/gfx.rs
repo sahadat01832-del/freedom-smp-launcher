@@ -8791,8 +8791,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 pass.set_bind_group(0, &self.group, &[]);
             }
             // Auto-LOD 3D `.glb` avatars: drawn after vanilla opaque entity draws.
-            self.glb.draw(&mut pass);
-            pass.set_bind_group(0, &self.group, &[]);
+            if self.glb.draw(&mut pass) {
+                pass.set_bind_group(0, &self.group, &[]);
+            }
             // BoatRenderer's water patch (RenderTypes.waterMask): depth only,
             // before translucent terrain, so no water shows inside the boat.
             if water_mask_quads > 0 && !oit_on {
