@@ -557,7 +557,40 @@ fn draw_graphics_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
     }
     let diag_y = y + 108.0;
     draw_btn(ui, st, [cx, diag_y, 170.0, 26.0], "Send Logs & FPS", BG_CARD, SKY, HitAct::SendLogsAndFps);
-    let qy = diag_y + 34.0;
+    let fb_y = diag_y + 34.0;
+    ui.text(Face::Medium, 10.0, cx, fb_y + 4.0, TEXT, "Report:");
+    let fb_cats = ["FPS / Lag", "Crash", "Voice", "Graphics", "Other"];
+    for (i, lbl) in fb_cats.iter().enumerate() {
+        let sel = st.feedback_cat == i as u8;
+        draw_btn(
+            ui,
+            st,
+            [cx + 56.0 + i as f32 * 82.0, fb_y, 76.0, 22.0],
+            lbl,
+            if sel { ACCENT } else { BG_CARD },
+            if sel { ON_ACCENT } else { TEXT_SEC },
+            HitAct::SetFeedbackCat(i as u8),
+        );
+    }
+    let fb_comment = st.feedback_comment.clone();
+    draw_input(
+        ui,
+        st,
+        [cx, fb_y + 28.0, (cw - 118.0).max(160.0), 26.0],
+        &fb_comment,
+        "Describe problem / feedback (max 500 chars)...",
+        InputBox::FeedbackComment,
+    );
+    draw_btn(
+        ui,
+        st,
+        [cx + (cw - 110.0).max(168.0), fb_y + 28.0, 110.0, 26.0],
+        "Send Report",
+        EMERALD,
+        ON_ACCENT,
+        HitAct::SendFeedback,
+    );
+    let qy = fb_y + 64.0;
     ui.text(Face::Medium, 10.0, cx, qy + 6.0, TEXT, "3D Models Quality:");
     let q_labels = ["Auto", "Low", "Med", "High", "Off"];
     for (i, lbl) in q_labels.iter().enumerate() {

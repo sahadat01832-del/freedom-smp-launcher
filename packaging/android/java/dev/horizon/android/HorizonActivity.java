@@ -348,6 +348,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_APP_VERSION_CODE", String.valueOf(BuildConfig.VERSION_CODE), true);
             android.system.Os.setenv("FREEDOM_DEVICE_MODEL", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL, true);
             android.system.Os.setenv("FREEDOM_TOTAL_RAM_MB", String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(this)), true);
+            try {
+                android.system.Os.setenv("FREEDOM_DEVICE_SPECS_JSON",
+                        org.freedomsmp.client.FreedomGraphicsProbe.buildDeviceSpecsJson(this).toString(), true);
+            } catch (Throwable ignored) {}
             android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
@@ -1784,8 +1788,30 @@ public final class HorizonActivity extends android.app.NativeActivity {
                         if (json != null && !json.trim().isEmpty()) {
                             sLatestPerfJson = json.trim();
                             org.json.JSONObject obj = new org.json.JSONObject(sLatestPerfJson);
+                            if (!obj.has("specs") || obj.optJSONObject("specs") == null || obj.optJSONObject("specs").length() == 0) {
+                                obj.put("specs", org.freedomsmp.client.FreedomGraphicsProbe.buildDeviceSpecsJson(appCtx));
+                            }
                             org.freedomsmp.client.FreedomSecurityManager.apiPost(
                                     appCtx, "/api/security/perf-live", obj, 3000);
+                        } else if (sLatestPerfJson.isEmpty()) {
+                            org.json.JSONObject hb = new org.json.JSONObject();
+                            String uname = appCtx.getSharedPreferences("freedom_account_prefs", android.content.Context.MODE_PRIVATE)
+                                    .getString("offline_username", "Android");
+                            org.json.JSONObject specs = org.freedomsmp.client.FreedomGraphicsProbe.buildDeviceSpecsJson(appCtx);
+                            hb.put("username", (uname == null || uname.trim().isEmpty()) ? "Android" : uname.trim());
+                            hb.put("platform", "android");
+                            hb.put("state", "LAUNCHER");
+                            hb.put("server", "Pre-Game Launcher");
+                            hb.put("device_model", (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).trim());
+                            hb.put("app_version", BuildConfig.VERSION_NAME);
+                            hb.put("gpu", specs.optString("gpu", ""));
+                            hb.put("backend", specs.optString("backend", "auto"));
+                            hb.put("fps", 0.0);
+                            hb.put("ram_total_mb", org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(appCtx));
+                            hb.put("active_shader", specs.optString("active_shader", ""));
+                            hb.put("specs", specs);
+                            org.freedomsmp.client.FreedomSecurityManager.apiPost(
+                                    appCtx, "/api/security/perf-live", hb, 3000);
                         }
                     } catch (Throwable ignored) {}
                 }

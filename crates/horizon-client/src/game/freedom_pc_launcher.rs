@@ -113,6 +113,7 @@ enum EditField {
     None,
     Username,
     ResourcesPath,
+    FeedbackComment,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +175,8 @@ enum ClickAct {
     OpenUrl(String),
     CopyText(String, String),
     ToggleFullscreen,
+    SetFeedbackCat(u8),
+    SendFeedback,
 }
 
 enum InstallEvent {
@@ -323,6 +326,9 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         dirty: true,
         ctrl_held: false,
         page_changed_at: Instant::now(),
+        feedback_cat: 0,
+        feedback_comment: String::new(),
+        last_perf_hb: Instant::now() - Duration::from_secs(10),
         error: None,
     };
 
@@ -525,6 +531,9 @@ struct PcLauncherApp {
     dirty: bool,
     ctrl_held: bool,
     page_changed_at: Instant,
+    feedback_cat: u8,
+    feedback_comment: String,
+    last_perf_hb: Instant,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -1914,6 +1923,37 @@ impl PcLauncherApp {
             Some(Icon::Copy),
             ClickAct::CopyText(FREEDOM_BRIDGE_URL.to_owned(), "FreedomBridge link copied!".to_owned()),
         );
+
+        // Report a Problem / User Feedback card (sends comment + full specs + live perf + latest.log)
+        let r3 = r2 + 124.0;
+        ui.rounded(x, r3, w, 178.0, 12.0, BG_CARD);
+        ui.border(x, r3, w, 178.0, 12.0, BORDER_SUBTLE);
+        ui.text(Face::SemiBold, 14.0, x + 18.0, r3 + 14.0, TEXT, "Report a Problem / Feedback");
+        ui.text(Face::Regular, 10.5, x + 18.0, r3 + 36.0, TEXT_SEC, "Attaches your PC specs (CPU/GPU/RAM), settings & latest.log tail automatically.");
+        let cats = ["FPS / Lag", "Crash", "Voice", "Graphics", "Other"];
+        let mut cx_cat = x + 18.0;
+        for (i, lbl) in cats.iter().enumerate() {
+            let cw = 96.0f32;
+            let sel = self.feedback_cat == i as u8;
+            self.btn(ui, cx_cat, r3 + 60.0, cw, 26.0, lbl, sel, None, ClickAct::SetFeedbackCat(i as u8));
+            cx_cat += cw + 8.0;
+        }
+        let fbox = [x + 18.0, r3 + 96.0, w - 36.0, 32.0];
+        let f_active = self.focus == EditField::FeedbackComment;
+        ui.rounded(fbox[0], fbox[1], fbox[2], fbox[3], 7.0, BG_INPUT);
+        ui.border(fbox[0], fbox[1], fbox[2], fbox[3], 7.0, if f_active { ACCENT_BORDER } else { BORDER_SUBTLE });
+        let f_txt = if self.feedback_comment.is_empty() && !f_active {
+            "Describe lag, bug, crash, or feedback (max 500 chars)...".to_owned()
+        } else if f_active {
+            format!("{}|", self.feedback_comment)
+        } else {
+            self.feedback_comment.clone()
+        };
+        let f_col = if self.feedback_comment.is_empty() && !f_active { TEXT_MUTED } else { TEXT };
+        let f_fit = ui.fit_text(Face::Regular, 11.0, &f_txt, fbox[2] - 20.0);
+        ui.text(Face::Regular, 11.0, fbox[0] + 10.0, fbox[1] + 9.0, f_col, &f_fit);
+        self.hits.push((fbox, ClickAct::FocusField(EditField::FeedbackComment)));
+        self.btn(ui, x + 18.0, r3 + 136.0, 150.0, 30.0, "Send Report", true, None, ClickAct::SendFeedback);
     }
 
     fn apply_action(&mut self, act: ClickAct, event_loop: &ActiveEventLoop) {
@@ -2258,6 +2298,40 @@ impl PcLauncherApp {
                 }
             }
             ClickAct::ToggleFullscreen => self.toggle_fullscreen(),
+            ClickAct::SetFeedbackCat(i) => {
+                self.feedback_cat = i.min(4);
+                self.dirty = true;
+            }
+            ClickAct::SendFeedback => {
+                let comment = self.feedback_comment.trim().to_owned();
+                if comment.is_empty() {
+                    self.show_toast("Please write a short comment first.", CORAL);
+                    return;
+                }
+                let cats = ["FPS / Lag", "Crash", "Voice", "Graphics", "Other"];
+                let cat = cats.get(self.feedback_cat as usize).copied().unwrap_or("Other").to_owned();
+                let home = self.home.clone();
+                let host = self.cfg.security_udp_host.clone();
+                let port = self.cfg.security_udp_port;
+                let user = self.cfg.username.clone();
+                let gpu = self.renderer.as_ref().map_or_else(String::new, |r| r.info.name.clone());
+                let backend = self.renderer.as_ref().map_or_else(String::new, |r| format!("{:?}", r.info.backend));
+                let shader = self.cfg.shader_pack.clone();
+                let rd = self.cfg.render_distance;
+                let scale = self.cfg.render_scale;
+                let pm = self.cfg.present_mode.clone();
+                self.feedback_comment.clear();
+                self.focus = EditField::None;
+                self.show_toast("Sending feedback & specs...", EMERALD);
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-feedback".into())
+                    .spawn(move || {
+                        let _ = net_api::send_user_feedback(
+                            &home, &host, port, &user, &gpu, &backend, &shader,
+                            rd, scale, &pm, &cat, &comment, "",
+                        );
+                    });
+            }
         }
     }
 
@@ -2496,6 +2570,7 @@ impl ApplicationHandler for PcLauncherApp {
                     let max_len = match self.focus {
                         EditField::Username => 16,
                         EditField::ResourcesPath => 260,
+                        EditField::FeedbackComment => 500,
                         EditField::None => unreachable!(),
                     };
                     let is_paste =
@@ -2503,12 +2578,15 @@ impl ApplicationHandler for PcLauncherApp {
                     let target = match self.focus {
                         EditField::Username => &mut self.cfg.username,
                         EditField::ResourcesPath => &mut self.cfg.custom_resources_path,
+                        EditField::FeedbackComment => &mut self.feedback_comment,
                         EditField::None => unreachable!(),
                     };
                     if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
                         target.pop();
                     } else if event.physical_key == PhysicalKey::Code(KeyCode::Enter) {
-                        self.cfg.save(&self.home);
+                        if self.focus != EditField::FeedbackComment {
+                            self.cfg.save(&self.home);
+                        }
                         if self.focus == EditField::ResourcesPath {
                             let raw = self.cfg.custom_resources_path.trim().trim_matches('"').to_owned();
                             let found = freedom_pc::resolve_resources_dir(Path::new(&raw), &raw);
@@ -2602,6 +2680,29 @@ impl ApplicationHandler for PcLauncherApp {
             );
             event_loop.exit();
             return;
+        }
+        if !self.smoke_test && self.last_perf_hb.elapsed() >= Duration::from_secs(5) {
+            self.last_perf_hb = Instant::now();
+            let host = self.cfg.security_udp_host.clone();
+            let port = self.cfg.security_udp_port;
+            if !host.trim().is_empty() && port > 0 {
+                let user = self.cfg.username.clone();
+                let gpu = self.renderer.as_ref().map_or_else(String::new, |r| r.info.name.clone());
+                let backend = self.renderer.as_ref().map_or_else(String::new, |r| format!("{:?}", r.info.backend));
+                let fps = self.fps;
+                let rd = self.cfg.render_distance;
+                let scale = self.cfg.render_scale;
+                let pm = self.cfg.present_mode.clone();
+                let shader = self.cfg.shader_pack.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-hb".into())
+                    .spawn(move || {
+                        let _ = net_api::send_launcher_perf_heartbeat(
+                            &host, port, &user, "LAUNCHER", "Pre-Game Launcher",
+                            &gpu, &backend, fps, rd, scale, &pm, &shader,
+                        );
+                    });
+            }
         }
         // Only redraw when state changed (or installing / smoke test) — zero idle burn on 4 GB PCs!
         if (self.dirty || self.smoke_test)

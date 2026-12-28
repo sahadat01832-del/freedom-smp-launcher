@@ -18443,13 +18443,19 @@ impl Game<'_> {
                                 ms(render),
                             ];
                             self.frame_stats.record_phases(phases);
-                            if self.screen == Screen::Playing {
+                            if self.title.is_some() || self.player.is_some() {
                                 let frame_ms = ms(elapsed);
                                 let cpu_ms = ms(cpu);
                                 let gpu_wait_ms = ms(r.last_wait).min(frame_ms);
                                 let mobs_n = self.mobs.len();
                                 let rd = self.settings.render_distance;
                                 let shader_ref = self.settings.horizon.shader_pack.as_str();
+                                let is_title = self.title.is_some();
+                                let is_local = self.integrated.is_some();
+                                let remote_addr_opt = self
+                                    .remote
+                                    .as_ref()
+                                    .map(|rem| rem.session.address.as_str());
                                 let renderer_ref = &*r;
                                 horizon_client::perf_telemetry::record_frame(
                                     frame_ms,
@@ -18463,15 +18469,50 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.3".to_owned());
+                                            .unwrap_or_else(|_| "3.0.4".to_owned());
+                                        let state_lbl = if is_title {
+                                            "TITLE_MENU".to_owned()
+                                        } else {
+                                            "IN_GAME".to_owned()
+                                        };
+                                        let server_lbl = if is_title {
+                                            "Title Screen".to_owned()
+                                        } else if let Some(addr) = remote_addr_opt
+                                            && !is_local
+                                            && !addr.is_empty()
+                                            && addr != "local"
+                                        {
+                                            addr.to_owned()
+                                        } else {
+                                            "Singleplayer".to_owned()
+                                        };
                                         #[cfg(not(target_os = "android"))]
-                                        let (dev_model, ram_total_mb, rss_mb) = (
-                                            horizon_client::freedom_pc::detect_device_model(&gpu),
-                                            horizon_client::freedom_pc::system_total_ram_mb(),
-                                            horizon_client::freedom_pc::current_ram_mb(),
-                                        );
+                                        let (dev_model, ram_total_mb, rss_mb, specs_json) = {
+                                            let res_str = format!(
+                                                "{}x{}",
+                                                renderer_ref.config.width,
+                                                renderer_ref.config.height
+                                            );
+                                            let sp = horizon_client::freedom_pc::build_device_specs_json(
+                                                &gpu,
+                                                backend,
+                                                &renderer_ref.info.driver,
+                                                &res_str,
+                                                rd,
+                                                scale_pct,
+                                                pm,
+                                                shader_ref,
+                                            )
+                                            .to_string();
+                                            (
+                                                horizon_client::freedom_pc::detect_device_model(&gpu),
+                                                horizon_client::freedom_pc::system_total_ram_mb(),
+                                                horizon_client::freedom_pc::current_ram_mb(),
+                                                sp,
+                                            )
+                                        };
                                         #[cfg(target_os = "android")]
-                                        let (dev_model, ram_total_mb, rss_mb) = (
+                                        let (dev_model, ram_total_mb, rss_mb, specs_json) = (
                                             std::env::var("FREEDOM_DEVICE_MODEL")
                                                 .unwrap_or_else(|_| "Android".to_owned()),
                                             std::env::var("FREEDOM_TOTAL_RAM_MB")
@@ -18479,6 +18520,8 @@ impl Game<'_> {
                                                 .and_then(|s| s.parse::<u64>().ok())
                                                 .unwrap_or(0),
                                             0u64,
+                                            std::env::var("FREEDOM_DEVICE_SPECS_JSON")
+                                                .unwrap_or_default(),
                                         );
                                         horizon_client::perf_telemetry::PerfContext {
                                             username: horizon_client::freedom_bridge::current_username(),
@@ -18499,6 +18542,9 @@ impl Game<'_> {
                                             ram_total_mb,
                                             rss_mb,
                                             thermal_status: horizon_client::freedom_bridge::thermal_status(),
+                                            state: state_lbl,
+                                            server: server_lbl,
+                                            specs_json,
                                         }
                                     },
                                 );

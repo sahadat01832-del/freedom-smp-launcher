@@ -1156,6 +1156,16 @@ pub fn send_security_checkin(
         .ok()
         .and_then(|p| std::fs::metadata(&p).ok().map(|m| format!("size:{}", m.len())))
         .unwrap_or_default();
+    let specs = super::build_device_specs_json(
+        gpu_name,
+        backend,
+        "",
+        "",
+        0,
+        100,
+        "",
+        "",
+    );
     let payload = json!({
         "username": username.trim(),
         "device_hash": pc_device_hash(username),
@@ -1170,6 +1180,7 @@ pub fn send_security_checkin(
         "so_sha256": exe_sha,
         "current_server": current_server,
         "tamper_flags": [],
+        "specs": specs,
     });
     udp_send_simple_op(udp_host, udp_port, OP_CHECKIN, &payload, Duration::from_secs(3)).is_some()
 }
@@ -1362,6 +1373,16 @@ pub fn scan_and_flush_crash_reports(
                         "graphics_tier": gfx_tier,
                         "crash_type": "PC_CRASH",
                         "summary": summary,
+                        "specs": super::build_device_specs_json(
+                            gpu_name,
+                            if cfg!(windows) { "windows" } else { "linux" },
+                            "",
+                            "",
+                            0,
+                            100,
+                            "",
+                            active_shader,
+                        ),
                         "log": combined_log,
                     }),
                 );
@@ -1474,6 +1495,16 @@ pub fn send_manual_diagnostics(
         "graphics_tier": if cfg!(windows) { "windows" } else { "linux" },
         "crash_type": "MANUAL_DIAG",
         "summary": "Manual FPS & Logs upload",
+        "specs": super::build_device_specs_json(
+            gpu_name,
+            if cfg!(windows) { "windows" } else { "linux" },
+            "",
+            "",
+            0,
+            100,
+            "",
+            active_shader,
+        ),
         "log": log_body,
     });
     udp_api_proxy(
@@ -1486,6 +1517,190 @@ pub fn send_manual_diagnostics(
         Duration::from_secs(6),
     )
     .is_some_and(|(s, body)| (200..300).contains(&s) && (body.contains("\"ok\":true") || body.contains("\"ok\": true")))
+}
+
+/// Sends a user-submitted problem report / comment with full cached specs, live perf snapshot,
+/// and `logs/latest.log` tail over signed UDP `OP_API_PROXY`.
+#[allow(clippy::too_many_arguments)]
+pub fn send_user_feedback(
+    home: &std::path::Path,
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    backend: &str,
+    active_shader: &str,
+    render_distance: i32,
+    render_scale: u32,
+    present_mode: &str,
+    category: &str,
+    comment: &str,
+    perf_json: &str,
+) -> bool {
+    if udp_host.trim().is_empty() || udp_port == 0 {
+        return false;
+    }
+    let clean_comment: String = comment.trim().chars().take(500).collect();
+    if clean_comment.is_empty() {
+        return false;
+    }
+    let clean_cat = match category.trim() {
+        "FPS / Lag" | "Crash" | "Voice" | "Graphics" | "Other" => category.trim(),
+        _ => "Other",
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tail = read_latest_log_tail(home, 6_000);
+    let mut log_body = String::new();
+    if !perf_json.trim().is_empty() {
+        log_body.push_str("=== PERF SNAPSHOT ===\n");
+        log_body.push_str(perf_json);
+        log_body.push_str("\n\n");
+    }
+    if !tail.is_empty() {
+        log_body.push_str("=== LATEST.LOG TAIL ===\n");
+        log_body.push_str(&tail);
+    }
+    let uname = if username.trim().is_empty() {
+        "Unknown"
+    } else {
+        username.trim()
+    };
+    let summary: String = format!("[{clean_cat}] {clean_comment}").chars().take(280).collect();
+    let specs = super::build_device_specs_json(
+        gpu_name,
+        backend,
+        "",
+        "",
+        render_distance,
+        render_scale,
+        present_mode,
+        active_shader,
+    );
+    let report = json!({
+        "report_id": format!("fb_{ts}_{uname}"),
+        "timestamp": ts,
+        "username": uname,
+        "device_hash": pc_device_hash(uname),
+        "device_model": super::detect_device_model(gpu_name),
+        "android_version": super::detect_os_version(),
+        "api_level": 0,
+        "app_version": LAUNCHER_VERSION,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "total_ram_mb": super::system_total_ram_mb(),
+        "rss_mb": super::current_ram_mb(),
+        "active_shader": active_shader,
+        "graphics_tier": if cfg!(windows) { "windows" } else { "linux" },
+        "crash_type": "USER_FEEDBACK",
+        "issue_category": clean_cat,
+        "user_comment": clean_comment,
+        "summary": summary,
+        "specs": specs,
+        "log": log_body,
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/security/crash-report",
+        "",
+        &report.to_string(),
+        Duration::from_secs(6),
+    )
+    .is_some_and(|(s, body)| (200..300).contains(&s) && (body.contains("\"ok\":true") || body.contains("\"ok\": true")))
+}
+
+/// Sends a lightweight pre-game Launcher heartbeat to `/api/security/perf-live` so `/perf`
+/// shows who currently has the Freedom SMP Launcher open even before entering a world.
+#[allow(clippy::too_many_arguments)]
+pub fn send_launcher_perf_heartbeat(
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    state: &str,
+    server: &str,
+    gpu_name: &str,
+    backend: &str,
+    fps: f32,
+    render_distance: i32,
+    render_scale: u32,
+    present_mode: &str,
+    shader: &str,
+) -> bool {
+    if udp_host.trim().is_empty() || udp_port == 0 {
+        return false;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let uname = if username.trim().is_empty() {
+        "Guest"
+    } else {
+        username.trim()
+    };
+    let platform = if cfg!(windows) { "windows" } else { "linux" };
+    let fps_clean = if fps.is_finite() {
+        ((fps.clamp(0.0, 999.0)) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let specs = super::build_device_specs_json(
+        gpu_name,
+        backend,
+        "",
+        "",
+        render_distance,
+        render_scale,
+        present_mode,
+        shader,
+    );
+    let payload = json!({
+        "ts": ts,
+        "username": uname,
+        "platform": platform,
+        "state": state,
+        "server": server,
+        "device_model": super::detect_device_model(gpu_name),
+        "app_version": LAUNCHER_VERSION,
+        "gpu": gpu_name.trim(),
+        "backend": backend.trim(),
+        "fps": fps_clean,
+        "p1_low_fps": fps_clean,
+        "avg_frame_ms": if fps_clean > 0.5 { ((1000.0 / fps_clean) * 10.0).round() / 10.0 } else { 0.0 },
+        "peak_frame_ms": 0.0,
+        "stutters_50ms": 0,
+        "cpu_ms": 0.0,
+        "gpu_wait_ms": 0.0,
+        "top_stages": [],
+        "draw_calls": 0,
+        "drawn_sections": 0,
+        "terrain_pass_draws": [0, 0, 0],
+        "entity_count": 0,
+        "render_distance": render_distance,
+        "resolution_scale": render_scale,
+        "preset": "Launcher",
+        "shader": shader,
+        "present_mode": present_mode,
+        "ram_total_mb": super::system_total_ram_mb(),
+        "rss_mb": super::current_ram_mb(),
+        "thermal_status": 0,
+        "bottleneck": "SMOOTH",
+        "recommendation": "Pre-game launcher active.",
+        "specs": specs,
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/security/perf-live",
+        "",
+        &payload.to_string(),
+        Duration::from_secs(3),
+    )
+    .is_some()
 }
 
 #[cfg(test)]

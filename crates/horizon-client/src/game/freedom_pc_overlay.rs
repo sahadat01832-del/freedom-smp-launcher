@@ -114,6 +114,7 @@ enum InputBox {
     AdminShopCat,
     AdminShopBuy,
     AdminShopSell,
+    FeedbackComment,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +218,8 @@ enum HitAct {
     ToggleFpsPill,
     TogglePerfProfiler,
     SendLogsAndFps,
+    SetFeedbackCat(u8),
+    SendFeedback,
 }
 
 pub(super) struct FreedomPcState {
@@ -289,6 +292,8 @@ pub(super) struct FreedomPcState {
     hud_perf_text: String,
     hud_perf_width: f32,
     hud_perf_updated_at: Option<Instant>,
+    feedback_cat: u8,
+    feedback_comment: String,
 }
 
 impl Default for FreedomPcState {
@@ -385,6 +390,8 @@ impl Default for FreedomPcState {
             hud_perf_text: String::new(),
             hud_perf_width: 0.0,
             hud_perf_updated_at: None,
+            feedback_cat: 0,
+            feedback_comment: String::new(),
         }
     }
 }
@@ -838,13 +845,18 @@ impl Game<'_> {
                 return true;
             }
             if let Some(target) = active_input_mut(&mut self.freedom_pc) {
+                let max_len = if self.freedom_pc.focus == InputBox::FeedbackComment {
+                    500
+                } else {
+                    48
+                };
                 if key == KeyCode::Backspace {
                     target.pop();
                 } else if key == KeyCode::Enter {
                     self.freedom_pc.focus = InputBox::None;
                 } else if let Key::Character(ch) = logical {
                     for c in ch.chars().filter(|c| !c.is_control()) {
-                        if target.len() < 48 {
+                        if target.len() < max_len {
                             target.push(c);
                         }
                     }
@@ -1634,6 +1646,43 @@ impl Game<'_> {
                         let _ = net_api::send_manual_diagnostics(&home, &host, port, &user, &gpu, &shader, &perf_json);
                     });
             }
+            HitAct::SetFeedbackCat(i) => {
+                self.freedom_pc.feedback_cat = i.min(4);
+            }
+            HitAct::SendFeedback => {
+                let comment = self.freedom_pc.feedback_comment.trim().to_owned();
+                if comment.is_empty() {
+                    self.freedom_pc.show_toast("Please enter a short comment first.", CORAL);
+                    return;
+                }
+                let cats = ["FPS / Lag", "Crash", "Voice", "Graphics", "Other"];
+                let cat = cats.get(self.freedom_pc.feedback_cat as usize).copied().unwrap_or("Other").to_owned();
+                let home = self.freedom_pc.home.clone();
+                let host = self.freedom_pc.cfg.security_udp_host.clone();
+                let port = self.freedom_pc.cfg.security_udp_port;
+                let user = self.options.player_name();
+                let gpu = self.freedom_pc.active_gpu_name.clone();
+                let backend = self
+                    .renderer
+                    .as_ref()
+                    .map_or_else(|| "auto".to_owned(), |r| format!("{:?}", r.info.backend));
+                let shader = self.freedom_pc.cfg.shader_pack.clone();
+                let rd = self.settings.render_distance;
+                let scale = self.settings.horizon.resolution_scale;
+                let pm = self.freedom_pc.cfg.present_mode.clone();
+                let perf_json = horizon_client::perf_telemetry::latest_snapshot_json();
+                self.freedom_pc.feedback_comment.clear();
+                self.freedom_pc.focus = InputBox::None;
+                self.freedom_pc.show_toast("Sending problem report...", EMERALD);
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-feedback".into())
+                    .spawn(move || {
+                        let _ = net_api::send_user_feedback(
+                            &home, &host, port, &user, &gpu, &backend, &shader,
+                            rd, scale, &pm, &cat, &comment, &perf_json,
+                        );
+                    });
+            }
         }
     }
 
@@ -1906,6 +1955,7 @@ fn active_input_mut(st: &mut FreedomPcState) -> Option<&mut String> {
         InputBox::AdminShopCat => Some(&mut st.admin_shop_cat),
         InputBox::AdminShopBuy => Some(&mut st.admin_shop_buy),
         InputBox::AdminShopSell => Some(&mut st.admin_shop_sell),
+        InputBox::FeedbackComment => Some(&mut st.feedback_comment),
     }
 }
 

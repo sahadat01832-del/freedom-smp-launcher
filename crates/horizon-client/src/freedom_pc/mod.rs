@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.3";
-pub const LAUNCHER_VERSION_CODE: u32 = 56;
+pub const LAUNCHER_VERSION: &str = "3.0.4";
+pub const LAUNCHER_VERSION_CODE: u32 = 57;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -845,27 +845,105 @@ pub fn current_ram_mb() -> u64 {
         .unwrap_or(0)
 }
 
-/// Total installed physical RAM in MiB (`0` if unavailable).
+/// Total installed physical RAM in MiB (`0` if unavailable), cached once via `OnceLock`.
 pub fn system_total_ram_mb() -> u64 {
-    #[cfg(windows)]
-    {
-        if let Some([_, _, total]) = horizon_threads::process_memory::usage() {
-            return total / (1024 * 1024);
+    static TOTAL_RAM_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOTAL_RAM_MB.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            if let Some([_, _, total]) = horizon_threads::process_memory::usage() {
+                return total / (1024 * 1024);
+            }
         }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:")
-                    && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
-                {
-                    return kb / 1024;
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("MemTotal:")
+                        && let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                    {
+                        return kb / 1024;
+                    }
                 }
             }
         }
-    }
-    0
+        0
+    })
+}
+
+/// CPU model name cached once via `OnceLock` (zero runtime overhead).
+pub fn detect_cpu_model() -> &'static str {
+    static CPU_MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CPU_MODEL
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
+                    for line in text.lines() {
+                        if let Some(rest) = line.strip_prefix("model name")
+                            && let Some((_, val)) = rest.split_once(':')
+                        {
+                            let v = val.trim();
+                            if !v.is_empty() {
+                                return v.chars().take(96).collect();
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(v) = std::env::var("PROCESSOR_IDENTIFIER") {
+                    let t = v.trim();
+                    if !t.is_empty() {
+                        return t.chars().take(96).collect();
+                    }
+                }
+            }
+            "Unknown CPU".to_owned()
+        })
+        .as_str()
+}
+
+/// Logical CPU core count cached once via `OnceLock`.
+pub fn detect_cpu_cores() -> u32 {
+    static CPU_CORES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CPU_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+    })
+}
+
+/// Builds a compact hardware/config specs JSON object for checkin, perf-live, crashes, and feedback.
+#[allow(clippy::too_many_arguments)]
+pub fn build_device_specs_json(
+    gpu_name: &str,
+    backend: &str,
+    driver: &str,
+    resolution: &str,
+    render_distance: i32,
+    render_scale: u32,
+    present_mode: &str,
+    shader: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "os": detect_os_version(),
+        "device": detect_device_model(gpu_name),
+        "cpu": detect_cpu_model(),
+        "cores": detect_cpu_cores(),
+        "gpu": gpu_name.trim(),
+        "driver": driver.trim(),
+        "backend": backend.trim(),
+        "ram_total_mb": system_total_ram_mb(),
+        "rss_mb": current_ram_mb(),
+        "resolution": resolution,
+        "render_distance": render_distance,
+        "render_scale": render_scale,
+        "present_mode": present_mode,
+        "shader": shader,
+        "app_version": LAUNCHER_VERSION,
+    })
 }
 
 /// True when running on a low-memory PC (<= 5 GB total RAM, e.g., 4 GB Windows laptops).

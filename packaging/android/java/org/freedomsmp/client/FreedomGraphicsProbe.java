@@ -834,6 +834,34 @@ public final class FreedomGraphicsProbe {
         return lowRamFlag || (ramMb > 0 && ramMb <= 6500L) || isLowTierGpu(renderer, vendor);
     }
 
+    public static org.json.JSONObject buildDeviceSpecsJson(Context ctx) {
+        org.json.JSONObject o = new org.json.JSONObject();
+        try {
+            SharedPreferences sp = prefs(ctx);
+            String soc = "";
+            if (Build.VERSION.SDK_INT >= 31) {
+                try { soc = Build.SOC_MODEL != null ? Build.SOC_MODEL : ""; } catch (Throwable ignored) {}
+            }
+            if (soc.isEmpty()) soc = Build.HARDWARE != null ? Build.HARDWARE : Build.BOARD;
+            o.put("os", "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")");
+            o.put("device", (Build.MANUFACTURER + " " + Build.MODEL).trim());
+            o.put("cpu", soc != null ? soc.trim() : "Unknown");
+            o.put("cores", Runtime.getRuntime().availableProcessors());
+            o.put("gpu", sp.getString(KEY_LAST_GPU, ""));
+            o.put("vendor", sp.getString(KEY_LAST_VENDOR, ""));
+            o.put("backend", sp.getString(KEY_BACKEND_OVERRIDE, "auto"));
+            o.put("vulkan_ver", sp.getInt(KEY_LAST_VULKAN_VER, 0));
+            o.put("ram_total_mb", getTotalRamMb(ctx));
+            o.put("max_hz", getMaxRefreshHz(ctx));
+            o.put("preset", getSavedPreset(ctx, PRESET_STANDARD));
+            o.put("render_distance", getRenderDistancePref(ctx));
+            o.put("render_scale", getRenderScalePref(ctx));
+            o.put("active_shader", getActiveShader(ctx));
+            o.put("app_version", dev.horizon.android.BuildConfig.VERSION_NAME);
+        } catch (Throwable ignored) {}
+        return o;
+    }
+
     public static boolean isBudgetDevice(Context ctx) {
         SharedPreferences sp = prefs(ctx);
         String renderer = sp.getString(KEY_LAST_GPU, "");

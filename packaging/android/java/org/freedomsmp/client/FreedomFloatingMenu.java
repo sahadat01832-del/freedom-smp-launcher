@@ -3897,6 +3897,14 @@ public final class FreedomFloatingMenu {
         }), weightLp(1f));
         contentContainer.addView(perfRow, fullLp(4));
 
+        LinearLayout fbRow = makeRow();
+        fbRow.addView(makePillBtn("Report Problem", COL_ROSE, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                showProblemReportDialog();
+            }
+        }), weightLp(1f));
+        contentContainer.addView(fbRow, fullLp(4));
+
         String profSummary = "";
         try { profSummary = callbacks.getPerfOverlaySummary(); } catch (Throwable ignored) {}
         if (livePerfEnabled && profSummary != null && !profSummary.isEmpty()) {
@@ -3988,6 +3996,54 @@ public final class FreedomFloatingMenu {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(topMarginDp);
         return lp;
+    }
+
+    private void showProblemReportDialog() {
+        try {
+            final String[] categories = {"FPS / Lag", "Crash", "Voice", "Graphics", "Other"};
+            android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
+            box.setOrientation(android.widget.LinearLayout.VERTICAL);
+            int pad = dp(16);
+            box.setPadding(pad, dp(10), pad, dp(4));
+
+            final android.widget.Spinner catSpinner = new android.widget.Spinner(activity);
+            android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                    activity, android.R.layout.simple_spinner_dropdown_item, categories);
+            catSpinner.setAdapter(adapter);
+            box.addView(catSpinner, new android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            final android.widget.EditText input = new android.widget.EditText(activity);
+            input.setHint("Describe lag, bug, crash, or feedback...");
+            input.setMaxLines(4);
+            input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(500)});
+            android.widget.LinearLayout.LayoutParams ilp = new android.widget.LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            ilp.topMargin = dp(10);
+            box.addView(input, ilp);
+
+            new android.app.AlertDialog.Builder(activity)
+                    .setTitle("Report a Problem")
+                    .setMessage("Attaches device specs, live FPS snapshot & latest.log tail.")
+                    .setView(box)
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Send", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int w) {
+                            String comment = input.getText() != null ? input.getText().toString().trim() : "";
+                            if (comment.isEmpty()) {
+                                Toast.makeText(activity, "Please enter a short comment", Toast.LENGTH_SHORT).show();
+                                return;
+                            }
+                            int idx = Math.max(0, Math.min(catSpinner.getSelectedItemPosition(), categories.length - 1));
+                            String cat = categories[idx];
+                            String snap = "";
+                            try { snap = callbacks.getLatestPerfSnapshotJson(); } catch (Throwable ignored) {}
+                            FreedomCrashReporter.sendUserFeedbackAsync(activity, cat, comment, snap);
+                            Toast.makeText(activity, "Report sent with specs & logs!", Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .show();
+        } catch (Throwable ignored) {}
     }
 
     private int dp(int v) {

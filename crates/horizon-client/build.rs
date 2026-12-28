@@ -37,6 +37,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winresource::WindowsResource::new();
         resource.set_icon(&ico);
+        resource.set("ProductName", "Freedom SMP Launcher");
+        resource.set("FileDescription", "Freedom SMP Launcher");
+        resource.set("CompanyName", "Freedom SMP");
+        resource.set("OriginalFilename", "Freedom-SMP-Launcher.exe");
         if std::env::var_os("CARGO_FEATURE_WINDOWS_SEGMENT_HEAP").is_some() {
             let manifest = format!("{dir}/windows-segment-heap.manifest");
             println!("cargo:rerun-if-changed={manifest}");

@@ -40,6 +40,9 @@ pub struct PerfContext {
     pub ram_total_mb: u64,
     pub rss_mb: u64,
     pub thermal_status: i32,
+    pub state: String,
+    pub server: String,
+    pub specs_json: String,
 }
 
 #[derive(Clone, Debug)]
@@ -245,10 +248,23 @@ pub fn record_frame(frame_ms: f32, cpu_ms: f32, gpu_wait_ms: f32, ctx: impl FnOn
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let state_lbl = if c.state.trim().is_empty() {
+        "IN_GAME"
+    } else {
+        c.state.trim()
+    };
+    let specs_val: serde_json::Value = if !c.specs_json.trim().is_empty() {
+        serde_json::from_str(&c.specs_json).unwrap_or_else(|_| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
     let payload = serde_json::json!({
         "ts": ts,
         "username": c.username,
         "platform": platform_name(),
+        "state": state_lbl,
+        "server": c.server,
         "device_model": c.device_model,
         "app_version": c.app_version,
         "gpu": c.gpu,
@@ -276,6 +292,7 @@ pub fn record_frame(frame_ms: f32, cpu_ms: f32, gpu_wait_ms: f32, ctx: impl FnOn
         "thermal_status": c.thermal_status,
         "bottleneck": bottleneck,
         "recommendation": recommendation,
+        "specs": specs_val,
     });
     let json = payload.to_string();
 

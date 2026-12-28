@@ -451,6 +451,7 @@ public final class FreedomCrashReporter {
             obj.put("graphics_tier", gfxTier);
             obj.put("crash_type", crashType);
             obj.put("summary", summary != null && summary.length() > 280 ? summary.substring(0, 280) : safeStr(summary));
+            obj.put("specs", FreedomGraphicsProbe.buildDeviceSpecsJson(ctx));
             obj.put("log", trimmedLog);
         } catch (Throwable ignored) {}
         return obj;
@@ -641,11 +642,70 @@ public final class FreedomCrashReporter {
                     report.put("graphics_tier", "android");
                     report.put("crash_type", "MANUAL_DIAG");
                     report.put("summary", "Manual FPS & Logs upload");
+                    report.put("specs", FreedomGraphicsProbe.buildDeviceSpecsJson(appCtx));
                     report.put("log", sb.toString());
                     FreedomSecurityManager.apiPost(appCtx, "/api/security/crash-report", report, 6000);
                 } catch (Throwable ignored) {}
             }
         }, "freedom-diag-upload");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public static void sendUserFeedbackAsync(
+            final Context ctx,
+            final String category,
+            final String comment,
+            final String perfJson) {
+        if (ctx == null || comment == null || comment.trim().isEmpty()) return;
+        final Context appCtx = ctx.getApplicationContext();
+        final String cleanComment = comment.trim().length() > 500
+                ? comment.trim().substring(0, 500)
+                : comment.trim();
+        final String cleanCat = (category == null || category.trim().isEmpty())
+                ? "Other"
+                : category.trim();
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String username = appCtx.getSharedPreferences(ACCOUNT_PREFS, Context.MODE_PRIVATE)
+                            .getString(KEY_USERNAME, "Unknown");
+                    String safeUser = safeStr(username).isEmpty() ? "Unknown" : safeStr(username);
+                    String tail = readLatestLogTail(appCtx, 6000);
+                    StringBuilder sb = new StringBuilder();
+                    if (perfJson != null && !perfJson.trim().isEmpty()) {
+                        sb.append("=== PERF SNAPSHOT ===\n").append(perfJson.trim()).append("\n\n");
+                    }
+                    if (!tail.isEmpty()) {
+                        sb.append("=== LATEST.LOG TAIL ===\n").append(tail);
+                    }
+                    long nowSec = System.currentTimeMillis() / 1000L;
+                    String summary = "[" + cleanCat + "] " + cleanComment;
+                    if (summary.length() > 280) summary = summary.substring(0, 280);
+                    JSONObject report = new JSONObject();
+                    report.put("report_id", "fb_" + nowSec + "_" + safeUser);
+                    report.put("timestamp", nowSec);
+                    report.put("username", safeUser);
+                    report.put("device_hash", FreedomSecurityManager.computeDeviceHash(appCtx));
+                    report.put("device_model", Build.MANUFACTURER + " " + Build.MODEL);
+                    report.put("android_version", Build.VERSION.RELEASE);
+                    report.put("api_level", Build.VERSION.SDK_INT);
+                    report.put("app_version", BuildConfig.VERSION_NAME);
+                    report.put("version_code", BuildConfig.VERSION_CODE);
+                    report.put("total_ram_mb", (int) FreedomGraphicsProbe.getTotalRamMb(appCtx));
+                    report.put("rss_mb", 0);
+                    report.put("active_shader", FreedomGraphicsProbe.getActiveShader(appCtx));
+                    report.put("graphics_tier", "android");
+                    report.put("crash_type", "USER_FEEDBACK");
+                    report.put("issue_category", cleanCat);
+                    report.put("user_comment", cleanComment);
+                    report.put("summary", summary);
+                    report.put("specs", FreedomGraphicsProbe.buildDeviceSpecsJson(appCtx));
+                    report.put("log", sb.toString());
+                    FreedomSecurityManager.apiPost(appCtx, "/api/security/crash-report", report, 6000);
+                } catch (Throwable ignored) {}
+            }
+        }, "freedom-feedback-upload");
         t.setDaemon(true);
         t.start();
     }
