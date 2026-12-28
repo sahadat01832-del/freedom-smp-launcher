@@ -6583,19 +6583,26 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         }
         #[cfg(target_os = "android")]
         {
-            let _ = self.device.poll(wgpu::PollType::Poll);
-            let max_in_flight = if self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
-                || self.native.is_some()
-            {
+            // Only serialize to 1 in-flight frame on actual low-RAM / PowerVR / Safe Mode devices.
+            // Normal & flagship phones (6 GB+) keep 2 (Fifo) or 3 (Mailbox/Immediate) frames in flight
+            // even with shaders ON, relying on swapchain backpressure instead of CPU-GPU stalls.
+            let low_ram_budget =
+                std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1");
+            let max_in_flight = if low_ram_budget {
                 1
+            } else if self.config.present_mode != wgpu::PresentMode::Fifo {
+                3
             } else {
                 2
             };
-            while self.in_flight.len() > max_in_flight {
+            if self.in_flight.len() > max_in_flight {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
+            while self.in_flight.len() > max_in_flight + 1 {
                 let index = self.in_flight.pop_front();
                 let _ = self.device.poll(wgpu::PollType::Wait {
                     submission_index: index,
-                    timeout: Some(std::time::Duration::from_millis(8)),
+                    timeout: Some(std::time::Duration::from_millis(1)),
                 });
             }
         }

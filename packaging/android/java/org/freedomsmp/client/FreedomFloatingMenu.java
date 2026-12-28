@@ -3520,7 +3520,7 @@ public final class FreedomFloatingMenu {
         contentContainer.addView(styleRow, fullLp(3));
 
         TextView fnHint = makeInfoText(
-                "Fast: Shadowless Pro (waving, refraction water, 3D lights, glowing ores, 0.25x bloom, ACES) • Balanced: 512px PCF shadows • Ultra: 1024px shadows + Water mirror.",
+                "Fast: Shadowless Pro (waving, refraction water, 3D lights, glowing ores, no bloom, ACES) • Balanced: 512px PCF shadows + bloom • Ultra: 1024px shadows + Water mirror.",
                 COL_MUTED);
         fnHint.setTextSize(9.2f);
         contentContainer.addView(fnHint, fullLp(4));

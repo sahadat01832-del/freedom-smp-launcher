@@ -18444,7 +18444,6 @@ impl Game<'_> {
                             ];
                             self.frame_stats.record_phases(phases);
                             if self.screen == Screen::Playing {
-                                horizon_client::perf_telemetry::ensure_sampling_enabled();
                                 let frame_ms = ms(elapsed);
                                 let cpu_ms = ms(cpu);
                                 let gpu_wait_ms = ms(r.last_wait).min(frame_ms);
@@ -18464,7 +18463,7 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.0".to_owned());
+                                            .unwrap_or_else(|_| "3.0.1".to_owned());
                                         #[cfg(not(target_os = "android"))]
                                         let (dev_model, ram_total_mb, rss_mb) = (
                                             horizon_client::freedom_pc::detect_device_model(&gpu),

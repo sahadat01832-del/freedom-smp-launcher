@@ -407,10 +407,19 @@ impl Config {
         } else if self.max_fps_mode || self.super_perf_mode {
             settings.max_fps = 260;
             settings.vsync = false;
-            settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
+            settings.horizon.present_mode = horizon_client::graphics::PresentMode::Auto;
             settings.inactivity_fps_limit = "minimized".into();
-        } else if !settings.vsync || settings.max_fps >= 260 {
-            settings.horizon.present_mode = horizon_client::graphics::PresentMode::Fifo;
+        } else if !settings.vsync
+            || settings.max_fps >= 260
+            || matches!(
+                horizon_client::freedom_bridge::preferred_display_hz(),
+                Some(0) | Some(61..=i32::MAX)
+            )
+        {
+            // Non-low-RAM phones on Auto/high-Hz or VSync OFF prefer Mailbox (tear-free,
+            // zero half-VSync drops) via PresentMode::Auto, falling back to Fifo if unsupported.
+            settings.vsync = false;
+            settings.horizon.present_mode = horizon_client::graphics::PresentMode::Auto;
             settings.inactivity_fps_limit = "minimized".into();
         }
         if let Some((pb_on, _pb_flags)) = horizon_client::freedom_bridge::perf_boost_env() {

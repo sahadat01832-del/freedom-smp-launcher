@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 const FRAME_WINDOW: usize = 300;
 const HISTORY_CAP: usize = 60;
 const EMIT_INTERVAL: Duration = Duration::from_secs(5);
-const SPAN_DRAIN_INTERVAL: Duration = Duration::from_secs(1);
+const BURST_WINDOW: Duration = Duration::from_millis(500);
 
 static OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
+static SAMPLING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<ProfilerState>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Default)]
@@ -54,7 +55,6 @@ struct ProfilerState {
     frames: VecDeque<(f32, f32, f32)>, // (frame_ms, cpu_ms, gpu_wait_ms)
     stutters_50ms: u32,
     stages: Vec<StageAgg>,
-    last_drain: Instant,
     last_emit: Instant,
     latest_json: String,
     pending_upload: Option<String>,
@@ -72,7 +72,6 @@ impl ProfilerState {
             frames: VecDeque::with_capacity(FRAME_WINDOW),
             stutters_50ms: 0,
             stages: Vec::with_capacity(16),
-            last_drain: now,
             last_emit: now,
             latest_json: String::new(),
             pending_upload: None,
@@ -98,22 +97,65 @@ pub fn platform_name() -> &'static str {
 
 pub fn set_overlay_enabled(enabled: bool) {
     OVERLAY_ENABLED.store(enabled, Ordering::Relaxed);
+    if enabled {
+        set_sampling_active(true);
+    }
 }
 
 pub fn overlay_enabled() -> bool {
     OVERLAY_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Enable bounded span recording when profiling is active so `top_stages` populates cleanly.
-pub fn ensure_sampling_enabled() {
-    if !crate::spans::enabled() {
-        crate::spans::enable(true);
+/// Switches `crate::spans` recording strictly on state transitions — NEVER clears
+/// `TRACE` per frame! Keeps normal gameplay at 0.0% span-mutex overhead.
+fn set_sampling_active(on: bool) {
+    let prev = SAMPLING_ACTIVE.swap(on, Ordering::Relaxed);
+    if prev != on {
+        crate::spans::enable(on);
+        crate::spans::record_timings(on);
     }
-    crate::spans::record_timings(true);
+}
+
+/// Kept as a zero-cost compatibility shim (transition-only; never wipes `TRACE`).
+pub fn ensure_sampling_enabled() {
+    if OVERLAY_ENABLED.load(Ordering::Relaxed) && !SAMPLING_ACTIVE.load(Ordering::Relaxed) {
+        set_sampling_active(true);
+    }
+}
+
+fn absorb_drained_spans(st: &mut ProfilerState) {
+    let drained = crate::spans::drain_timings();
+    if let Some(arr) = drained.as_array() {
+        for item in arr {
+            let stage = item.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+            if stage.is_empty() {
+                continue;
+            }
+            let calls = item.get("calls").and_then(|v| v.as_u64()).unwrap_or(0);
+            let wall = item.get("wall_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cpu = item.get("thread_cpu_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let max = item.get("max_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            if let Some(existing) = st.stages.iter_mut().find(|s| s.stage == stage) {
+                existing.calls = existing.calls.saturating_add(calls);
+                existing.wall_ms += wall;
+                existing.cpu_ms += cpu;
+                existing.max_ms = existing.max_ms.max(max);
+            } else if st.stages.len() < 48 {
+                st.stages.push(StageAgg {
+                    stage: stage.to_owned(),
+                    calls,
+                    wall_ms: wall,
+                    cpu_ms: cpu,
+                    max_ms: max,
+                });
+            }
+        }
+    }
 }
 
 /// Records one rendered frame and, every 5 seconds, builds a new live JSON snapshot.
-/// Called strictly once per frame with minimal lock hold and zero allocations on non-emit frames.
+/// During normal gameplay (overlay OFF), spans are sampled only in a 500 ms burst window
+/// right before emit so normal frames incur 0.0% span-mutex overhead and never wipe `TRACE`.
 pub fn record_frame(frame_ms: f32, cpu_ms: f32, gpu_wait_ms: f32, ctx: impl FnOnce() -> PerfContext) {
     let now = Instant::now();
     let f_ms = if frame_ms.is_finite() { frame_ms.clamp(0.1, 2000.0) } else { 16.7 };
@@ -134,39 +176,20 @@ pub fn record_frame(frame_ms: f32, cpu_ms: f32, gpu_wait_ms: f32, ctx: impl FnOn
         st.stutters_50ms = st.stutters_50ms.saturating_add(1);
     }
 
-    if now.duration_since(st.last_drain) >= SPAN_DRAIN_INTERVAL {
-        st.last_drain = now;
-        let drained = crate::spans::drain_timings();
-        if let Some(arr) = drained.as_array() {
-            for item in arr {
-                let stage = item.get("stage").and_then(|v| v.as_str()).unwrap_or("");
-                if stage.is_empty() {
-                    continue;
-                }
-                let calls = item.get("calls").and_then(|v| v.as_u64()).unwrap_or(0);
-                let wall = item.get("wall_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let cpu = item.get("thread_cpu_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let max = item.get("max_ms").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                if let Some(existing) = st.stages.iter_mut().find(|s| s.stage == stage) {
-                    existing.calls = existing.calls.saturating_add(calls);
-                    existing.wall_ms += wall;
-                    existing.cpu_ms += cpu;
-                    existing.max_ms = existing.max_ms.max(max);
-                } else if st.stages.len() < 48 {
-                    st.stages.push(StageAgg {
-                        stage: stage.to_owned(),
-                        calls,
-                        wall_ms: wall,
-                        cpu_ms: cpu,
-                        max_ms: max,
-                    });
-                }
-            }
-        }
+    let since_emit = now.duration_since(st.last_emit);
+    let overlay_on = OVERLAY_ENABLED.load(Ordering::Relaxed);
+    let want_sampling = overlay_on || since_emit >= EMIT_INTERVAL.saturating_sub(BURST_WINDOW);
+    if want_sampling != SAMPLING_ACTIVE.load(Ordering::Relaxed) {
+        set_sampling_active(want_sampling);
     }
 
-    if now.duration_since(st.last_emit) < EMIT_INTERVAL || st.frames.len() < 4 {
+    if since_emit < EMIT_INTERVAL || st.frames.len() < 4 {
         return;
+    }
+    // Drain the completed burst window (or continuous overlay window) before resetting.
+    absorb_drained_spans(st);
+    if !overlay_on {
+        set_sampling_active(false);
     }
     st.last_emit = now;
 

@@ -45,6 +45,8 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_SHADER_BLACKLIST = "shader_blacklist_csv";
     private static final String KEY_LAST_SESSION_CLEAN_EXIT = "last_session_clean_exit";
     private static final String KEY_STARTUP_CRASH_COUNT = "startup_crash_count";
+    private static final String KEY_VULKAN_CRASH_COUNT = "vulkan_startup_crash_count";
+    private static final String KEY_BLACKLIST_APP_VERSION = "blacklist_app_version";
     private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
     private static final String KEY_JUST_ENTERED_SAFE_MODE = "just_entered_safe_mode";
@@ -135,17 +137,20 @@ public final class FreedomGraphicsProbe {
             long version = ctx.getApplicationContext().getPackageManager()
                     .getPackageInfo(ctx.getPackageName(), 0).getLongVersionCode();
             int lastVersion = sp.getInt(KEY_LAST_SEEN_VERSION, 0);
-            if (lastVersion != (int) version) {
-                // Also runs for an update from a build that never stored the
-                // version (lastVersion == 0), which is the first fixed upgrade.
+            int blVersion = sp.getInt(KEY_BLACKLIST_APP_VERSION, 0);
+            if (lastVersion != (int) version || blVersion != (int) version) {
+                // Any app update clears stale Vulkan blacklists & Safe Ultra-Low so
+                // updated builds get a fresh Vulkan test.
                 sp.edit()
                         .remove(KEY_BOOT_PENDING)
                         .remove(KEY_BLACKLIST_MASK)
                         .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
                         .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                         .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                        .putInt(KEY_VULKAN_CRASH_COUNT, 0)
                         .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                         .putInt(KEY_LAST_SEEN_VERSION, (int) version)
+                        .putInt(KEY_BLACKLIST_APP_VERSION, (int) version)
                         .apply();
             }
         } catch (Throwable ignored) {}
@@ -169,40 +174,48 @@ public final class FreedomGraphicsProbe {
         }
 
         // Progressive Crash-Fallback State Machine:
-        // Crash #1 on Vulkan (Tier 1 or Tier 2) blacklists BOTH Vulkan tiers and immediately
-        // downgrades next launch to OpenGL ES 3.2 (Tier 3) + Safe Ultra-Low Mode.
+        // Require 2 consecutive non-benign Vulkan startup crashes before auto-blacklisting
+        // Vulkan (Tier 1/2), so a single random OS kill never traps flagships on slow GLES.
         if (pending >= TIER_1_VULKAN_FAST && pending <= TIER_4_GLES_POTATO) {
             if (pending == TIER_1_VULKAN_FAST || pending == TIER_2_VULKAN_COMPAT) {
-                blacklist |= (1 << TIER_1_VULKAN_FAST) | (1 << TIER_2_VULKAN_COMPAT);
-                sp.edit()
-                        .putInt(KEY_BLACKLIST_MASK, blacklist)
+                int vkCrashes = sp.getInt(KEY_VULKAN_CRASH_COUNT, 0) + 1;
+                SharedPreferences.Editor ed = sp.edit()
                         .putInt(KEY_BOOT_PENDING, 0)
-                        .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
-                        .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true)
-                        .apply();
+                        .putInt(KEY_VULKAN_CRASH_COUNT, vkCrashes);
+                if (vkCrashes >= 2) {
+                    blacklist |= (1 << TIER_1_VULKAN_FAST) | (1 << TIER_2_VULKAN_COMPAT);
+                    ed.putInt(KEY_BLACKLIST_MASK, blacklist)
+                            .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
+                            .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true);
+                    justDowngraded = true;
+                    failedTier = pending;
+                }
+                ed.apply();
             } else {
                 blacklist |= (1 << pending);
                 sp.edit()
                         .putInt(KEY_BLACKLIST_MASK, blacklist)
                         .putInt(KEY_BOOT_PENDING, 0)
                         .apply();
+                justDowngraded = true;
+                failedTier = pending;
             }
-            justDowngraded = true;
-            failedTier = pending;
         }
 
-        // 30-Second Crash-Safe Boot Sentinel: if last session died before 30s (OOM / GPU crash),
-        // automatically downgrade next launch to Safe Ultra-Low Mode.
+        // 30-Second Crash-Safe Boot Sentinel: require 2 consecutive unclean startup exits
+        // before dropping into Safe Ultra-Low Mode.
         boolean lastClean = sp.getBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true);
         if (!lastClean) {
             int crashes = sp.getInt(KEY_STARTUP_CRASH_COUNT, 0) + 1;
-            sp.edit()
+            SharedPreferences.Editor ed = sp.edit()
                     .putInt(KEY_STARTUP_CRASH_COUNT, crashes)
-                    .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
-                    .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true)
-                    .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
-                    .apply();
-            justDowngraded = true;
+                    .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true);
+            if (crashes >= 2) {
+                ed.putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
+                        .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true);
+                justDowngraded = true;
+            }
+            ed.apply();
         }
 
         String[] gpuInfo = probeGpuEgl();
@@ -314,10 +327,16 @@ public final class FreedomGraphicsProbe {
             return vulkanVersion >= VULKAN_1_1 ? TIER_2_VULKAN_COMPAT : TIER_3_GLES_STANDARD;
         }
 
-        // High-end Vulkan Fast (Vulkan 1.1+): Adreno 620+/7xx/8xx, Mali-G68/G7x, Immortalis, Xclipse 9xx
-        boolean highMali = (r.contains("mali-g68") || r.contains("mali-g7")
-                || r.contains("mali-g8") || r.contains("immortalis")) && sdkInt >= 30;
-        boolean highAdreno = r.contains("adreno") && !adrenoOld;
+        // High-end Vulkan Fast (Vulkan 1.1+): Adreno 620+/7xx/8xx, Mali-G68/G610/G615/G7x/G8x,
+        // Immortalis, Xclipse 9xx.
+        boolean highMali = (r.contains("mali-g68") || r.contains("mali-g610") || r.contains("mali-g615")
+                || r.contains("mali-g710") || r.contains("mali-g715") || r.contains("mali-g720")
+                || r.contains("mali-g7") || r.contains("mali-g8") || r.contains("immortalis"))
+                && sdkInt >= 30;
+        boolean highAdreno = r.contains("adreno") && !adrenoOld
+                && (r.contains("62") || r.contains("63") || r.contains("64") || r.contains("65")
+                || r.contains("66") || r.contains("67") || r.contains("68") || r.contains("69")
+                || r.contains("7") || r.contains("8") || !isLowTierGpu(renderer, vendor));
         boolean highXclipse = r.contains("xclipse") && !r.contains("xclipse 5");
         if (highMali || highAdreno || highXclipse) {
             return TIER_1_VULKAN_FAST;
@@ -378,7 +397,10 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void markBootSucceeded(Context ctx) {
-        prefs(ctx).edit().putInt(KEY_BOOT_PENDING, 0).apply();
+        prefs(ctx).edit()
+                .putInt(KEY_BOOT_PENDING, 0)
+                .putInt(KEY_VULKAN_CRASH_COUNT, 0)
+                .apply();
     }
 
     public static void savePreset(Context ctx, int preset) {

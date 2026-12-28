@@ -1498,11 +1498,9 @@ pub fn apply_graphics_preset(
     settings.menu_blur = p.menu_blur;
     settings.weather_radius = p.weather_radius;
     settings.max_fps = p.max_fps;
-    settings.vsync = true;
     settings.horizon.resolution_scale = p.resolution_scale;
     settings.horizon.chunk_updates = p.chunk_updates;
     settings.horizon.upload_budget_kib = p.upload_budget_kib;
-    settings.horizon.present_mode = crate::graphics::PresentMode::Fifo;
     if preset_id == PRESET_VANILLA {
         settings.horizon.shader_pack.clear();
         set_visual_polish_flags(0);

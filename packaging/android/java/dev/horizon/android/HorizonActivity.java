@@ -285,9 +285,20 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_GRAPHICS_TIER", String.valueOf(freedomTier), true);
             // Always disable fake HDR10 (PQ) on Android SDR surfaces.
             android.system.Os.setenv("HORIZON_HDR_OUTPUT", "0", true);
-            // Chunk generation/meshing workers: 2 on safe mode or <=4.2GB/PowerVR phones
-            // so worker heaps never push RSS into Vivo RMS OOM kills; 4 on higher-RAM phones.
-            android.system.Os.setenv("HORIZON_WORKER_THREADS", (isSafeMode || isLowRam4Gb) ? "2" : "4", true);
+            // Scale chunk generation/meshing workers honestly from hardware:
+            // 2 on Safe Mode / <=4.2GB / PowerVR, 4 on mid-range (6-8GB), up to 6 on flagships.
+            long totalRamMb = org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(this);
+            int cores = Runtime.getRuntime().availableProcessors();
+            int workerThreads;
+            if (isSafeMode || isLowRam4Gb) {
+                workerThreads = 2;
+            } else if (totalRamMb >= 7500L && cores >= 8
+                    && freedomTier == org.freedomsmp.client.FreedomGraphicsProbe.TIER_1_VULKAN_FAST) {
+                workerThreads = Math.min(6, Math.max(4, cores - 2));
+            } else {
+                workerThreads = 4;
+            }
+            android.system.Os.setenv("HORIZON_WORKER_THREADS", String.valueOf(workerThreads), true);
             // Wire explicit graphics backend API to Rust.
             String graphicsApi = "auto";
             if ("gles".equals(backendOverride)) {
@@ -348,12 +359,14 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_PERF_BOOST", (initPbOn ? "1:" : "0:") + initPbFlags, true);
 
             int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
-            if (isBudget || isLowRam4Gb || isSafeMode) {
+            if (isLowRam4Gb || isSafeMode) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
                 // Keep <=4.2GB/PowerVR phones within safe RSS thresholds (~500 MB)
                 // by capping default max chunks to 4 (3 in safe mode).
-                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : (isLowRam4Gb ? "4" : "5"), true);
+                android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : "4", true);
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);
+            } else {
+                android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "0", true);
             }
             if (isSafeMode) {
                 android.system.Os.setenv("FREEDOM_SAFE_MODE", "1", true);

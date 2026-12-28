@@ -47,12 +47,17 @@ impl RenderScale {
 
 #[cfg(target_os = "android")]
 static REQUESTED_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+#[cfg(target_os = "android")]
+static SCALE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+#[cfg(target_os = "android")]
+static LAST_DISPLAY_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
 pub fn set_scale(_scale: RenderScale) {
     // Freedom SMP scales the 3D world exclusively via wgpu offscreen WorldPost
     // (never double-scaled with native set_render_size and never SurfaceHolder.setFixedSize).
     REQUESTED_SCALE.store(100, std::sync::atomic::Ordering::Relaxed);
+    SCALE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(target_os = "android")]
@@ -113,6 +118,19 @@ pub fn apply(
     if renderer.suspended {
         return Ok(());
     }
+    let physical = window.outer_size();
+    let req_scale = REQUESTED_SCALE.load(std::sync::atomic::Ordering::Relaxed);
+    let key = (u64::from(physical.width) << 36)
+        ^ (u64::from(physical.height) << 8)
+        ^ u64::from(req_scale);
+    if !SCALE_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
+        && LAST_DISPLAY_KEY.load(std::sync::atomic::Ordering::Relaxed) == key
+        && [renderer.config.width, renderer.config.height]
+            == [physical.width.max(1), physical.height.max(1)]
+    {
+        return Ok(());
+    }
+    LAST_DISPLAY_KEY.store(key, std::sync::atomic::Ordering::Relaxed);
     let size = if let Some(size) = desired(window) {
         set_render_size(window, size)?
     } else {
