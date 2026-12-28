@@ -2120,13 +2120,13 @@ impl Renderer {
                         wgpu::PresentMode::Fifo
                     }
                 });
-            // Keep CPU and GPU pipelined cleanly (2 frames on Fifo/desktop, 3 on non-Fifo Android)
-            // instead of serializing into 26-40 FPS half-VSync stalls.
+            // Match stock Horizon: 2 frames on Fifo (VSync ON), 3 frames on non-Fifo
+            // (Mailbox / Immediate) across both desktop and Android to avoid OpenGL/iGPU stalls.
             config.desired_maximum_frame_latency =
-                if cfg!(target_os = "android") && config.present_mode != wgpu::PresentMode::Fifo {
-                    3
-                } else {
+                if config.present_mode == wgpu::PresentMode::Fifo {
                     2
+                } else {
+                    3
                 };
             if previous.is_none() {
                 startup_step(format_args!(
@@ -4925,12 +4925,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 _ => wgpu::PresentMode::Fifo,
             }
         };
-        let desired_latency =
-            if cfg!(target_os = "android") && mode != wgpu::PresentMode::Fifo {
-                3
-            } else {
-                2
-            };
+        let desired_latency = if mode == wgpu::PresentMode::Fifo {
+            2
+        } else {
+            3
+        };
         if self.config.present_mode != mode
             || self.config.desired_maximum_frame_latency != desired_latency
         {
@@ -6808,6 +6807,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             let submission = crate::spans::time("submit", || self.queue.submit([commands]));
             let present = Instant::now();
             if let Some(surface_frame) = surface_frame {
+                #[cfg(target_os = "android")]
                 self.in_flight.push_back(submission);
                 if self.config.present_mode == wgpu::PresentMode::Fifo {
                     self.window.pre_present_notify();
@@ -9641,6 +9641,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
             }
+            #[cfg(target_os = "android")]
             self.in_flight.push_back(submission);
             self.queue.present(surface_frame);
             if self.hdr.is_some()

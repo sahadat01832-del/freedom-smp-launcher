@@ -18469,7 +18469,7 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.5".to_owned());
+                                            .unwrap_or_else(|_| "3.0.7".to_owned());
                                         let state_lbl = if is_title {
                                             "TITLE_MENU".to_owned()
                                         } else {

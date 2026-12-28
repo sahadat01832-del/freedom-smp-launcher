@@ -1785,7 +1785,7 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 186.0, 32.0, "Smooth (VSync Fast)", true, None, ClickAct::ApplyIgpuPreset);
+        self.btn(ui, x, ry, 186.0, 32.0, "Smooth (Auto Fast)", true, None, ClickAct::ApplyIgpuPreset);
         self.btn(ui, x + 196.0, ry, 198.0, 32.0, "MAX FPS (Vanilla Uncap)", false, None, ClickAct::ApplyMaxFpsPreset);
         self.btn(ui, x + 404.0, ry, 174.0, 32.0, "4 GB Safe Preset", false, None, ClickAct::ApplyLowRamPreset);
         let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
@@ -2232,35 +2232,38 @@ impl PcLauncherApp {
                 self.cfg.shader_pack = String::new();
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
-                self.cfg.render_scale = if low_ram { 75 } else { 90 };
+                // Keep 100% native scale so desktop OpenGL/iGPUs skip the offscreen world_post FBO pass.
+                self.cfg.render_scale = 100;
                 self.cfg.present_mode = "immediate".to_owned();
                 self.cfg.max_fps = 0;
-                self.cfg.render_distance = if low_ram { 6 } else { 8 };
-                self.cfg.entity_culling = true;
-                self.cfg.shadow_cache = true;
+                self.cfg.render_distance = if low_ram { 5 } else { 8 };
+                self.cfg.simulation_distance = if low_ram { 5 } else { 8 };
+                self.cfg.entity_culling = false;
+                self.cfg.shadow_cache = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 2;
+                self.cfg.perf_profile_version = 4;
                 self.cfg.save(&self.home);
-                self.show_toast("MAX FPS enabled (Vanilla, Immediate, Uncapped, Culling ON)", EMERALD);
+                self.show_toast("MAX FPS enabled (Vanilla, 100% Native, Immediate, Uncapped)", EMERALD);
             }
             ClickAct::ApplyLowRamPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_pack = String::new();
                 self.cfg.shader_tier = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
-                self.cfg.render_scale = 75;
-                self.cfg.present_mode = "fifo".to_owned();
+                // Keep 100% native scale + Auto pacing + Vanilla (no FBO/shader/Fifo-cliff overhead on 4GB iGPUs).
+                self.cfg.render_scale = 100;
+                self.cfg.present_mode = "auto".to_owned();
                 self.cfg.max_fps = 0;
-                self.cfg.render_distance = 6;
-                self.cfg.entity_culling = true;
-                self.cfg.shadow_cache = true;
+                self.cfg.render_distance = 5;
+                self.cfg.simulation_distance = 5;
+                self.cfg.entity_culling = false;
+                self.cfg.shadow_cache = false;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 3;
-                self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
+                self.cfg.perf_profile_version = 4;
                 self.cfg.save(&self.home);
-                self.show_toast("Applied 4 GB Safe Preset (Smooth VSync, Fast, 75%)", EMERALD);
+                self.show_toast("Applied 4 GB Safe Preset (Vanilla, 100% Native, Auto, RD 5)", EMERALD);
             }
             ClickAct::CopyLastCrash => {
                 if let Some((_, body)) = &self.last_crash {
@@ -2278,17 +2281,18 @@ impl PcLauncherApp {
                 self.cfg.shader_tier = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
-                self.cfg.render_scale = if low_ram { 75 } else { 90 };
-                self.cfg.present_mode = "fifo".to_owned();
+                self.cfg.render_scale = 100;
+                self.cfg.present_mode = "auto".to_owned();
                 self.cfg.max_fps = 0;
                 self.cfg.render_distance = if low_ram { 6 } else { 8 };
-                self.cfg.entity_culling = true;
-                self.cfg.shadow_cache = true;
+                self.cfg.simulation_distance = if low_ram { 6 } else { 8 };
+                self.cfg.entity_culling = false;
+                self.cfg.shadow_cache = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 3;
+                self.cfg.perf_profile_version = 4;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Smooth mode (VSync locked, Fast Shader, Culling ON)", EMERALD);
+                self.show_toast("Smooth iGPU mode (Auto Pacing, Fast Shader, 100% Native)", EMERALD);
             }
             ClickAct::CycleMicDevice => {
                 if self.mic_devices.is_empty() {
