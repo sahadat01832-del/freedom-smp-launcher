@@ -289,6 +289,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         installing: false,
         install_rx: None,
         install_stage: String::new(),
+        install_stage_kind: InstallStage::Metadata,
         install_done: 0,
         install_total: 0,
         install_error: None,
@@ -454,6 +455,19 @@ fn check_bundled_shader(path: &Path, installed: bool) -> String {
     }
 }
 
+fn fmt_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
 fn spawn_status_fetch(
     tx: mpsc::Sender<ServerLiveStatus>,
     udp_host: String,
@@ -494,6 +508,7 @@ struct PcLauncherApp {
     installing: bool,
     install_rx: Option<Receiver<InstallEvent>>,
     install_stage: String,
+    install_stage_kind: InstallStage,
     install_done: u64,
     install_total: u64,
     install_error: Option<String>,
@@ -590,11 +605,31 @@ impl PcLauncherApp {
             return;
         }
         let _ = freedom_pc::install_bundled_assets(&self.home, &self.cfg);
+        let install_root = freedom_pc::shared_pc_data_root().unwrap_or_else(|| self.home.clone());
+        let _ = std::fs::create_dir_all(&install_root);
+        let dst_engine = install_root.join("engine-data.zip");
+        let src_engine = {
+            let local = self.home.join("engine-data.zip");
+            if local.is_file() {
+                Some(local)
+            } else {
+                freedom_pc::find_bundled_file("engine-data.zip")
+            }
+        };
+        if let Some(src) = src_engine
+            && src != dst_engine
+        {
+            let src_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            let dst_len = std::fs::metadata(&dst_engine).map(|m| m.len()).unwrap_or(0);
+            if src_len > 0 && dst_len != src_len {
+                let _ = std::fs::copy(&src, &dst_engine);
+            }
+        }
         let (tx, rx) = mpsc::channel();
-        let home = self.home.clone();
         self.installing = true;
         self.install_rx = Some(rx);
         self.install_stage = "Connecting to Mojang...".to_owned();
+        self.install_stage_kind = InstallStage::Metadata;
         self.install_done = 0;
         self.install_total = 0;
         self.install_error = None;
@@ -604,12 +639,13 @@ impl PcLauncherApp {
         let spawned = std::thread::Builder::new()
             .name("freedom-pc-installer".into())
             .spawn(move || {
-                let res = horizon_client::official_install::install_with_progress(&home, |p| {
-                    let _ = tx.send(InstallEvent::Progress(p));
-                });
+                let res =
+                    horizon_client::official_install::install_with_progress(&install_root, |p| {
+                        let _ = tx.send(InstallEvent::Progress(p));
+                    });
                 let event = match res {
                     Ok(()) => {
-                        let target = home
+                        let target = install_root
                             .join(".local/horizon-client")
                             .join(horizon_core::VANILLA_VERSION);
                         match freedom_pc::resolve_resources_dir(&target, "") {
@@ -639,6 +675,7 @@ impl PcLauncherApp {
             loop {
                 match rx.try_recv() {
                     Ok(InstallEvent::Progress(p)) => {
+                        self.install_stage_kind = p.stage;
                         self.install_stage = match p.stage {
                             InstallStage::Download => "Downloading Minecraft 26.3 Lite".to_owned(),
                             other => other.label().to_owned(),
@@ -1248,12 +1285,21 @@ impl PcLauncherApp {
             let stage_fit = ui.fit_text(Face::SemiBold, 11.5, &self.install_stage, bar_w - 170.0);
             ui.text(Face::SemiBold, 11.5, x + 38.0, ay + 9.0, TEXT, &stage_fit);
             let stats = if self.install_total > 0 {
-                format!(
-                    "{:.1} / {:.1} MB  ({:.0}%)",
-                    self.install_done as f32 / 1_048_576.0,
-                    self.install_total as f32 / 1_048_576.0,
-                    frac * 100.0
-                )
+                if self.install_stage_kind == InstallStage::Download {
+                    format!(
+                        "{:.1} / {:.1} MB  ({:.0}%)",
+                        self.install_done as f32 / 1_048_576.0,
+                        self.install_total as f32 / 1_048_576.0,
+                        frac * 100.0
+                    )
+                } else {
+                    format!(
+                        "{} / {} files  ({:.0}%)",
+                        fmt_commas(self.install_done),
+                        fmt_commas(self.install_total),
+                        frac * 100.0
+                    )
+                }
             } else {
                 "Please wait...".to_owned()
             };

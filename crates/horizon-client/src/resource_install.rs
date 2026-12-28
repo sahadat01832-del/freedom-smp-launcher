@@ -112,6 +112,7 @@ pub fn install(bundle: &Bundle, home: &Path, progress: impl Fn(u64, u64)) -> Res
 pub(crate) fn extract(archive: &Path, destination: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
     let mut total = 0u64;
+    let mut created_dirs = std::collections::HashSet::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let path = entry
@@ -128,13 +129,18 @@ pub(crate) fn extract(archive: &Path, destination: &Path) -> Result<()> {
         }
         let path = destination.join(path);
         if entry.is_dir() {
-            fs::create_dir_all(path)?;
+            if created_dirs.insert(path.clone()) {
+                fs::create_dir_all(path)?;
+            }
         } else {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent()
+                && created_dirs.insert(parent.to_path_buf())
+            {
                 fs::create_dir_all(parent)?;
             }
-            let mut file = fs::File::create(path)?;
+            let mut file = std::io::BufWriter::with_capacity(64 * 1024, fs::File::create(path)?);
             std::io::copy(&mut entry, &mut file)?;
+            file.flush()?;
         }
     }
     Ok(())

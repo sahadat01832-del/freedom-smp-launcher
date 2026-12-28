@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.4";
-pub const LAUNCHER_VERSION_CODE: u32 = 57;
+pub const LAUNCHER_VERSION: &str = "3.0.5";
+pub const LAUNCHER_VERSION_CODE: u32 = 58;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -465,6 +465,36 @@ pub fn is_valid_resources_dir(dir: &Path) -> bool {
     verify_resources_dir(dir).is_ok()
 }
 
+/// Persistent shared PC data root so newly unzipped launcher updates reuse the
+/// already-downloaded and unpacked Minecraft 26.3 resources without re-downloading.
+pub fn shared_pc_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .filter(|v| !v.is_empty())
+            .map(|base| PathBuf::from(base).join("FreedomSMP"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join("Library/Application Support/FreedomSMP"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })
+            .map(|base| base.join("freedom-smp"))
+    }
+}
+
 /// Discovers prepared Minecraft 26.3 resources automatically on Windows and Linux without crashing if absent.
 pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
@@ -505,6 +535,11 @@ pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> 
         candidates.push(cwd.join("resources/26.3"));
         candidates.push(cwd.join("resources"));
         candidates.push(cwd.join(".local/horizon-client/26.3"));
+    }
+    // Persistent shared Freedom SMP PC data root (survives launcher updates)
+    if let Some(shared) = shared_pc_data_root() {
+        candidates.push(shared.join(".local/horizon-client/26.3"));
+        candidates.push(shared.join("resources/26.3"));
     }
     // Linux XDG paths
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")

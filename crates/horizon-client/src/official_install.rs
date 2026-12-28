@@ -400,6 +400,53 @@ fn validate_manifest(bytes: &[u8], checksum: &str, version: &str, pins: &Value) 
     Ok(manifest)
 }
 
+fn is_transient_win_fs_err(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn retry_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..12 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_win_fs_err(&e) && attempt < 11 => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
+fn retry_remove_dir_all(path: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..12 {
+        if !path.exists() {
+            return Ok(());
+        }
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_win_fs_err(&e) && attempt < 11 => {
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap())
+}
+
 pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
     let _guard = INSTALLATION.lock().unwrap_or_else(|e| e.into_inner());
     let report = |stage, done, total| progress(InstallProgress { stage, done, total });
@@ -531,17 +578,25 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
     fs::create_dir_all(&versions)?;
     let stage = versions.join("official.partial");
     if stage.exists() {
-        fs::remove_dir_all(&stage)?;
+        retry_remove_dir_all(&stage)?;
     }
     fs::create_dir(&stage)?;
     let result = (|| -> Result<()> {
-        report(InstallStage::Extract, 0, 0);
         let client_file = files.first().ok_or("Missing client.jar download")?;
         let mut zip = zip::ZipArchive::new(client_file.open()?)?;
+        let total_items = (zip.len() + assets.len()) as u64;
+        let mut extracted = 0u64;
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut read_buf = Vec::with_capacity(64 * 1024);
+        report(InstallStage::Extract, 0, total_items);
         for i in 0..zip.len() {
             let mut entry = zip.by_index(i)?;
             let name = entry.name()?;
             if !(name.starts_with("assets/") || name.starts_with("data/")) || entry.is_dir() {
+                extracted += 1;
+                if extracted % 100 == 0 || extracted == total_items {
+                    report(InstallStage::Extract, extracted, total_items);
+                }
                 continue;
             }
             let name = entry.enclosed_name().ok_or("Unsafe client resource path")?;
@@ -549,8 +604,23 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
                 return Err("Symlink in client resources".into());
             }
             let path = stage.join(name);
-            fs::create_dir_all(path.parent().ok_or("Missing resource parent")?)?;
-            std::io::copy(&mut entry, &mut fs::File::create(path)?)?;
+            let parent = path.parent().ok_or("Missing resource parent")?;
+            if created_dirs.insert(parent.to_path_buf()) {
+                fs::create_dir_all(parent)?;
+            }
+            if entry.size() <= 256 * 1024 {
+                read_buf.clear();
+                entry.read_to_end(&mut read_buf)?;
+                fs::write(&path, &read_buf)?;
+            } else {
+                let mut out = std::io::BufWriter::with_capacity(64 * 1024, fs::File::create(&path)?);
+                std::io::copy(&mut entry, &mut out)?;
+                out.flush()?;
+            }
+            extracted += 1;
+            if extracted % 100 == 0 || extracted == total_items {
+                report(InstallStage::Extract, extracted, total_items);
+            }
         }
         let downloads: std::collections::HashMap<_, _> = files
             .iter()
@@ -558,18 +628,34 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
             .collect();
         for (name, from) in assets {
             let path = stage.join("assets").join(relative(name)?);
-            fs::create_dir_all(path.parent().ok_or("Missing asset parent")?)?;
-            let input = downloads
-                .get(from.as_path())
-                .ok_or("Missing asset download metadata")?;
-            // Hold the verified source open throughout the copy, even if its
-            // disposable cache directory is reclaimed in the meantime.
-            std::io::copy(&mut input.open()?, &mut fs::File::create(&path)?)
-                .map_err(|error| format!("Could not prepare Minecraft asset {name}: {error}"))?;
+            let parent = path.parent().ok_or("Missing asset parent")?;
+            if created_dirs.insert(parent.to_path_buf()) {
+                fs::create_dir_all(parent)?;
+            }
+            // Prefer zero-copy hard link (0.05 ms, avoids antivirus re-scan); fall back to
+            // buffered copy on EXDEV / unsupported filesystem.
+            if fs::hard_link(&from, &path).is_err() {
+                let input = downloads
+                    .get(from.as_path())
+                    .ok_or("Missing asset download metadata")?;
+                // Hold the verified source open throughout the copy, even if its
+                // disposable cache directory is reclaimed in the meantime.
+                let mut out = std::io::BufWriter::with_capacity(64 * 1024, fs::File::create(&path)?);
+                std::io::copy(&mut input.open()?, &mut out)
+                    .map_err(|error| format!("Could not prepare Minecraft asset {name}: {error}"))?;
+                out.flush()
+                    .map_err(|error| format!("Could not flush Minecraft asset {name}: {error}"))?;
+            }
+            extracted += 1;
+            if extracted % 100 == 0 || extracted == total_items {
+                report(InstallStage::Extract, extracted, total_items);
+            }
         }
         crate::resource_install::extract(&home.join("engine-data.zip"), &stage)?;
         report(InstallStage::WorldData, 0, 0);
-        crate::android_resources::rebuild(&stage)?;
+        crate::android_resources::rebuild_with_progress(&stage, |done, total| {
+            report(InstallStage::WorldData, done, total);
+        })?;
         #[cfg(target_os = "android")]
         {
             report(InstallStage::Controls, 0, 0);
@@ -592,27 +678,27 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
         let destination = versions.join(version);
         let backup = versions.join(format!("{version}.previous"));
         if backup.exists() && !destination.exists() {
-            fs::rename(&backup, &destination)?;
+            retry_rename(&backup, &destination)?;
         }
         if backup.exists() {
-            fs::remove_dir_all(&backup)?;
+            retry_remove_dir_all(&backup)?;
         }
         if destination.exists() {
-            fs::rename(&destination, &backup)?;
+            retry_rename(&destination, &backup)?;
         }
-        if let Err(error) = fs::rename(&stage, &destination) {
+        if let Err(error) = retry_rename(&stage, &destination) {
             if backup.exists() {
-                let _ = fs::rename(&backup, &destination);
+                let _ = retry_rename(&backup, &destination);
             }
             return Err(format!("Could not activate prepared Minecraft resources: {error}").into());
         }
         if backup.exists() {
-            let _ = fs::remove_dir_all(&backup);
+            let _ = retry_remove_dir_all(&backup);
         }
         Ok(())
     })();
     if stage.exists() {
-        let _ = fs::remove_dir_all(stage);
+        let _ = retry_remove_dir_all(&stage);
     }
     // `install_with_progress` holds INSTALLATION for the entire transaction,
     // so use the inner helper here rather than reacquiring the non-reentrant
