@@ -186,7 +186,7 @@ impl GpuModel {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -283,7 +283,7 @@ impl GlbRenderer {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("glb pipeline layout"),
-            bind_group_layouts: &[&globals_layout, &avatar_layout, &texture_layout],
+            bind_group_layouts: &[Some(&globals_layout), Some(&avatar_layout), Some(&texture_layout)],
             ..Default::default()
         });
         const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
@@ -305,7 +305,7 @@ impl GlbRenderer {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[vertex_layout],
+                buffers: &[Some(vertex_layout)],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -462,7 +462,7 @@ impl GlbRenderer {
             };
             let world = Mat4::from_translation(Vec3::new(
                 draw.position[0],
-                draw.position[1] + draw.y_offset,
+                draw.position[1] + draw.y_offset + bob,
                 draw.position[2],
             )) * Mat4::from_rotation_y(
                 (draw.yaw + draw.yaw_offset_deg).to_radians(),

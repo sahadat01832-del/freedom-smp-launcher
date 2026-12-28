@@ -41,6 +41,11 @@ pub fn set_local_username(username: &str) {
     }
 }
 
+/// Sets the local player's active 3D `.glb` model id (`""` restores 2D skin).
+pub fn set_local_model(model_id: &str) {
+    glb_models::set_local_model(model_id);
+}
+
 /// Clears this frame's avatar submissions (called at the start of entity extraction).
 pub fn begin_extract() {
     glb_models::begin_frame();
@@ -122,8 +127,12 @@ fn push_common(
     if FRAME_AVATARS.load(Ordering::Relaxed) >= TIER_MAX_AVATARS[tier_idx] {
         return false;
     }
-    let at = mob.previous.lerp(mob.position, alpha as f32);
-    let dist = (DVec3::new(at.x as f64, at.y as f64, at.z as f64) - camera).length();
+    let at = DVec3::new(
+        mob.previous.x + (mob.position.x - mob.previous.x) * alpha,
+        mob.previous.y + (mob.position.y - mob.previous.y) * alpha,
+        mob.previous.z + (mob.position.z - mob.previous.z) * alpha,
+    );
+    let dist = (at - camera).length();
     if !dist.is_finite() || dist > f64::from(TIER_MAX_DISTANCE[tier_idx]) {
         return false;
     }
@@ -138,7 +147,7 @@ fn push_common(
     let body_yaw = lerp_angle(mob.previous_body_yaw, mob.body_yaw, alpha as f32);
     let yaw = yaw_override.unwrap_or(body_yaw);
     let head_yaw = mob.head_yaw - body_yaw;
-    let speed = (mob.velocity.x * mob.velocity.x + mob.velocity.z * mob.velocity.z).sqrt();
+    let speed = (mob.velocity.x * mob.velocity.x + mob.velocity.z * mob.velocity.z).sqrt() as f32;
     let swing = mob.anim.attack_anim.clamp(0.0, 1.0);
     let time = (mob.age as f32) / 20.0 + (mob.id as f32) * 0.013;
     let block = ((packed_light >> 8) & 0xFF) as f32 / 240.0;
@@ -146,7 +155,11 @@ fn push_common(
     let light = (0.18 + 0.62 * block + 0.20 * sky).clamp(0.05, 1.0);
     glb_models::push_avatar(AvatarDraw {
         model_id: model_id.trim().to_ascii_lowercase(),
-        position: [at.x, at.y, at.z],
+        position: [
+            (at.x - camera.x) as f32,
+            (at.y - camera.y) as f32,
+            (at.z - camera.z) as f32,
+        ],
         yaw,
         head_yaw,
         head_pitch: mob.head_pitch,

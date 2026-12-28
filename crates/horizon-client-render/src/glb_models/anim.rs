@@ -56,7 +56,14 @@ fn sample_channel_quat(times: &[f32], values: &[[f32; 4]], t: f32) -> Option<Qua
     if times.is_empty() || values.is_empty() {
         return None;
     }
-    let q = |v: [f32; 4]| Quat::from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity();
+    let q = |v: [f32; 4]| {
+        let raw = Quat::from_xyzw(v[0], v[1], v[2], v[3]);
+        if raw.length_squared() > 1e-12 {
+            raw.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    };
     if t <= times[0] || times.len() == 1 {
         return Some(q(values[0]));
     }
@@ -182,7 +189,7 @@ pub fn sample_joint_matrices(model: &GltfModel, input: &AnimInput) -> Vec<Mat4> 
                 })
                 .collect();
             for ch in &clip.channels {
-                let Some(&j) = model.joint_nodes.iter().position(|&node| node == ch.node) else {
+                let Some(j) = model.joint_nodes.iter().position(|&node| node == ch.node) else {
                     continue;
                 };
                 if j >= trs.len() {

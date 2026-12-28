@@ -4039,6 +4039,8 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         };
         // Phase 4 P4-602: serialize the Vulkan pipeline cache and write it
         // atomically on a background thread (no-op unless enabled).
+        // Construct GLB avatar renderer before `device` and `config` are moved into `Self`.
+        let glb = crate::glb_models::GlbRenderer::new(&device, config.format.remove_srgb_suffix());
         pipeline_cache.save_async();
         Ok(Self {
             display: DisplayWatch::default(),
@@ -4107,7 +4109,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             mirror_group,
             mirror: None,
             entity_pipeline,
-            glb: crate::glb_models::GlbRenderer::new(&device, config.format.remove_srgb_suffix()),
+            glb,
             hdr_mark_pipeline,
             hdr_mark_lightning_pipeline,
             weather,
@@ -8473,7 +8475,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             &self.device,
             &self.queue,
             jittered,
-            view,
+            views.primary().view,
             fog_color,
             fog,
         );

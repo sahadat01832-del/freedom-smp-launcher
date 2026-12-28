@@ -212,14 +212,6 @@ fn to_rgba(img: &gltf::image::Data) -> Vec<u8> {
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         Format::R8G8B8A8 => pixels.clone(),
-        Format::B8G8R8 => pixels
-            .chunks_exact(3)
-            .flat_map(|c| [c[2], c[1], c[0], 255])
-            .collect(),
-        Format::B8G8R8A8 => pixels
-            .chunks_exact(4)
-            .flat_map(|c| [c[2], c[1], c[0], c[3]])
-            .collect(),
         _ => {
             if pixels.len() == (img.width * img.height * 4) as usize {
                 pixels.clone()
@@ -485,9 +477,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
         let mut duration = 0.0f32;
         for ch in anim.channels() {
             let target = ch.target();
-            let Some(node_index) = target.node().map(|n| n.index()) else {
-                continue;
-            };
+            let node_index = target.node().index();
             if !kept_node_set.contains(&node_index) {
                 continue;
             }
