@@ -613,6 +613,13 @@ impl Game<'_> {
         let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
         let atlas = &self.gui.atlas;
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
+        // Auto-LOD 3D `.glb` local avatar in third person only (never first person,
+        // so the camera never clips inside the avatar's head).
+        if self.own_body_in_view()
+            && horizon_client::glb_avatars::try_push_local(m, alpha, camera, packed)
+        {
+            return;
+        }
         let start = out.len();
         let body = self.own_body_visible();
         // A spectator still draws its own model in third person: the poses'

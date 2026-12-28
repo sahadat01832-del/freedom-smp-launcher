@@ -1107,6 +1107,42 @@ pub fn upload_skin_sync(
     .is_some_and(|(s, _)| s == 200)
 }
 
+/// Fetches the compact (`< 4 KB`) active player + NPC 3D model-id map.
+pub fn fetch_models_list(udp_host: &str, udp_port: u16) -> Option<String> {
+    let (status, raw) = udp_api_proxy(
+        udp_host,
+        udp_port,
+        "GET",
+        "/api/features/models/list",
+        "",
+        "",
+        Duration::from_secs(5),
+    )?;
+    if status != 200 {
+        return None;
+    }
+    Some(raw)
+}
+
+/// Syncs `POST /api/features/model/set` (3D model id + automatic 2D fallback skin).
+pub fn set_model_3d(udp_host: &str, udp_port: u16, username: &str, model_id: &str) -> bool {
+    let payload = json!({
+        "username": username.trim(),
+        "device_hash": pc_device_hash(username),
+        "model_id": model_id.trim(),
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/features/model/set",
+        "",
+        &payload.to_string(),
+        Duration::from_secs(8),
+    )
+    .is_some_and(|(s, _)| (200..300).contains(&s))
+}
+
 /// Sends device & launcher check-in (`OP_CHECKIN`, `/api/security/checkin`) matching Android schema.
 pub fn send_security_checkin(
     udp_host: &str,

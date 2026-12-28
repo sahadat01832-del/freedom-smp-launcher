@@ -529,6 +529,71 @@ pub extern "system" fn freedom_native_send_quick_command(
     }
 }
 
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeInitModels3d")]
+pub extern "system" fn freedom_native_init_models_3d(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    quality: jni::sys::jint,
+    total_ram_mb: jni::sys::jlong,
+    gpu_name: jni::objects::JString<'_>,
+) {
+    let gpu = env
+        .get_string(&gpu_name)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let home = horizon_client::logging::game_home();
+    let q = (quality.clamp(0, 4)) as u8;
+    let ram = total_ram_mb.max(0) as u64;
+    horizon_client::glb_avatars::init_runtime(&home, &gpu, ram, q);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetModelsQuality")]
+pub extern "system" fn freedom_native_set_models_quality(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    quality: jni::sys::jint,
+) {
+    horizon_client::glb_avatars::set_quality(quality.clamp(0, 4) as u8);
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetRemoteModels")]
+pub extern "system" fn freedom_native_set_remote_models(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    json: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&json) {
+        let rust_s: String = s.into();
+        horizon_client::glb_models::set_remote_models_json(&rust_s);
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetLocalModel3d")]
+pub extern "system" fn freedom_native_set_local_model_3d(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    model_id: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&model_id) {
+        let rust_s: String = s.into();
+        horizon_client::glb_avatars::set_local_model(&rust_s);
+        horizon_client::glb_models::set_local_model(&rust_s);
+    }
+}
+
+#[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetLocalUsername")]
+pub extern "system" fn freedom_native_set_local_username(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JObject<'_>,
+    username: jni::objects::JString<'_>,
+) {
+    if let Ok(s) = env.get_string(&username) {
+        let rust_s: String = s.into();
+        horizon_client::glb_avatars::set_local_username(&rust_s);
+    }
+}
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeUpdateTitleStatus")]
 pub extern "system" fn freedom_native_update_title_status(
     mut env: jni::JNIEnv<'_>,

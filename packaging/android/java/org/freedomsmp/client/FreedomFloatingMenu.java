@@ -3287,6 +3287,28 @@ public final class FreedomFloatingMenu {
         }
 
 
+        contentContainer.addView(makeSectionLabel("3D MODELS QUALITY (.glb AUTO-LOD)"));
+        final int curModelsQ = FreedomGraphicsProbe.getModelsQualityPref(activity);
+        final String[] mqLabels = {"Auto", "Low", "Med", "High", "Off"};
+        LinearLayout mqRow = makeRow();
+        for (int qi = 0; qi < mqLabels.length; qi++) {
+            final int qVal = qi;
+            final boolean qSel = (curModelsQ == qi);
+            mqRow.addView(makePillBtn((qSel ? "\u2713 " : "") + mqLabels[qi], qSel ? COL_EMERALD : COL_CARD,
+                    new View.OnClickListener() {
+                        @Override public void onClick(View v) {
+                            FreedomGraphicsProbe.saveModelsQualityPref(activity, qVal);
+                            try { dev.horizon.android.HorizonActivity.setModelsQualityFromJava(qVal); } catch (Throwable ignored) {}
+                            lastTabRenderSig = "";
+                            renderGraphicsTab();
+                        }
+                    }), weightLp(1f));
+        }
+        contentContainer.addView(mqRow, fullLp(3));
+        TextView glbHint = makeInfoText("Auto picks LOW (<=4 GB / PowerVR / Mali-G52), MED (6-8 GB) or HIGH (12 GB+ / PC). Applies live without restarting.", COL_MUTED);
+        glbHint.setTextSize(9.2f);
+        contentContainer.addView(glbHint, fullLp(4));
+
         } else if (gfxSubTab == 1) {
         // Flagship Freedom Native Shader: 1 real TBDR-tuned WGSL shader with 3 Tiers & 3 Styles.
         contentContainer.addView(makeSectionLabel("SHADER STATUS: " + shaderRuntimeStatus));

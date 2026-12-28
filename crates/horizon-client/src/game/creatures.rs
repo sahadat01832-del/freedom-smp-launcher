@@ -5974,6 +5974,12 @@ impl Game<'_> {
                 let block = horizon_client::mobs::aquatic::glow_squid_block_light(mob, lit);
                 packed = (packed & 0xFF) | ((block * 16) << 8);
             }
+            // Auto-LOD 3D `.glb` avatars: replace the vanilla 2D body only when
+            // the tier model is parsed and within the avatar/distance budget.
+            if horizon_client::glb_avatars::try_push_mob(mob, alpha, camera, packed) {
+                self.mark_entity(entity_start, &mob.kind.id);
+                continue;
+            }
             if mob.species() == Species::SulfurCube
                 && !horizon_client::mobs::trader::is_invisible(mob)
             {

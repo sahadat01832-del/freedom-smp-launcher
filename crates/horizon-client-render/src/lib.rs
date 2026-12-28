@@ -35,6 +35,7 @@ pub mod file_lock;
 pub mod fog;
 pub mod font;
 pub mod gfx;
+pub mod glb_models;
 pub mod graphics;
 pub mod graphics_style;
 pub mod graphics_ui;

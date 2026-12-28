@@ -48,6 +48,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
     private static native int nativeGetSelectedHotbarSlot();
     private static native String nativeGetActiveServerJson();
     private static native String nativePollBridgeMessages();
+    private static native void nativeInitModels3d(int quality, long totalRamMb, String gpuName);
+    private static native void nativeSetModelsQuality(int quality);
+    private static native void nativeSetRemoteModels(String json);
+    private static native void nativeSetLocalModel3d(String modelId);
+    private static native void nativeSetLocalUsername(String username);
     private static native void nativeSendBridgeJson(String json);
     private native void nativeSyncPlayerBadges(String json);
     private native void nativeSetMapWaypoint(String name, double x, double z, boolean clear);
@@ -372,6 +377,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
             boolean showCoords = getSharedPreferences("freedom_ui_prefs", MODE_PRIVATE)
                     .getBoolean("show_coordinates_hud", true);
             nativeSetShowCoordinates(showCoords);
+        } catch (Throwable ignored) {}
+        try {
+            int modelsQ = org.freedomsmp.client.FreedomGraphicsProbe.getModelsQualityPref(this);
+            long ramMb = org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(this);
+            String gpu = android.os.Build.HARDWARE + " " + android.os.Build.DEVICE;
+            nativeInitModels3d(modelsQ, ramMb, gpu);
         } catch (Throwable ignored) {}
         attachFullscreenInsetsListener();
         applyImmersiveFullscreen();
@@ -1549,6 +1560,26 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.util.Log.w("HorizonActivity", "reloadLocalAppearance failed", t);
             return false;
         }
+    }
+
+    /** Live 3D Models Quality change (0=Auto, 1=Low, 2=Med, 3=High, 4=Off). */
+    public static void setModelsQualityFromJava(int quality) {
+        try { nativeSetModelsQuality(quality); } catch (Throwable ignored) {}
+    }
+
+    /** Syncs `GET /api/features/models/list` JSON map into the GLB runtime. */
+    public static void setRemoteModelsFromJava(String json) {
+        if (json == null || json.isEmpty()) return;
+        try { nativeSetRemoteModels(json); } catch (Throwable ignored) {}
+    }
+
+    public static void setLocalModel3dFromJava(String modelId) {
+        try { nativeSetLocalModel3d(modelId == null ? "" : modelId); } catch (Throwable ignored) {}
+    }
+
+    public static void setLocalUsernameFromJava(String username) {
+        if (username == null || username.isEmpty()) return;
+        try { nativeSetLocalUsername(username); } catch (Throwable ignored) {}
     }
 
     public static boolean registerRemoteSkin(String username, byte[] pngBytes, boolean slim) {

@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.9.2";
-pub const LAUNCHER_VERSION_CODE: u32 = 51;
+pub const LAUNCHER_VERSION: &str = "3.0.0";
+pub const LAUNCHER_VERSION_CODE: u32 = 52;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -55,7 +55,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 11] = [
+pub const PC_CHANGELOG: [&str; 12] = [
+    "v3.0.0 — Auto-LOD 3D .glb Avatars (Low/Med/High) + automatic 2D fallback skin + /3dskin sync & 3D Models Quality selector.",
     "v2.9.2 — Android Freedom Midnight UI: new in-game Hub and launcher theme, smooth open/tab animations, bug fixes.",
     "v2.9.1 — New Freedom Midnight PC launcher UI, full Freedom rebrand of player-visible text.",
     "v2.9.0 — PC mods runtime ON, Mods/Packs Manager, real Minecraft item icons in Smart Shop.",
@@ -119,6 +120,10 @@ pub struct PcConfig {
     pub voice_team_name: String,
     pub enabled_mods: Vec<String>,
     pub custom_resources_path: String,
+    /// 3D Models Quality: 0=Auto, 1=Low, 2=Med, 3=High, 4=Off.
+    pub models_quality: u8,
+    /// Selected 3D `.glb` avatar model id (`""` = 2D skin).
+    pub model_3d: String,
 }
 
 impl Default for PcConfig {
@@ -173,6 +178,8 @@ impl Default for PcConfig {
             voice_team_name: String::new(),
             enabled_mods: vec!["fps-overlay".to_owned(), "zoom".to_owned(), "recipes".to_owned()],
             custom_resources_path: String::new(),
+            models_quality: 0,
+            model_3d: String::new(),
         }
     }
 }
@@ -239,6 +246,7 @@ impl PcConfig {
         self.voice_noise_gate = self.voice_noise_gate.clamp(0.0, 0.25);
         self.voice_speaker_vol = self.voice_speaker_vol.clamp(0.0, 2.0);
         self.voice_range_mode = self.voice_range_mode.min(2);
+        self.models_quality = self.models_quality.min(4);
         self.voice_team_mode = self.voice_team_mode.min(2);
         if self.skin_model != "slim" {
             self.skin_model = "classic".to_owned();

@@ -752,6 +752,8 @@ pub struct Renderer {
     mirror_group: wgpu::BindGroup,
     mirror: Option<MirrorTarget>,
     entity_pipeline: wgpu::RenderPipeline,
+    /// Auto-LOD 3D `.glb` skinned avatar renderer.
+    glb: crate::glb_models::GlbRenderer,
     hdr_mark_pipeline: wgpu::RenderPipeline,
     hdr_mark_lightning_pipeline: wgpu::RenderPipeline,
     weather: weather::Weather,
@@ -4102,6 +4104,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             mirror_group,
             mirror: None,
             entity_pipeline,
+            glb: crate::glb_models::GlbRenderer::new(&device, config.format.remove_srgb_suffix()),
             hdr_mark_pipeline,
             hdr_mark_lightning_pipeline,
             weather,
@@ -6061,6 +6064,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         }
         self.arena.clear_spare();
         self.sorted_indices.clear_spare();
+        self.glb.trim(aggressive);
         if aggressive {
             self.oit = None;
             // Phase 4 trim cascade: release TAA history, world target and the
@@ -8462,6 +8466,16 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 pass.set_bind_group(horizon_shader_api::stages::GROUP, group, &[]);
             }
         };
+        // Auto-LOD 3D `.glb` avatars: upload joint/model uniforms for this frame
+        // before the world pass starts (uses the same jittered view-projection).
+        self.glb.prepare(
+            &self.device,
+            &self.queue,
+            jittered,
+            view,
+            fog_color,
+            fog,
+        );
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: world_view,
@@ -8754,6 +8768,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 );
                 pass.set_bind_group(0, &self.group, &[]);
             }
+            // Auto-LOD 3D `.glb` avatars: drawn after vanilla opaque entity draws.
+            self.glb.draw(&mut pass);
+            pass.set_bind_group(0, &self.group, &[]);
             // BoatRenderer's water patch (RenderTypes.waterMask): depth only,
             // before translucent terrain, so no water shows inside the boat.
             if water_mask_quads > 0 && !oit_on {

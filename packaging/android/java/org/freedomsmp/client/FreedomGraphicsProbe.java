@@ -34,6 +34,7 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_BOOT_PENDING = "boot_pending_tier";
     private static final String KEY_BLACKLIST_MASK = "tier_blacklist_mask";
     private static final String KEY_LAST_GPU = "last_gpu";
+    private static final String KEY_MODELS_QUALITY = "models_quality_3d";
     private static final String KEY_LAST_VENDOR = "last_vendor";
     private static final String KEY_LAST_RAM_MB = "last_ram_mb";
     private static final String KEY_LAST_VULKAN_VER = "last_vulkan_ver";
@@ -107,6 +108,23 @@ public final class FreedomGraphicsProbe {
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** 3D Models Quality: 0=Auto, 1=Low, 2=Med, 3=High, 4=Off. */
+    public static int getModelsQualityPref(Context ctx) {
+        try {
+            int v = prefs(ctx).getInt(KEY_MODELS_QUALITY, 0);
+            return (v < 0 || v > 4) ? 0 : v;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    public static void saveModelsQualityPref(Context ctx, int quality) {
+        int q = quality < 0 ? 0 : Math.min(quality, 4);
+        try {
+            prefs(ctx).edit().putInt(KEY_MODELS_QUALITY, q).apply();
+        } catch (Throwable ignored) {}
     }
 
     public static ProbeResult resolve(Context ctx) {
@@ -657,7 +675,7 @@ public final class FreedomGraphicsProbe {
         return sb.toString();
     }
 
-    private static long getTotalRamMb(Context ctx) {
+    public static long getTotalRamMb(Context ctx) {
         try {
             ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {

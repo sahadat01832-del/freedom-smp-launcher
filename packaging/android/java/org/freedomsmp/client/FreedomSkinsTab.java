@@ -171,6 +171,35 @@ public final class FreedomSkinsTab {
         }), weightLp(activity, 1f));
         container.addView(top);
 
+        // ---- 3D Avatars (.glb) section: Auto-LOD badge + model pills + Clear ----
+        syncRemoteSkinsAsync(activity, username);
+        int mq = FreedomGraphicsProbe.getModelsQualityPref(activity);
+        String lodText = mq == 4 ? "OFF" : (mq == 1 ? "LOW" : mq == 2 ? "MED" : mq == 3 ? "HIGH" : "AUTO");
+        TextView glbLabel = new TextView(activity);
+        glbLabel.setText("3D Avatars (.glb) \u00b7 LOD: " + lodText);
+        glbLabel.setTextColor(COL_GOLD);
+        glbLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        glbLabel.setTextSize(10.5f);
+        glbLabel.setPadding(0, dp(activity, 6), 0, dp(activity, 2));
+        container.addView(glbLabel);
+        LinearLayout glbRow = makeRow(activity, 2);
+        for (int gi = 0; gi < GLB_MODEL_IDS.length; gi++) {
+            final String gid = GLB_MODEL_IDS[gi];
+            glbRow.addView(makeSmallBtn(activity, GLB_MODEL_NAMES[gi], COL_CARD, new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    syncModel3dAsync(activity, username, gid, exec, ui);
+                    Toast.makeText(activity, "3D avatar set: " + gid, Toast.LENGTH_SHORT).show();
+                }
+            }));
+        }
+        glbRow.addView(makeSmallBtn(activity, "Clear 3D", COL_CARD, new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                syncModel3dAsync(activity, username, "", exec, ui);
+                Toast.makeText(activity, "3D avatar cleared (2D skin restored)", Toast.LENGTH_SHORT).show();
+            }
+        }));
+        container.addView(glbRow);
+
         // Style Filter Chips
         HorizontalScrollView gScroll = new HorizontalScrollView(activity);
         gScroll.setHorizontalScrollBarEnabled(false);
@@ -473,6 +502,35 @@ public final class FreedomSkinsTab {
         });
     }
 
+    private static final String[] GLB_MODEL_IDS = {"chisa", "zhongli", "2b", "purple_night_npc"};
+    private static final String[] GLB_MODEL_NAMES = {"Chisa", "Zhongli", "2B", "Purple Night"};
+
+    /**
+     * Syncs the local 3D `.glb` model id (`""` clears). The server writes `models_db.json`
+     * and automatically applies the paired 2D fallback skin for non-Freedom launchers.
+     */
+    public static void syncModel3dAsync(final Context ctx, final String username, final String modelId,
+                                        final ExecutorService exec, final Handler ui) {
+        final Context appCtx = ctx.getApplicationContext();
+        final String uname = username != null ? username.trim() : "";
+        final String mid = modelId != null ? modelId.trim() : "";
+        dev.horizon.android.HorizonActivity.setLocalModel3dFromJava(mid);
+        SKIN_SYNC_EXEC.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (uname.isEmpty()) return;
+                    JSONObject body = new JSONObject();
+                    body.put("username", uname);
+                    body.put("device_hash", FreedomSecurityManager.computeDeviceHash(appCtx));
+                    String tok = FreedomSecurityManager.getSessionToken(appCtx);
+                    if (!tok.isEmpty()) body.put("session_token", tok);
+                    body.put("model_id", mid);
+                    FreedomSecurityManager.apiPost(appCtx, "/api/features/model/set", body, 8000);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
     /**
      * Fetches skins of online players from the Freedom SMP relay (`OP_API_PROXY`) and registers
      * changed PNGs directly into the Rust renderer atlas so everyone sees each other's skins live.
@@ -483,8 +541,17 @@ public final class FreedomSkinsTab {
         lastRemoteSkinPollMs = now;
         final Context appCtx = ctx.getApplicationContext();
         final String selfKey = selfUsername != null ? selfUsername.trim().toLowerCase(Locale.ROOT) : "";
+        if (selfUsername != null && !selfUsername.trim().isEmpty()) {
+            dev.horizon.android.HorizonActivity.setLocalUsernameFromJava(selfUsername.trim());
+        }
         SKIN_SYNC_EXEC.execute(new Runnable() {
             @Override public void run() {
+                try {
+                    String modelsRaw = FreedomSecurityManager.apiGet(appCtx, "/api/features/models/list", 6000);
+                    if (modelsRaw != null && !modelsRaw.isEmpty()) {
+                        dev.horizon.android.HorizonActivity.setRemoteModelsFromJava(modelsRaw);
+                    }
+                } catch (Throwable ignored) {}
                 try {
                     String raw = FreedomSecurityManager.apiGet(appCtx, "/api/features/skins/list?online_only=1", 6000);
                     if (raw == null || raw.isEmpty()) return;

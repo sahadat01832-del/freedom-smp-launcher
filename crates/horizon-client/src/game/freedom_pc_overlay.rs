@@ -143,6 +143,7 @@ enum BgUpdate {
     TpaInbox(Vec<net_api::TpaEntry>),
     ApiAction(EconomyApiResult),
     SkinStatus(String),
+    ModelsList(String),
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +168,10 @@ enum HitAct {
     TeamLeave,
     SelectSkin(String),
     ToggleSkinModel,
+    SelectModel3d(String),
+    ClearModel3d,
+    SetModelsQuality(u8),
+    RefreshModels3d,
     ToggleMute,
     ToggleOpenMic,
     CycleMic,
@@ -285,6 +290,12 @@ impl Default for FreedomPcState {
         );
         let (bg_tx, bg_rx) = mpsc::channel();
         let shader_packs = shader_pack_list::scan(&home.join("shaderpacks"));
+        horizon_client::glb_avatars::init_runtime(
+            &home,
+            "",
+            horizon_client::freedom_pc::system_total_ram_mb(),
+            cfg.models_quality,
+        );
         Self {
             home,
             cfg,
@@ -463,6 +474,9 @@ impl FreedomPcState {
                 }
                 let tpa = net_api::fetch_tpa_inbox(&host, port, &user);
                 let _ = tx.send(BgUpdate::TpaInbox(tpa));
+                if let Some(models_json) = net_api::fetch_models_list(&host, port) {
+                    let _ = tx.send(BgUpdate::ModelsList(models_json));
+                }
                 net_api::sync_active_event(&home, &host, port);
             });
     }
@@ -558,6 +572,11 @@ impl FreedomPcState {
 
 impl Game<'_> {
     pub(super) fn freedom_pc_tick(&mut self) {
+        // Auto-LOD 3D `.glb` avatars: keep local identity/model + quality live.
+        let local_name = self.options.player_name();
+        horizon_client::glb_avatars::set_local_username(&local_name);
+        horizon_client::glb_avatars::set_local_model(&self.freedom_pc.cfg.model_3d);
+        horizon_client::glb_avatars::set_quality(self.freedom_pc.cfg.models_quality);
         if let Some(r) = &self.remote {
             let addr = r.session.address.clone();
             let user = r.profile_name.clone();
@@ -665,6 +684,9 @@ impl Game<'_> {
                     );
                 }
                 BgUpdate::SkinStatus(msg) => self.freedom_pc.show_toast(msg, EMERALD),
+                BgUpdate::ModelsList(json) => {
+                    horizon_client::glb_models::set_remote_models_json(&json);
+                }
             }
         }
 
@@ -1045,6 +1067,64 @@ impl Game<'_> {
                     }
                     Err(e) => self.freedom_pc.show_toast(e, CORAL),
                 }
+            }
+            HitAct::SetModelsQuality(q) => {
+                let q = q.min(4);
+                self.freedom_pc.cfg.models_quality = q;
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                horizon_client::glb_avatars::set_quality(q);
+                self.freedom_pc.show_toast(
+                    format!(
+                        "3D Models Quality: {} ({})",
+                        horizon_client::glb_models::quality_label(q),
+                        horizon_client::glb_models::active_quality_label()
+                    ),
+                    SKY,
+                );
+            }
+            HitAct::RefreshModels3d => {
+                horizon_client::glb_models::refresh_manifest();
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                self.freedom_pc.show_toast("3D model catalog refresh requested", SKY);
+            }
+            HitAct::SelectModel3d(id) => {
+                self.freedom_pc.cfg.model_3d = id.clone();
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                horizon_client::glb_avatars::set_local_model(&id);
+                let host = self.freedom_pc.cfg.security_udp_host.clone();
+                let port = self.freedom_pc.cfg.security_udp_port;
+                let tx = self.freedom_pc.bg_tx.clone();
+                let user = username.clone();
+                let model = id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-model3d".into())
+                    .spawn(move || {
+                        let ok = net_api::set_model_3d(&host, port, &user, &model);
+                        let _ = tx.send(BgUpdate::SkinStatus(if ok {
+                            format!("3D skin set: {model} (2D fallback synced!)")
+                        } else {
+                            format!("3D skin saved locally: {model} (server sync failed)")
+                        }));
+                    });
+            }
+            HitAct::ClearModel3d => {
+                self.freedom_pc.cfg.model_3d.clear();
+                self.freedom_pc.cfg.save(&self.freedom_pc.home);
+                horizon_client::glb_avatars::set_local_model("");
+                let host = self.freedom_pc.cfg.security_udp_host.clone();
+                let port = self.freedom_pc.cfg.security_udp_port;
+                let tx = self.freedom_pc.bg_tx.clone();
+                let user = username.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-model3d".into())
+                    .spawn(move || {
+                        let ok = net_api::set_model_3d(&host, port, &user, "");
+                        let _ = tx.send(BgUpdate::SkinStatus(if ok {
+                            "3D skin cleared (2D fallback restored!)".to_owned()
+                        } else {
+                            "3D skin cleared locally".to_owned()
+                        }));
+                    });
             }
             HitAct::ToggleMute => {
                 self.freedom_pc.cfg.voice_muted = !self.freedom_pc.cfg.voice_muted;

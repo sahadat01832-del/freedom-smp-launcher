@@ -1,0 +1,588 @@
+//! Dedicated wgpu skinned-mesh pipeline for Auto-LOD 3D `.glb` avatars.
+//! Uses `array<mat4x4<f32>, 64>` per-avatar joint uniforms (WGSL source validated
+//! against SPIR-V, HLSL DX12 and GLSL ES 300 by the unit test below) and samples
+//! Minecraft block/sky light + fog so avatars blend into the world.
+
+use std::collections::HashMap;
+
+use glam::{Mat4, Vec3};
+
+use super::anim::{AnimInput, sample_joint_matrices};
+use super::mesh::GltfModel;
+use super::{MAX_JOINTS, global};
+
+pub const MAX_SLOTS: usize = 16;
+
+/// One avatar submitted by the game runtime for this frame.
+#[derive(Clone, Debug)]
+pub struct AvatarDraw {
+    pub model_id: String,
+    pub position: [f32; 3],
+    /// Body yaw in degrees (Minecraft yaw).
+    pub yaw: f32,
+    /// Head yaw relative to body, degrees.
+    pub head_yaw: f32,
+    /// Head pitch in degrees.
+    pub head_pitch: f32,
+    pub scale: f32,
+    pub y_offset: f32,
+    pub yaw_offset_deg: f32,
+    /// Combined block + sky light, 0..1.
+    pub light: f32,
+    /// Horizontal speed in blocks per second.
+    pub speed: f32,
+    pub airborne: bool,
+    pub sneaking: bool,
+    /// Attack swing progress 1.0 -> 0.0.
+    pub swing: f32,
+    /// Animation clock in seconds.
+    pub time: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GlbGlobals {
+    view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    fog_color: [f32; 4],
+    fog: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AvatarUniform {
+    joints: [[[f32; 4]; 4]; MAX_JOINTS],
+    model: [[f32; 4]; 4],
+    params: [f32; 4],
+}
+
+struct Slot {
+    buffer: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+}
+
+struct GpuModel {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    index_count: u32,
+    texture: wgpu::BindGroup,
+    joint_count: u32,
+    last_frame: u64,
+}
+
+fn make_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    data: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let size = (data.len().max(4)) as u64;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !data.is_empty() {
+        queue.write_buffer(&buffer, 0, data);
+    }
+    buffer
+}
+
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("glb base color"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // wgpu requires each row of `write_texture` data to be aligned to 256 bytes.
+    let row_bytes = (width as usize) * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_row = row_bytes.div_ceil(align) * align;
+    let data: Vec<u8> = if padded_row == row_bytes {
+        rgba.to_vec()
+    } else {
+        let mut padded = vec![0u8; padded_row * height as usize];
+        for y in 0..height as usize {
+            let src = y * row_bytes;
+            let dst = y * padded_row;
+            if src + row_bytes <= rgba.len() {
+                padded[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+            }
+        }
+        padded
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row as u32),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture
+}
+
+impl GpuModel {
+    fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture_layout: &wgpu::BindGroupLayout,
+        model: &GltfModel,
+    ) -> Self {
+        let vertex = make_buffer(
+            device,
+            queue,
+            "glb vertices",
+            bytemuck::cast_slice(&model.vertices),
+            wgpu::BufferUsages::VERTEX,
+        );
+        let index = make_buffer(
+            device,
+            queue,
+            "glb indices",
+            bytemuck::cast_slice(&model.indices),
+            wgpu::BufferUsages::INDEX,
+        );
+        let texture = upload_texture(
+            device,
+            queue,
+            model.texture.width,
+            model.texture.height,
+            &model.texture.rgba,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("glb sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glb texture group"),
+            layout: texture_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            vertex,
+            index,
+            index_count: model.indices.len() as u32,
+            texture: bind,
+            joint_count: model.joint_count() as u32,
+            last_frame: 0,
+        }
+    }
+}
+
+pub struct GlbRenderer {
+    pipeline: wgpu::RenderPipeline,
+    globals_buffer: wgpu::Buffer,
+    globals_bind: wgpu::BindGroup,
+    texture_layout: wgpu::BindGroupLayout,
+    slots: Vec<Slot>,
+    models: HashMap<String, GpuModel>,
+    draws: Vec<(usize, String)>,
+    frame: u64,
+}
+
+impl GlbRenderer {
+    #[must_use]
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("glb_skin.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+                "glb_skin.wgsl"
+            ))),
+        });
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glb globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let avatar_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glb avatar layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glb texture layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glb pipeline layout"),
+            bind_group_layouts: &[&globals_layout, &avatar_layout, &texture_layout],
+            ..Default::default()
+        });
+        const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+            0 => Float32x3,
+            1 => Float32x3,
+            2 => Float32x2,
+            3 => Uint32x4,
+            4 => Float32x4
+        ];
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<super::mesh::Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ATTRS,
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glb skin pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[vertex_layout],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glb globals"),
+            size: std::mem::size_of::<GlbGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("glb globals group"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals_buffer.as_entire_binding(),
+            }],
+        });
+        let mut slots = Vec::with_capacity(MAX_SLOTS);
+        for i in 0..MAX_SLOTS {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("glb avatar uniform"),
+                size: std::mem::size_of::<AvatarUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glb avatar group"),
+                layout: &avatar_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            slots.push(Slot { buffer, bind });
+            let _ = i;
+        }
+        Self {
+            pipeline,
+            globals_buffer,
+            globals_bind,
+            texture_layout,
+            slots,
+            models: HashMap::new(),
+            draws: Vec::new(),
+            frame: 0,
+        }
+    }
+
+    /// Uploads/updates per-avatar uniforms for this frame (before the render pass).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view_proj: Mat4,
+        view: Mat4,
+        fog_color: [f32; 4],
+        fog: [f32; 4],
+    ) {
+        self.frame = self.frame.wrapping_add(1);
+        self.draws.clear();
+        let globals = GlbGlobals {
+            view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            fog_color,
+            fog,
+        };
+        queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+
+        let store = global();
+        if store.take_gpu_trim() {
+            self.trim(true);
+        }
+        let Some(tier) = store.effective_tier() else {
+            self.evict_stale();
+            return;
+        };
+        let draws = store.current_avatars();
+        for (i, draw) in draws.iter().enumerate() {
+            if i >= MAX_SLOTS {
+                break;
+            }
+            let Some(model) = store.ready_model(&draw.model_id) else {
+                continue;
+            };
+            let key = format!("{}|{}", draw.model_id.to_ascii_lowercase(), tier);
+            if !self.models.contains_key(&key) {
+                let gpu = GpuModel::upload(device, queue, &self.texture_layout, &model);
+                self.models.insert(key.clone(), gpu);
+            }
+            let joints = if model.has_skin {
+                sample_joint_matrices(
+                    &model,
+                    &AnimInput {
+                        speed: draw.speed,
+                        airborne: draw.airborne,
+                        sneaking: draw.sneaking,
+                        swing: draw.swing,
+                        head_yaw: draw.head_yaw,
+                        head_pitch: draw.head_pitch,
+                        time: draw.time,
+                    },
+                )
+            } else {
+                Vec::new()
+            };
+            let mut uniform = AvatarUniform {
+                joints: [[[0.0; 4]; 4]; MAX_JOINTS],
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                params: [draw.light.clamp(0.05, 1.0), if model.has_skin { 1.0 } else { 0.0 }, 0.0, 0.0],
+            };
+            for j in 0..MAX_JOINTS {
+                uniform.joints[j] = Mat4::IDENTITY.to_cols_array_2d();
+            }
+            for (j, m) in joints.iter().take(MAX_JOINTS).enumerate() {
+                uniform.joints[j] = m.to_cols_array_2d();
+            }
+            // Static / unrigged meshes (0 joints) get a gentle floating bob + lean
+            // so they never look frozen.
+            let bob = if model.has_skin {
+                0.0
+            } else {
+                0.04 * (draw.time * 2.2).sin() + 0.015 * (draw.time * 1.3).sin()
+            };
+            let lean = if model.has_skin {
+                0.0
+            } else {
+                (draw.speed * 0.05).clamp(-0.25, 0.25)
+            };
+            let world = Mat4::from_translation(Vec3::new(
+                draw.position[0],
+                draw.position[1] + draw.y_offset,
+                draw.position[2],
+            )) * Mat4::from_rotation_y(
+                (draw.yaw + draw.yaw_offset_deg).to_radians(),
+            ) * Mat4::from_rotation_x(lean)
+                * Mat4::from_scale(Vec3::splat(draw.scale.max(0.05)));
+            uniform.model = world.to_cols_array_2d();
+            queue.write_buffer(&self.slots[i].buffer, 0, bytemuck::bytes_of(&uniform));
+            if let Some(gpu) = self.models.get_mut(&key) {
+                gpu.last_frame = self.frame;
+            }
+            self.draws.push((i, key));
+        }
+        self.evict_stale();
+    }
+
+    fn evict_stale(&mut self) {
+        let frame = self.frame;
+        self.models
+            .retain(|_, gpu| gpu.joint_count == 0 || frame.saturating_sub(gpu.last_frame) < 300);
+    }
+
+    /// Drops cached GPU buffers/textures (called from `trim_gpu_memory()` and
+    /// Android `onTrimMemory` under memory pressure).
+    pub fn trim(&mut self, aggressive: bool) {
+        if aggressive {
+            let current = self.frame;
+            self.models.retain(|_, gpu| gpu.last_frame == current);
+            self.draws.clear();
+            self.draws.shrink_to_fit();
+        } else {
+            let frame = self.frame;
+            self.models
+                .retain(|_, gpu| frame.saturating_sub(gpu.last_frame) < 60);
+        }
+    }
+
+    /// Draws all prepared avatars. Call inside the world pass after the entity draw.
+    pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if self.draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.globals_bind, &[]);
+        for (slot_index, key) in &self.draws {
+            let Some(gpu) = self.models.get(key) else {
+                continue;
+            };
+            let Some(slot) = self.slots.get(*slot_index) else {
+                continue;
+            };
+            pass.set_bind_group(1, &slot.bind, &[]);
+            pass.set_bind_group(2, &gpu.texture, &[]);
+            pass.set_vertex_buffer(0, gpu.vertex.slice(..));
+            pass.set_index_buffer(gpu.index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..gpu.index_count, 0, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    /// Guarantees the GLB skin shader compiles to all launch backends:
+    /// SPIR-V (Vulkan), HLSL (DX12), GLSL ES 300 (Android GLES3 / PowerVR / Mali).
+    #[test]
+    fn glb_skin_shader_validates_for_all_backends() {
+        let source = include_str!("glb_skin.wgsl");
+        let module = naga::front::wgsl::parse_str(source).expect("glb_skin.wgsl parse");
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect("glb_skin.wgsl validate");
+        for ep in &module.entry_points {
+            let spv_opts = naga::back::spv::Options::default();
+            let spv_pipe = naga::back::spv::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+            };
+            let spv = naga::back::spv::write_vec(&module, &info, &spv_opts, Some(&spv_pipe))
+                .expect("SPIR-V codegen");
+            assert!(!spv.is_empty(), "empty SPIR-V for {}", ep.name);
+
+            let hlsl_opts = naga::back::hlsl::Options {
+                shader_model: naga::back::hlsl::ShaderModel::V6_0,
+                fake_missing_bindings: true,
+                ..Default::default()
+            };
+            let hlsl_pipe = naga::back::hlsl::PipelineOptions {
+                entry_point: Some((ep.stage, ep.name.clone())),
+            };
+            let mut hlsl = String::new();
+            naga::back::hlsl::Writer::new(&mut hlsl, &hlsl_opts, &hlsl_pipe)
+                .write(&module, &info, None)
+                .expect("HLSL codegen");
+            assert!(!hlsl.is_empty(), "empty HLSL for {}", ep.name);
+
+            let glsl_opts = naga::back::glsl::Options {
+                version: naga::back::glsl::Version::Embedded {
+                    version: 300,
+                    is_webgl: false,
+                },
+                ..Default::default()
+            };
+            let glsl_pipe = naga::back::glsl::PipelineOptions {
+                shader_stage: ep.stage,
+                entry_point: ep.name.clone(),
+                multiview: None,
+            };
+            let mut glsl = String::new();
+            let mut writer = naga::back::glsl::Writer::new(
+                &mut glsl,
+                &module,
+                &info,
+                &glsl_opts,
+                &glsl_pipe,
+                naga::proc::BoundsCheckPolicies::default(),
+            )
+            .expect("GLSL ES 300 init");
+            writer.write().expect("GLSL ES 300 codegen");
+            assert!(!glsl.is_empty(), "empty GLSL ES 300 for {}", ep.name);
+        }
+    }
+}

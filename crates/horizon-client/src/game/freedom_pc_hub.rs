@@ -554,6 +554,23 @@ fn draw_graphics_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
         let tyy = y + (i / 2) as f32 * 36.0;
         toggle_btn(ui, st, x, tyy, half, label, on, act);
     }
+    let qy = y + 110.0;
+    ui.text(Face::Medium, 10.0, cx, qy + 6.0, TEXT, "3D Models Quality:");
+    let q_labels = ["Auto", "Low", "Med", "High", "Off"];
+    for (i, lbl) in q_labels.iter().enumerate() {
+        let sel = st.cfg.models_quality == i as u8;
+        draw_btn(
+            ui,
+            st,
+            [cx + 160.0 + i as f32 * 88.0, qy, 82.0, 26.0],
+            lbl,
+            if sel { EMERALD } else { BG_CARD },
+            if sel { ON_ACCENT } else { TEXT_SEC },
+            HitAct::SetModelsQuality(i as u8),
+        );
+    }
+    let badge = horizon_client::glb_models::active_quality_label();
+    ui.text(Face::Mono, 9.0, cx + 160.0, qy + 30.0, TEXT_SEC, &format!("Active LOD: {badge} (Auto/Low/Med/High/Off apply live)"));
     if ch > 300.0 {
         ui.text(Face::Mono, 9.0, cx, cy + ch - 16.0, TEXT_SEC, "All graphics changes apply live without restarting.");
     }
@@ -643,9 +660,42 @@ fn draw_skins_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
     if st.cached_skins.is_empty() {
         st.cached_skins = skins::list_skins(&st.home, "All");
     }
+    let badge = horizon_client::glb_models::active_quality_label();
+    draw_btn(
+        ui,
+        st,
+        [cx + 140.0, cy, 240.0, 26.0],
+        &format!("3D Avatars (.glb) · LOD: {badge}"),
+        BG_CARD,
+        SKY,
+        HitAct::RefreshModels3d,
+    );
+    let entries = horizon_client::glb_models::global().avatar_entries();
+    let row_y = cy + 34.0;
+    let mut grid_y = row_y + 34.0;
+    if entries.is_empty() {
+        draw_btn(ui, st, [cx, row_y, 170.0, 24.0], "Load 3D Catalog (.glb)", BG_CARD, SKY, HitAct::RefreshModels3d);
+        draw_btn(ui, st, [cx + 178.0, row_y, 130.0, 24.0], "Clear 3D Skin", BG_CARD, CORAL, HitAct::ClearModel3d);
+    } else {
+        let bw3 = ((cw - 136.0) / entries.len().min(6) as f32 - 8.0).clamp(80.0, 150.0);
+        for (i, entry) in entries.iter().take(6).enumerate() {
+            let sel = st.cfg.model_3d.eq_ignore_ascii_case(&entry.id);
+            draw_btn(
+                ui,
+                st,
+                [cx + i as f32 * (bw3 + 8.0), row_y, bw3, 24.0],
+                &format!("{}{}", if sel { "✓ " } else { "" }, entry.name),
+                if sel { EMERALD } else { BG_CARD },
+                if sel { ON_ACCENT } else { TEXT },
+                HitAct::SelectModel3d(entry.id.clone()),
+            );
+        }
+        let clear_x = cx + entries.len().min(6) as f32 * (bw3 + 8.0);
+        draw_btn(ui, st, [clear_x, row_y, 130.0, 24.0], "Clear 3D Skin", BG_CARD, CORAL, HitAct::ClearModel3d);
+        grid_y = row_y + 34.0;
+    }
     let list = st.cached_skins.clone();
-    let grid_y = cy + 34.0;
-    let grid_h = (ch - 34.0).max(60.0);
+    let grid_h = (cy + ch - grid_y).max(60.0);
     let cols = 6usize;
     let bw = (cw - (cols - 1) as f32 * 8.0) / cols as f32;
     let rows = list.len().div_ceil(cols);

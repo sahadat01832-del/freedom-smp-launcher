@@ -1,0 +1,76 @@
+name: Optimize GLB Auto-LOD (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_id:
+        description: 'Model id (e.g. chisa, zhongli, 2b, purple_night_npc)'
+        type: string
+        required: true
+      glb_url:
+        description: 'HTTPS URL of the raw .glb model'
+        type: string
+        required: true
+      tiers:
+        description: 'Comma-separated tiers (low,med,high)'
+        type: string
+        default: 'low,med,high'
+
+permissions:
+  contents: read
+
+jobs:
+  optimize:
+    name: Headless Blender Auto-LOD (${{ inputs.model_id }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Blender (headless)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends blender
+          blender --version | head -3
+
+      - name: Download raw GLB
+        env:
+          MODEL_ID: ${{ inputs.model_id }}
+          GLB_URL: ${{ inputs.glb_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p raw out
+          safe_id="$(printf '%s' "$MODEL_ID" | tr -cd 'A-Za-z0-9_-')"
+          if [ -z "$safe_id" ]; then echo "::error::Invalid model_id"; exit 1; fi
+          case "$GLB_URL" in
+            https://*) ;;
+            *) echo "::error::glb_url must use https://"; exit 1 ;;
+          esac
+          curl -fL --retry 3 --max-time 600 -o "raw/${safe_id}.glb" "$GLB_URL"
+          ls -la raw/
+
+      - name: Run Auto-LOD optimizer (decimate + textures + 64 bones + 1.80m)
+        env:
+          MODEL_ID: ${{ inputs.model_id }}
+          TIERS: ${{ inputs.tiers }}
+        run: |
+          set -euo pipefail
+          safe_id="$(printf '%s' "$MODEL_ID" | tr -cd 'A-Za-z0-9_-')"
+          blender --background --python packaging/glb/optimize_glb_lod.py -- \
+            --input "raw/${safe_id}.glb" --out out --id "$safe_id" --tiers "$TIERS"
+          ls -la out/
+          cat "out/${safe_id}_sha256.txt"
+
+      - name: Upload low/med/high GLB artifacts + SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: glb-lod-${{ inputs.model_id }}
+          path: |
+            out/*.glb
+            out/*_sha256.txt
+            out/*_lod.json
+          if-no-files-found: error
+          retention-days: 30
