@@ -31,6 +31,8 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -118,14 +120,14 @@ public final class FreedomFloatingMenu {
     public static final int PERF_FLAGS_ALL = 31;
 
     // Exact Freedom SMP Design System Palette
-    private static final int COL_BG = 0xF5070910;
-    private static final int COL_CARD = 0xFF0E1422;
-    private static final int COL_BORDER = 0xFF1F2D46;
-    private static final int COL_GOLD = 0xFFF59E0B;
-    private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
-    private static final int COL_CYAN = 0xFF38BDF8;
-    private static final int COL_EMERALD = 0xFF10B981;
-    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_BG = 0xF505080F;
+    private static final int COL_CARD = 0xFF0F1724;
+    private static final int COL_BORDER = 0xFF1E3048;
+    private static final int COL_GOLD = 0xFF2DD4BF;
+    private static final int COL_GOLD_BRIGHT = 0xFF5EEAD4;
+    private static final int COL_CYAN = 0xFF60A5FA;
+    private static final int COL_EMERALD = 0xFF34D399;
+    private static final int COL_ROSE = 0xFFFB7185;
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
@@ -437,6 +439,8 @@ public final class FreedomFloatingMenu {
     private TextView voiceStatusLabel;
     private String lastTabRenderSig = "";
     private volatile boolean panelOpen = false;
+    private int panelAnimSeq = 0;
+    private int lastContentTab = -1;
 
     private Thread micThread;
     private Thread playThread;
@@ -956,7 +960,7 @@ public final class FreedomFloatingMenu {
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setGravity(Gravity.CENTER);
             tv.setAlpha(0.45f);
-            tv.setBackground(StarkHudKit.pillBg(activity, 0xCC070B14, StarkHudKit.COL_GOLD, 5f));
+            tv.setBackground(StarkHudKit.pillBg(activity, 0xCC05080F, StarkHudKit.COL_GOLD, 5f));
             tv.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { setMasterHudHidden(false); }
             });
@@ -1022,6 +1026,7 @@ public final class FreedomFloatingMenu {
     public void onDestroy() {
         destroyed = true;
         paused = true;
+        try { FreedomGlassKit.dismissToastNow(); } catch (Throwable ignored) {}
         ui.removeCallbacks(pollScheduleTask);
         ui.removeCallbacks(dimOrbTask);
         stopAudioLoops();
@@ -1708,7 +1713,7 @@ public final class FreedomFloatingMenu {
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(COL_ROSE);
-        dotBg.setStroke(dp(1), 0xFF070910);
+        dotBg.setStroke(dp(1), 0xFF05080F);
         muteDotView.setBackground(dotBg);
         muteDotView.setVisibility(View.GONE);
         FrameLayout.LayoutParams dotLp = new FrameLayout.LayoutParams(dp(11), dp(11));
@@ -1722,7 +1727,7 @@ public final class FreedomFloatingMenu {
         GradientDrawable alertBg = new GradientDrawable();
         alertBg.setShape(GradientDrawable.OVAL);
         alertBg.setColor(COL_CYAN);
-        alertBg.setStroke(dp(1), 0xFF070910);
+        alertBg.setStroke(dp(1), 0xFF05080F);
         alertDotView.setBackground(alertBg);
         alertDotView.setVisibility(View.GONE);
         FrameLayout.LayoutParams alertLp = new FrameLayout.LayoutParams(dp(10), dp(10));
@@ -1907,7 +1912,7 @@ public final class FreedomFloatingMenu {
         topCloseBtn.setTextColor(FreedomGlassKit.TEXT);
         topCloseBtn.setTextSize(12.5f);
         topCloseBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        topCloseBtn.setBackground(FreedomGlassKit.pillBg(activity, 0xFF232A38, FreedomGlassKit.RIM_SUBTLE));
+        topCloseBtn.setBackground(FreedomGlassKit.pillBg(activity, 0xFF162235, FreedomGlassKit.RIM_SUBTLE));
         topCloseBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { closePanelAnimated(); }
         });
@@ -1986,11 +1991,11 @@ public final class FreedomFloatingMenu {
         } else if (state == 1) {
             footerMicBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_GOLD, StarkHudKit.COL_GOLD_BRIGHT, 4f));
             footerMicBtn.setText("Mic: MUTED");
-            footerMicBtn.setTextColor(0xFF070910);
+            footerMicBtn.setTextColor(0xFF05080F);
         } else {
             footerMicBtn.setBackground(StarkHudKit.pillBg(activity, StarkHudKit.COL_EMERALD, StarkHudKit.COL_CYAN, 4f));
             footerMicBtn.setText("Mic: LIVE");
-            footerMicBtn.setTextColor(0xFF070910);
+            footerMicBtn.setTextColor(0xFF05080F);
         }
     }
 
@@ -2035,7 +2040,7 @@ public final class FreedomFloatingMenu {
         StarkHudKit.setIconLabel(mapToggleBtn, StarkHudKit.Icon.MAP,
                 on ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_CYAN, 12, 5);
         mapToggleBtn.setBackground(StarkHudKit.pillBg(
-                activity, on ? StarkHudKit.COL_CYAN : 0xFF0E1422, on ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
+                activity, on ? StarkHudKit.COL_CYAN : 0xFF0F1724, on ? StarkHudKit.COL_GOLD : StarkHudKit.COL_BORDER, 5f));
         mapToggleBtn.setTextColor(on ? StarkHudKit.COL_DARK_TEXT : StarkHudKit.COL_TEXT);
     }
 
@@ -2228,6 +2233,14 @@ public final class FreedomFloatingMenu {
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
             panelFocusable = false;
             panelParams.token = token;
+            final int seq = ++panelAnimSeq;
+            panelScrim.animate().cancel();
+            panelCard.animate().cancel();
+            panelScrim.setAlpha(0f);
+            panelScrim.setClickable(true);
+            panelCard.setScaleX(0.92f);
+            panelCard.setScaleY(0.92f);
+            panelCard.setAlpha(0f);
             if (!panelAttached) {
                 wm.addView(panelScrim, panelParams);
                 panelAttached = true;
@@ -2238,14 +2251,15 @@ public final class FreedomFloatingMenu {
             lastTabRenderSig = "";
             if (mapOverlay != null) mapOverlay.setOverlaySuppressed(true);
             wakeOrb();
-
-            // Instant zero-lag open: render immediately from cached snapshot
-            panelCard.setScaleX(1f);
-            panelCard.setScaleY(1f);
-            panelCard.setAlpha(1f);
             updateOrbStatus(lastState);
             updateFooterMicBtn();
             updateMapToggleStyle();
+            // Start the reveal before content rebuild so the panel stays visible even if a
+            // tab renderer throws.
+            panelScrim.animate().alpha(1f).setDuration(190)
+                    .setInterpolator(new DecelerateInterpolator()).start();
+            panelCard.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                    .setDuration(230).setInterpolator(new OvershootInterpolator(1.08f)).start();
             refreshActiveTab(lastState);
 
             if (activeTab == 2 && !hasMicPermission() && !micPermRequested) {
@@ -2268,13 +2282,46 @@ public final class FreedomFloatingMenu {
 
     private void closePanelAnimated() {
         if (!panelOpen) return;
-        closePanelImmediate();
+        panelOpen = false;
+        panelFocusable = false;
+        if (mapOverlay != null) mapOverlay.setOverlaySuppressed(false);
         scheduleOrbDim();
+        if (!panelAttached || panelScrim == null || panelCard == null) {
+            closePanelImmediate();
+            return;
+        }
+        final int seq = ++panelAnimSeq;
+        panelScrim.setClickable(false);
+        panelScrim.animate().cancel();
+        panelCard.animate().cancel();
+        panelScrim.animate().alpha(0f).setDuration(150)
+                .setInterpolator(new DecelerateInterpolator()).start();
+        panelCard.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(150)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(new Runnable() {
+                    @Override public void run() {
+                        if (seq != panelAnimSeq) return;
+                        closePanelImmediate();
+                    }
+                }).start();
     }
 
     private void closePanelImmediate() {
+        panelAnimSeq++;
         panelOpen = false;
         panelFocusable = false;
+        lastContentTab = -1;
+        if (panelScrim != null) {
+            panelScrim.animate().cancel();
+            panelScrim.setAlpha(1f);
+            panelScrim.setClickable(true);
+        }
+        if (panelCard != null) {
+            panelCard.animate().cancel();
+            panelCard.setAlpha(1f);
+            panelCard.setScaleX(1f);
+            panelCard.setScaleY(1f);
+        }
         if (mapOverlay != null) mapOverlay.setOverlaySuppressed(false);
         // Phase 4: keep the one attached overlay and hide it (no WindowManager
         // remove/add transaction on every panel toggle).
@@ -2300,6 +2347,7 @@ public final class FreedomFloatingMenu {
         }
         if (aggressive) {
             try { FreedomEconomyClient.clearCache(); } catch (Throwable ignored) {}
+            try { FreedomHubTabs.clearIconCache(); } catch (Throwable ignored) {}
         }
     }
 
@@ -2316,7 +2364,7 @@ public final class FreedomFloatingMenu {
             if (sp.speaking) { nearbySpeaking = true; break; }
         }
         // Live status ring: green = voice connected, amber = muted, gray = singleplayer/offline
-        int ringColor = 0xFF64748B;
+        int ringColor = 0xFF7D8DA3;
         if (micMuted) {
             ringColor = COL_GOLD;
         } else if (selfSpeaking || st.connected) {
@@ -2520,6 +2568,16 @@ public final class FreedomFloatingMenu {
                         }
                     });
         }
+        boolean switched = activeTab != lastContentTab;
+        lastContentTab = activeTab;
+        if (switched && contentContainer != null) {
+            contentContainer.setAlpha(0f);
+            contentContainer.setTranslationY(dp(10));
+            contentContainer.animate().alpha(1f).translationY(0f)
+                    .setDuration(230)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+        }
     }
 
     private void renderShopAndTradeHub() {
@@ -2551,6 +2609,7 @@ public final class FreedomFloatingMenu {
         } else {
             FreedomHubTabs.renderShopTab(activity, body, currentUsername, hubState, hubExec, ui, hubHost, serverSession);
         }
+        FreedomGlassKit.animateIn(body);
     }
 
     private void renderVoiceAndTeamHub(final NativeVoiceEngine.EngineState st) {
@@ -2574,6 +2633,7 @@ public final class FreedomFloatingMenu {
             renderVoiceTab(st);
         }
         contentContainer.addView(seg, 0, fullLp(0));
+        FreedomGlassKit.animateIn(contentContainer);
     }
 
     private void renderMapAndSkinsHub() {
@@ -2581,7 +2641,7 @@ public final class FreedomFloatingMenu {
         LinearLayout quick = makeRow();
         boolean mapOn = mapOverlay != null && mapOverlay.isVisible();
         quick.addView(FreedomGlassKit.makeButton(activity, mapOn ? "Minimap: On" : "Minimap: Off",
-                mapOn ? FreedomGlassKit.ICE : 0xFF232A38, new View.OnClickListener() {
+                mapOn ? FreedomGlassKit.ICE : 0xFF162235, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (mapOverlay != null) mapOverlay.toggle();
                 updateMapToggleStyle();
@@ -2597,7 +2657,7 @@ public final class FreedomFloatingMenu {
             }
         }), weightLp(1f));
         quick.addView(FreedomGlassKit.makeButton(activity, nameplateHudEnabled ? "Badges: On" : "Badges: Off",
-                nameplateHudEnabled ? FreedomGlassKit.EMERALD : 0xFF232A38, new View.OnClickListener() {
+                nameplateHudEnabled ? FreedomGlassKit.EMERALD : 0xFF162235, new View.OnClickListener() {
             @Override public void onClick(View v) {
                 nameplateHudEnabled = !nameplateHudEnabled;
                 activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE).edit()
@@ -2647,7 +2707,7 @@ public final class FreedomFloatingMenu {
 
         // Prominent orange Mic permission button if RECORD_AUDIO not granted yet
         if (!hasMicPermission()) {
-            Button micPermBtn = makePillBtn("🎙️ Allow Microphone Access", 0xFFEA580C, new View.OnClickListener() {
+            Button micPermBtn = makePillBtn("🎙️ Allow Microphone Access", 0xFFFB923C, new View.OnClickListener() {
                 @Override public void onClick(View v) { requestMicOrOpenSettings(); }
             });
             micPermBtn.setTextColor(0xFFFFFFFF);

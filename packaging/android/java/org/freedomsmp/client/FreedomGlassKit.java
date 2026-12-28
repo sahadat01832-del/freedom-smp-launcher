@@ -18,7 +18,10 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
@@ -29,36 +32,36 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 /**
- * FreedomGlassKit — Clean, Calm Flat-Dark Design System (v2.3.0).
- * Simple, readable, spacious mobile game UI with zero clutter:
- * - Soft dark charcoal surfaces (#12161E / #1A202B) with subtle hairlines
- * - Single warm amber primary accent (#F59E0B), green live (#10B981), red danger (#EF4444)
- * - Readable typography (10.5sp–14sp) and comfortable touch targets
- * - Clean dark modal sheets replacing ugly stock Android gray AlertDialogs
- * - Minimalist ☰ circular MenuButtonDrawable & clean top-center Toast pill
+ * FreedomGlassKit — Freedom Midnight Design System (v2.9.2).
+ * Professional, calm dark mobile UI that matches the PC launcher theme:
+ * - Deep obsidian surfaces (#05080F / #0B1220 / #0F1724) with soft teal hairlines
+ * - Aurora teal primary accent (#2DD4BF / #5EEAD4), emerald live, coral danger
+ * - Clear typography and comfortable 30–36dp touch targets
+ * - Touch press animations, fade/slide reveal helpers and clean dark sheets
+ * - Minimalist ☰ circular menu orb and animated top-center toast pill
  */
 public final class FreedomGlassKit {
     // Calm Flat-Dark Palette
-    public static final int SHEET_BG = 0xF212161E;
-    public static final int RAIL_BG = 0xFF0E1218;
-    public static final int CARD_BG = 0xFF1A202B;
-    public static final int CARD_SEL_BG = 0xFF232B3A;
-    public static final int INPUT_BG = 0xFF0F131A;
-    public static final int SEG_BG = 0xFF0E1218;
+    public static final int SHEET_BG = 0xF20B1220;
+    public static final int RAIL_BG = 0xFF080D16;
+    public static final int CARD_BG = 0xFF0F1724;
+    public static final int CARD_SEL_BG = 0xFF172A3C;
+    public static final int INPUT_BG = 0xFF060A12;
+    public static final int SEG_BG = 0xFF080D16;
 
     public static final int RIM_SHEET = 0x26FFFFFF;
     public static final int RIM_SUBTLE = 0x18FFFFFF;
-    public static final int RIM_ACTIVE = 0xCCF59E0B;
+    public static final int RIM_ACTIVE = 0xCC2DD4BF;
 
     // Disciplined Accent Colors
-    public static final int GOLD = 0xFFF59E0B;
-    public static final int GOLD_BRIGHT = 0xFFFBBF24;
-    public static final int ICE = 0xFF38BDF8;
-    public static final int EMERALD = 0xFF10B981;
-    public static final int CORAL = 0xFFEF4444;
-    public static final int TEXT = 0xFFF3F4F6;
-    public static final int TEXT_SEC = 0xFF9CA3AF;
-    public static final int DARK_INK = 0xFF111827;
+    public static final int GOLD = 0xFF2DD4BF;
+    public static final int GOLD_BRIGHT = 0xFF5EEAD4;
+    public static final int ICE = 0xFF60A5FA;
+    public static final int EMERALD = 0xFF34D399;
+    public static final int CORAL = 0xFFF87171;
+    public static final int TEXT = 0xFFF8FAFC;
+    public static final int TEXT_SEC = 0xFF94A3B8;
+    public static final int DARK_INK = 0xFF03110F;
 
     private static final Handler UI = new Handler(Looper.getMainLooper());
     private static View activeToastView = null;
@@ -83,7 +86,66 @@ public final class FreedomGlassKit {
     }
 
     public static GradientDrawable goldGradient(Context ctx, float radiusDp) {
-        return roundRect(ctx, GOLD, 0, 0f, radiusDp);
+        GradientDrawable d = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{GOLD_BRIGHT, GOLD});
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(ctx, radiusDp));
+        return d;
+    }
+
+    /** Smooth fade + rise reveal for cards, sheets and lists. */
+    public static void animateIn(View v) {
+        if (v == null) return;
+        Context ctx = v.getContext();
+        v.animate().cancel();
+        v.setAlpha(0f);
+        v.setTranslationY(dp(ctx, 12));
+        v.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(230)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+    }
+
+    /** Staggered reveal for a small group of child cards (first rows only keeps it light). */
+    public static void staggerIn(ViewGroup parent, int maxChildren) {
+        if (parent == null) return;
+        int n = Math.min(parent.getChildCount(), Math.max(0, maxChildren));
+        for (int i = 0; i < n; i++) {
+            final View child = parent.getChildAt(i);
+            if (child == null) continue;
+            child.animate().cancel();
+            child.setAlpha(0f);
+            child.setTranslationY(dp(child.getContext(), 10));
+            child.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setStartDelay(i * 35L)
+                    .setDuration(220)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+        }
+    }
+
+    /** Tactile press animation; returns false so the normal click listener still fires. */
+    public static void attachPressAnim(final View v) {
+        if (v == null) return;
+        v.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View view, MotionEvent ev) {
+                int a = ev.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN) {
+                    view.animate().cancel();
+                    view.animate().scaleX(0.955f).scaleY(0.955f).setDuration(70).start();
+                } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    view.animate().cancel();
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(170)
+                            .setInterpolator(new OvershootInterpolator(1.8f)).start();
+                }
+                return false;
+            }
+        });
     }
 
     public static GradientDrawable sheetBg(Context ctx) {
@@ -111,7 +173,7 @@ public final class FreedomGlassKit {
         int r = (color >> 16) & 0xFF;
         int g = (color >> 8) & 0xFF;
         int b = color & 0xFF;
-        return (r * 299 + g * 587 + b * 114) / 1000 > 145;
+        return (r * 299 + g * 587 + b * 114) / 1000 > 140;
     }
 
     public static Button makeButton(Context ctx, String label, int accentOrFill, View.OnClickListener click) {
@@ -120,33 +182,37 @@ public final class FreedomGlassKit {
         b.setText(label);
         b.setSingleLine(true);
         b.setMinHeight(0);
-        b.setMinimumHeight(dp(ctx, 30));
+        b.setMinimumHeight(dp(ctx, 36));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        b.setPadding(dp(ctx, 12), dp(ctx, 6), dp(ctx, 12), dp(ctx, 6));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+        b.setLetterSpacing(0.015f);
+        b.setPadding(dp(ctx, 13), dp(ctx, 7), dp(ctx, 13), dp(ctx, 7));
         b.setStateListAnimator(null);
+        b.setElevation(0f);
 
+        boolean darkSurface = accentOrFill == 0 || (!isLight(accentOrFill) && ((accentOrFill >> 16 & 0xFF) + (accentOrFill >> 8 & 0xFF) + (accentOrFill & 0xFF)) < 210);
         if (accentOrFill == GOLD || accentOrFill == GOLD_BRIGHT) {
-            b.setBackground(roundRect(ctx, GOLD, 0, 0f, 9f));
+            b.setBackground(goldGradient(ctx, 11f));
             b.setTextColor(DARK_INK);
-        } else if (isLight(accentOrFill) || accentOrFill == CORAL || accentOrFill == 0xFFDC2626 || accentOrFill == 0xFFEA580C || accentOrFill == EMERALD || accentOrFill == 0xFF3B82F6) {
-            b.setBackground(roundRect(ctx, accentOrFill, 0, 0f, 9f));
-            b.setTextColor(isLight(accentOrFill) ? DARK_INK : TEXT);
-        } else {
-            b.setBackground(roundRect(ctx, 0xFF232A38, RIM_SUBTLE, 0.8f, 9f));
+        } else if (darkSurface) {
+            b.setBackground(roundRect(ctx, 0xFF162235, RIM_SUBTLE, 0.9f, 11f));
             b.setTextColor(TEXT);
+        } else {
+            b.setBackground(roundRect(ctx, accentOrFill, 0, 0f, 11f));
+            b.setTextColor(isLight(accentOrFill) ? DARK_INK : TEXT);
         }
+        attachPressAnim(b);
         if (click != null) b.setOnClickListener(click);
         return b;
     }
 
     public static Button makeSmallButton(Context ctx, String label, int accentOrFill, View.OnClickListener click) {
         Button b = makeButton(ctx, label, accentOrFill, click);
-        b.setMinimumHeight(dp(ctx, 26));
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.6f);
-        b.setPadding(dp(ctx, 9), dp(ctx, 4.5f), dp(ctx, 9), dp(ctx, 4.5f));
+        b.setMinimumHeight(dp(ctx, 30));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f);
+        b.setPadding(dp(ctx, 10), dp(ctx, 5.5f), dp(ctx, 10), dp(ctx, 5.5f));
         return b;
     }
 
@@ -170,8 +236,9 @@ public final class FreedomGlassKit {
             tv.setPadding(dp(ctx, 8), dp(ctx, 6), dp(ctx, 8), dp(ctx, 6));
             tv.setTextColor(sel ? DARK_INK : TEXT_SEC);
             if (sel) {
-                tv.setBackground(roundRect(ctx, GOLD, 0, 0f, 8f));
+                tv.setBackground(goldGradient(ctx, 9f));
             }
+            attachPressAnim(tv);
             tv.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (cb != null) cb.onSelect(idx);
@@ -197,9 +264,9 @@ public final class FreedomGlassKit {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(dp(ctx, 6), dp(ctx, 8), dp(ctx, 6), dp(ctx, 8));
         tv.setTextColor(active ? TEXT : TEXT_SEC);
-        int bg = active ? 0xFF232C3C : CARD_BG;
+        int bg = active ? CARD_SEL_BG : CARD_BG;
         int stroke = active ? tintColor : RIM_SUBTLE;
-        tv.setBackground(roundRect(ctx, bg, stroke, active ? 1.1f : 0.8f, 10f));
+        tv.setBackground(roundRect(ctx, bg, stroke, active ? 1.1f : 0.8f, 11f));
         if (icon != null) {
             StarkHudKit.StarkIconDrawable d = new StarkHudKit.StarkIconDrawable(icon, tintColor);
             int sz = dp(ctx, 16);
@@ -207,6 +274,7 @@ public final class FreedomGlassKit {
             tv.setCompoundDrawables(null, d, null, null);
             tv.setCompoundDrawablePadding(dp(ctx, 4));
         }
+        attachPressAnim(tv);
         if (click != null) tv.setOnClickListener(click);
         return tv;
     }
@@ -233,7 +301,7 @@ public final class FreedomGlassKit {
     /** Clean rounded SeekBar with circular thumb. */
     public static void styleSeekBar(SeekBar sb, int accentColor) {
         Context ctx = sb.getContext();
-        GradientDrawable bgTrack = roundRect(ctx, 0xFF242C3A, 0, 0f, 999f);
+        GradientDrawable bgTrack = roundRect(ctx, 0xFF1E2A3D, 0, 0f, 999f);
         GradientDrawable fillTrack = roundRect(ctx, accentColor, 0, 0f, 999f);
         LayerDrawable ld = new LayerDrawable(new Drawable[]{
                 bgTrack,
@@ -292,7 +360,7 @@ public final class FreedomGlassKit {
         Button cancelBtn = makeSmallButton(
                 activity,
                 secondaryLabel != null ? secondaryLabel : "Close",
-                0xFF232A38,
+                0xFF162235,
                 new View.OnClickListener() {
                     @Override public void onClick(View v) { d.dismiss(); }
                 });
@@ -347,6 +415,7 @@ public final class FreedomGlassKit {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i > 0) lp.topMargin = dp(activity, 5);
+            attachPressAnim(row);
             row.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     if (ref[0] != null) ref[0].dismiss();
@@ -388,9 +457,13 @@ public final class FreedomGlassKit {
             float cy = b.exactCenterY();
             float r = Math.min(b.width(), b.height()) * 0.46f;
 
-            // Calm frosted dark circle
+            // Soft status glow behind the frosted circle
             p.setStyle(Paint.Style.FILL);
-            p.setColor(0xC812161E);
+            p.setColor((ringColor & 0x00FFFFFF) | 0x26000000);
+            c.drawCircle(cx, cy, r * 1.04f, p);
+
+            // Calm frosted dark circle
+            p.setColor(0xE60B1220);
             c.drawCircle(cx, cy, r, p);
 
             // Subtle crisp ring
@@ -413,7 +486,7 @@ public final class FreedomGlassKit {
                 float dx = cx + r * 0.66f;
                 float dy = cy + r * 0.66f;
                 float dr = r * 0.22f;
-                p.setColor(0xFF12161E);
+                p.setColor(0xFF0B1220);
                 c.drawCircle(dx, dy, dr * 1.4f, p);
                 p.setColor(dotColor);
                 c.drawCircle(dx, dy, dr, p);
@@ -442,7 +515,7 @@ public final class FreedomGlassKit {
                 pill.setOrientation(LinearLayout.HORIZONTAL);
                 pill.setGravity(Gravity.CENTER_VERTICAL);
                 pill.setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 14), dp(activity, 7));
-                pill.setBackground(pillBg(activity, 0xEE12161E, RIM_SHEET));
+                pill.setBackground(pillBg(activity, 0xEE0B1220, RIM_ACTIVE));
                 pill.setElevation(dp(activity, 10));
 
                 View dot = new View(activity);
@@ -476,10 +549,13 @@ public final class FreedomGlassKit {
                 try {
                     pill.setAlpha(0f);
                     pill.setTranslationY(-dp(activity, 12));
+                    pill.setScaleX(0.94f);
+                    pill.setScaleY(0.94f);
                     wm.addView(pill, lp);
                     activeToastView = pill;
                     activeToastWm = wm;
-                    pill.animate().alpha(1f).translationY(0f).setDuration(160).start();
+                    pill.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
+                            .setDuration(180).setInterpolator(new OvershootInterpolator(1.2f)).start();
                     final View ref = pill;
                     UI.postDelayed(new Runnable() {
                         @Override public void run() {
@@ -495,6 +571,13 @@ public final class FreedomGlassKit {
                     }, 1800L);
                 } catch (Throwable ignored) {}
             }
+        });
+    }
+
+    /** Force-removes the floating toast so an activity can finish without leaking a window. */
+    public static void dismissToastNow() {
+        UI.post(new Runnable() {
+            @Override public void run() { dismissActiveToast(); }
         });
     }
 

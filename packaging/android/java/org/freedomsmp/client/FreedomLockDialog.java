@@ -75,7 +75,7 @@ public final class FreedomLockDialog {
         row.addView(closeBtn);
 
         if (!ownerDisabled) {
-            TextView copyBtn = makeBtn(activity, d, "Copy Plugin Link", 0xFF10B981, 0xFF04130D);
+            TextView copyBtn = makeBtn(activity, d, "Copy Plugin Link", 0xFF34D399, 0xFF03110F);
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             clp.leftMargin = (int) (8 * d);

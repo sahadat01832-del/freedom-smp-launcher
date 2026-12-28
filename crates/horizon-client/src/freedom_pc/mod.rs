@@ -15,8 +15,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "2.9.1";
-pub const LAUNCHER_VERSION_CODE: u32 = 50;
+pub const LAUNCHER_VERSION: &str = "2.9.2";
+pub const LAUNCHER_VERSION_CODE: u32 = 51;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -45,7 +45,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 10] = [
+pub const PC_CHANGELOG: [&str; 11] = [
+    "v2.9.2 — Android Freedom Midnight UI: new in-game Hub and launcher theme, smooth open/tab animations, bug fixes.",
     "v2.9.1 — New Freedom Midnight PC launcher UI, full Freedom rebrand of player-visible text.",
     "v2.9.0 — PC mods runtime ON, Mods/Packs Manager, real Minecraft item icons in Smart Shop.",
     "True Vanilla OFF purity, GPU-cached minimap (no per-frame quad flood), scrollable Hub tabs, Graphics & Players tabs.",

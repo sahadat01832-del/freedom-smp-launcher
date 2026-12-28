@@ -31,22 +31,22 @@ import android.widget.TextView;
  */
 public final class StarkHudKit {
     // Exact Freedom Edition Tactical Palette
-    public static final int COL_BG = 0xE6070910;
-    public static final int COL_BG_SOLID = 0xFF070910;
-    public static final int COL_PANEL = 0xEE0E1422;
+    public static final int COL_BG = 0xE605080F;
+    public static final int COL_BG_SOLID = 0xFF05080F;
+    public static final int COL_PANEL = 0xEE0F1724;
     public static final int COL_PANEL_ALT = 0xF0141D30;
     public static final int COL_PANEL_SEL = 0xF218253E;
-    public static final int COL_BORDER = 0xFF23324D;
-    public static final int COL_GOLD = 0xFFF59E0B;
-    public static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
-    public static final int COL_CRIMSON = 0xFFDC2626;
-    public static final int COL_ROSE = 0xFFF43F5E;
-    public static final int COL_CYAN = 0xFF38BDF8;
-    public static final int COL_EMERALD = 0xFF10B981;
-    public static final int COL_ORANGE = 0xFFEA580C;
+    public static final int COL_BORDER = 0xFF1E3048;
+    public static final int COL_GOLD = 0xFF2DD4BF;
+    public static final int COL_GOLD_BRIGHT = 0xFF5EEAD4;
+    public static final int COL_CRIMSON = 0xFFF87171;
+    public static final int COL_ROSE = 0xFFFB7185;
+    public static final int COL_CYAN = 0xFF60A5FA;
+    public static final int COL_EMERALD = 0xFF34D399;
+    public static final int COL_ORANGE = 0xFFFB923C;
     public static final int COL_TEXT = 0xFFF8FAFC;
     public static final int COL_MUTED = 0xFF94A3B8;
-    public static final int COL_DARK_TEXT = 0xFF070910;
+    public static final int COL_DARK_TEXT = 0xFF05080F;
 
     public enum Icon {
         PLAY, SHOP, MIC, MIC_OFF, MAP, SKIN, BOLT,
@@ -261,7 +261,7 @@ public final class StarkHudKit {
             canvas.drawCircle(cx, cy, radius, paint);
 
             // Dark obsidian housing
-            paint.setColor(0xF0070B14);
+            paint.setColor(0xF005080F);
             canvas.drawCircle(cx, cy, radius * 0.86f, paint);
 
             // Metallic gold outer bezel
@@ -308,7 +308,7 @@ public final class StarkHudKit {
                 float dx = cx + radius * 0.64f;
                 float dy = cy + radius * 0.64f;
                 float dr = radius * 0.22f;
-                paint.setColor(0xFF070910);
+                paint.setColor(0xFF05080F);
                 canvas.drawCircle(dx, dy, dr * 1.32f, paint);
                 paint.setColor(statusDotColor);
                 canvas.drawCircle(dx, dy, dr, paint);
@@ -626,7 +626,7 @@ public final class StarkHudKit {
             path.lineTo(cx - r, cy);
             path.close();
             p.setStyle(Paint.Style.FILL);
-            p.setColor(0xFF070910);
+            p.setColor(0xFF05080F);
             c.drawPath(path, p);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(Math.max(1.8f, r * 0.3f));
@@ -647,12 +647,20 @@ public final class StarkHudKit {
     // -------------------------------------------------------------------------
     public static android.graphics.drawable.GradientDrawable panelBg(Context ctx, int fillColor, int borderColor, float cutDp, boolean topAccent) {
         boolean sel = (borderColor == COL_GOLD || borderColor == COL_GOLD_BRIGHT || borderColor == COL_CYAN || borderColor == FreedomGlassKit.GOLD);
+        int base;
+        if (fillColor == COL_BG || fillColor == 0) {
+            base = FreedomGlassKit.SHEET_BG;
+        } else if (fillColor == COL_PANEL || fillColor == COL_PANEL_ALT) {
+            base = sel ? FreedomGlassKit.CARD_SEL_BG : FreedomGlassKit.CARD_BG;
+        } else {
+            base = sel ? FreedomGlassKit.CARD_SEL_BG : fillColor;
+        }
         return FreedomGlassKit.roundRect(
                 ctx,
-                fillColor == COL_BG ? FreedomGlassKit.SHEET_BG : (sel ? FreedomGlassKit.CARD_SEL_BG : FreedomGlassKit.CARD_BG),
+                base,
                 topAccent ? FreedomGlassKit.RIM_SHEET : (sel ? FreedomGlassKit.RIM_ACTIVE : FreedomGlassKit.RIM_SUBTLE),
                 sel ? 1.1f : 0.8f,
-                Math.max(10f, Math.min(18f, cutDp + 5f)));
+                Math.max(11f, Math.min(18f, cutDp + 6f)));
     }
 
     public static android.graphics.drawable.GradientDrawable pillBg(Context ctx, int fillColor, int borderColor, float cutDp) {
@@ -674,6 +682,11 @@ public final class StarkHudKit {
 
     public static Button makeArmorBtn(Context ctx, String text, int accentOrBg, View.OnClickListener click) {
         return FreedomGlassKit.makeButton(ctx, text, accentOrBg, click);
+    }
+
+    /** Shortcut for the shared fade + rise reveal animation. */
+    public static void animateIn(View v) {
+        FreedomGlassKit.animateIn(v);
     }
 
     public static Button makeArmorSmallBtn(Context ctx, String text, int accentOrBg, View.OnClickListener click) {

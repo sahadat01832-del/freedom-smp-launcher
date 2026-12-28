@@ -173,7 +173,7 @@ public final class FreedomControlsEditorOverlay {
         hintPill.setTypeface(Typeface.DEFAULT_BOLD);
         hintPill.setPadding(FreedomGlassKit.dp(activity, 12), FreedomGlassKit.dp(activity, 5),
                 FreedomGlassKit.dp(activity, 12), FreedomGlassKit.dp(activity, 5));
-        hintPill.setBackground(FreedomGlassKit.pillBg(activity, 0xCC12161E, FreedomGlassKit.RIM_SHEET));
+        hintPill.setBackground(FreedomGlassKit.pillBg(activity, 0xCC0B1220, FreedomGlassKit.RIM_SHEET));
         FrameLayout.LayoutParams hpLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.CENTER_HORIZONTAL);
@@ -206,7 +206,7 @@ public final class FreedomControlsEditorOverlay {
             applyAll[0] = !applyAll[0];
             applyAllBtn.setText(applyAll[0] ? "Apply All: ON" : "Apply All: OFF");
             applyAllBtn.setBackground(FreedomGlassKit.roundRect(
-                    activity, applyAll[0] ? FreedomGlassKit.GOLD : 0xFF232A38,
+                    activity, applyAll[0] ? FreedomGlassKit.GOLD : 0xFF162235,
                     FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
             applyAllBtn.setTextColor(applyAll[0] ? FreedomGlassKit.DARK_INK : FreedomGlassKit.TEXT);
             refreshInspector.run();
@@ -301,7 +301,7 @@ public final class FreedomControlsEditorOverlay {
             snapGrid[0] = !snapGrid[0];
             snapBtn.setText(snapGrid[0] ? "Snap: ON" : "Snap Grid");
             snapBtn.setBackground(FreedomGlassKit.roundRect(
-                    activity, snapGrid[0] ? FreedomGlassKit.ICE : 0xFF232A38,
+                    activity, snapGrid[0] ? FreedomGlassKit.ICE : 0xFF162235,
                     FreedomGlassKit.RIM_SUBTLE, 0.8f, 9f));
             snapBtn.setTextColor(snapGrid[0] ? FreedomGlassKit.DARK_INK : FreedomGlassKit.TEXT);
             canvas.invalidate();
@@ -499,7 +499,7 @@ public final class FreedomControlsEditorOverlay {
                 boolean isSel = (n == selectedRef[0]);
                 boolean isDrag = (n == dragging);
                 int alpha = Math.round((n.opacityPct / 100f) * 210);
-                fill.setColor(isDrag ? 0xD8F59E0B : ((alpha << 24) | 0x12161E));
+                fill.setColor(isDrag ? 0xD82DD4BF : ((alpha << 24) | 0x0B1220));
                 c.drawCircle(px, py, r, fill);
 
                 if (isSel || isDrag) {
@@ -512,14 +512,14 @@ public final class FreedomControlsEditorOverlay {
                     c.drawCircle(px, py, r, dash);
                 }
 
-                text.setColor(isDrag ? FreedomGlassKit.DARK_INK : 0xFFF3F4F6);
+                text.setColor(isDrag ? FreedomGlassKit.DARK_INK : 0xFFF8FAFC);
                 text.setTextSize(Math.max(10f, Math.min(18f, r * 0.34f)));
                 c.drawText(n.label, px, py + text.getTextSize() * 0.35f, text);
 
                 if (n.hotbarSlot >= 0) {
                     int act = FreedomControlsManager.getHotbarTapAction(cfg, n.hotbarSlot);
                     if (act == 1 || act == 2) {
-                        badge.setColor(act == 1 ? 0xFFF87171 : 0xFF38BDF8);
+                        badge.setColor(act == 1 ? 0xFFF87171 : 0xFF60A5FA);
                         badge.setTextSize(Math.max(8f, Math.min(11f, r * 0.24f)));
                         c.drawText(act == 1 ? "ATK" : "USE", px, py - r * 0.45f, badge);
                     }

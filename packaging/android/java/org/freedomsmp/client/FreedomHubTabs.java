@@ -39,14 +39,14 @@ import org.json.JSONObject;
  * - Realtime Online Players + Live Color-Coded Ping & Quick Actions (Mute / Pay / Trade)
  */
 public final class FreedomHubTabs {
-    private static final int COL_CARD = 0xFF0E1422;
-    private static final int COL_CARD_SEL = 0xFF182238;
-    private static final int COL_BORDER = 0xFF1F2D46;
-    private static final int COL_GOLD = 0xFFF59E0B;
-    private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
-    private static final int COL_CYAN = 0xFF38BDF8;
-    private static final int COL_EMERALD = 0xFF10B981;
-    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_CARD = 0xFF0F1724;
+    private static final int COL_CARD_SEL = 0xFF172A3C;
+    private static final int COL_BORDER = 0xFF1E3048;
+    private static final int COL_GOLD = 0xFF2DD4BF;
+    private static final int COL_GOLD_BRIGHT = 0xFF5EEAD4;
+    private static final int COL_CYAN = 0xFF60A5FA;
+    private static final int COL_EMERALD = 0xFF34D399;
+    private static final int COL_ROSE = 0xFFFB7185;
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
@@ -57,6 +57,15 @@ public final class FreedomHubTabs {
                     return size() > 160;
                 }
             };
+    // Negative cache: avoids repeated disk lookups for items without a texture on every redraw.
+    private static final java.util.Set<String> ITEM_ICON_MISSING =
+            java.util.Collections.newSetFromMap(new java.util.HashMap<String, Boolean>());
+
+    /** Frees icon bitmaps under memory pressure (called from FloatingMenu.onTrimMemory). */
+    public static void clearIconCache() {
+        ITEM_ICON_CACHE.clear();
+        ITEM_ICON_MISSING.clear();
+    }
 
     private static String itemTextureStem(String key) {
         String k = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
@@ -67,28 +76,40 @@ public final class FreedomHubTabs {
         if (cut >= 0) k = k.substring(0, cut);
         if (k.equals("grass_block")) return "grass_block_side";
         if (k.equals("crafting_table")) return "crafting_table_front";
-        if (k.equals("furnace") || k.equals("blast_furnace") || k.equals("smoker")) return k + "_front";
-        if (k.endsWith("_log")) return k + "_side";
+        if (k.equals("furnace") || k.equals("blast_furnace") || k.equals("smoker")
+                || k.equals("carved_pumpkin") || k.equals("jack_o_lantern")) return k + "_front";
+        if (k.endsWith("_log") || k.endsWith("_wood") || k.endsWith("_stem")) return k + "_side";
         return k;
     }
 
     private static Bitmap loadItemBitmap(Activity activity, String key) {
         String stem = itemTextureStem(key);
-        if (stem.isEmpty()) return null;
+        if (stem.isEmpty() || ITEM_ICON_MISSING.contains(stem)) return null;
         Bitmap cached = ITEM_ICON_CACHE.get(stem);
-        if (cached != null) return cached;
+        if (cached != null && !cached.isRecycled()) return cached;
         try {
             File root = new File(activity.getFilesDir(), ".local/horizon-client/26.3/assets/minecraft/textures");
             File f = new File(root, "item/" + stem + ".png");
             if (!f.isFile()) f = new File(root, "block/" + stem + ".png");
-            if (!f.isFile()) return null;
-            Bitmap raw = BitmapFactory.decodeFile(f.getAbsolutePath());
-            if (raw == null) return null;
+            if (!f.isFile()) {
+                ITEM_ICON_MISSING.add(stem);
+                return null;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inScaled = false;
+            opts.inDither = false;
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap raw = BitmapFactory.decodeFile(f.getAbsolutePath(), opts);
+            if (raw == null) {
+                ITEM_ICON_MISSING.add(stem);
+                return null;
+            }
             Bitmap scaled = Bitmap.createScaledBitmap(raw, 32, 32, false);
             if (scaled != raw) raw.recycle();
             ITEM_ICON_CACHE.put(stem, scaled);
             return scaled;
         } catch (Throwable ignored) {
+            ITEM_ICON_MISSING.add(stem);
             return null;
         }
     }
@@ -500,7 +521,7 @@ public final class FreedomHubTabs {
         GradientDrawable bpBg = new GradientDrawable();
         bpBg.setColor(COL_CARD);
         bpBg.setCornerRadius(dp(activity, 10));
-        bpBg.setStroke(dp(activity, 1), 0x88F59E0B);
+        bpBg.setStroke(dp(activity, 1), 0x882DD4BF);
         balPill.setBackground(bpBg);
         top.addView(balPill, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -770,6 +791,7 @@ public final class FreedomHubTabs {
                 price.setPadding(0, dp(activity, 4), 0, 0);
                 tile.addView(price);
 
+                FreedomGlassKit.attachPressAnim(tile);
                 tile.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         showSmartQtySheet(activity, card, session, username, st, exec, ui, host, rerender);
@@ -1165,7 +1187,7 @@ public final class FreedomHubTabs {
             LinearLayout row = makeCardRow(activity, 3);
             TextView avatar = new TextView(activity);
             avatar.setText(p.username.substring(0, 1).toUpperCase(Locale.ROOT));
-            avatar.setTextColor(0xFF070910);
+            avatar.setTextColor(0xFF05080F);
             avatar.setTextSize(11f);
             avatar.setTypeface(Typeface.DEFAULT_BOLD);
             avatar.setGravity(Gravity.CENTER);
@@ -1206,21 +1228,26 @@ public final class FreedomHubTabs {
     // ==================== COMPACT UI HELPERS ====================
     private static TextView makeCategoryBadge(Activity a, String cat) {
         TextView tv = new TextView(a);
-        String c = cat != null ? cat : "U";
-        String emoji = c.startsWith("Blocks") ? "🧱"
-                : c.startsWith("Wood") ? "🌿"
-                : c.startsWith("Food") ? "🍎"
-                : c.startsWith("Minerals") ? "💎"
-                : c.startsWith("Tools") ? "⛏"
-                : c.startsWith("Combat") ? "⚔"
-                : c.startsWith("Redstone") ? "⚡" : "✦";
-        tv.setText(emoji);
-        tv.setTextSize(13f);
+        String c = cat != null ? cat.trim() : "";
+        String letter = "?";
+        for (int i = 0; i < c.length(); i++) {
+            char ch = c.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                letter = String.valueOf(ch).toUpperCase(Locale.ROOT);
+                break;
+            }
+        }
+        if (c.isEmpty()) letter = "F";
+        tv.setText(letter);
+        tv.setTextColor(COL_GOLD_BRIGHT);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF070910);
-        bg.setCornerRadius(dp(a, 7));
-        bg.setStroke(dp(a, 1), COL_BORDER);
+        GradientDrawable bg = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF13293A, 0xFF0B1626});
+        bg.setCornerRadius(dp(a, 8));
+        bg.setStroke(dp(a, 1), 0x662DD4BF);
         tv.setBackground(bg);
         return tv;
     }
@@ -1232,12 +1259,17 @@ public final class FreedomHubTabs {
         et.setTextColor(COL_TEXT);
         et.setTextSize(11f);
         et.setInputType(inputType);
-        GradientDrawable bg = new GradientDrawable();
+        final GradientDrawable bg = new GradientDrawable();
         bg.setColor(COL_CARD);
-        bg.setCornerRadius(dp(a, 8));
+        bg.setCornerRadius(dp(a, 9));
         bg.setStroke(dp(a, 1), COL_BORDER);
         et.setBackground(bg);
-        et.setPadding(dp(a, 8), dp(a, 6), dp(a, 8), dp(a, 6));
+        et.setPadding(dp(a, 10), dp(a, 7), dp(a, 10), dp(a, 7));
+        et.setOnFocusChangeListener(new View.OnFocusChangeListener() {
+            @Override public void onFocusChange(View v, boolean hasFocus) {
+                bg.setStroke(FreedomGlassKit.dp(a, hasFocus ? 1.4f : 1f), hasFocus ? COL_GOLD : COL_BORDER);
+            }
+        });
         et.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) host.onRequestFocusable(true);

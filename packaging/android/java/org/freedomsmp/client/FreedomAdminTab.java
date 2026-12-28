@@ -42,12 +42,12 @@ public final class FreedomAdminTab {
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(activity);
         title.setText("FREEDOMBRIDGE ADMIN • v" + session.getBridgeVersion());
-        title.setTextColor(0xFF38BDF8);
+        title.setTextColor(0xFF60A5FA);
         title.setTextSize(12f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         hdr.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView reloadBtn = pillBtn(activity, d, "↻ Reload", 0xFF10B981, 0xFF04130D);
+        TextView reloadBtn = pillBtn(activity, d, "↻ Reload", 0xFF34D399, 0xFF03110F);
         reloadBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 FreedomBridgeClient.sendAdminReload();
@@ -85,7 +85,7 @@ public final class FreedomAdminTab {
         row1.addView(sellEt, weightLp(0.8f, d, 6));
         addCard.addView(row1);
 
-        TextView addBtn = pillBtn(activity, d, "+ Add Item In Hand", 0xFF38BDF8, 0xFF04111D);
+        TextView addBtn = pillBtn(activity, d, "+ Add Item In Hand", 0xFF60A5FA, 0xFF04111D);
         addBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 double buy = parseDouble(buyEt.getText().toString(), 10.0);
@@ -146,7 +146,7 @@ public final class FreedomAdminTab {
             tv.setTextColor(0xFFE2E8F0);
             tv.setTextSize(11f);
             itemRow.addView(tv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            TextView del = pillBtn(activity, d, "Remove", 0xFFEF4444, Color.WHITE);
+            TextView del = pillBtn(activity, d, "Remove", 0xFFF87171, Color.WHITE);
             del.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
                     FreedomBridgeClient.sendAdminShopRemove(it.id);
@@ -178,7 +178,7 @@ public final class FreedomAdminTab {
         ll.setOrientation(LinearLayout.VERTICAL);
         ll.setPadding((int) (10 * d), (int) (8 * d), (int) (10 * d), (int) (8 * d));
         GradientDrawable g = new GradientDrawable();
-        g.setColor(0xFF111827);
+        g.setColor(0xFF03110F);
         g.setCornerRadius(10 * d);
         g.setStroke((int) (1 * d), 0xFF1F2937);
         ll.setBackground(g);
@@ -206,7 +206,7 @@ public final class FreedomAdminTab {
     private static EditText input(Activity a, float d, String hint) {
         EditText et = new EditText(a);
         et.setHint(hint);
-        et.setHintTextColor(0xFF64748B);
+        et.setHintTextColor(0xFF7D8DA3);
         et.setTextColor(0xFFF8FAFC);
         et.setTextSize(11.5f);
         et.setSingleLine(true);

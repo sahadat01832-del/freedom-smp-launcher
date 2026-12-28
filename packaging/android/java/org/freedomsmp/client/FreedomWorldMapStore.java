@@ -82,10 +82,10 @@ public final class FreedomWorldMapStore {
     private static final String PREFS = "freedom_map_prefs";
 
     public static final int[] WP_COLORS = {
-        0xFFF59E0B, // Gold
-        0xFF38BDF8, // Cyan
-        0xFF10B981, // Emerald
-        0xFFF43F5E, // Rose
+        0xFF2DD4BF, // Gold
+        0xFF60A5FA, // Cyan
+        0xFF34D399, // Emerald
+        0xFFFB7185, // Rose
         0xFFA78BFA, // Violet
         0xFFF8FAFC  // White
     };

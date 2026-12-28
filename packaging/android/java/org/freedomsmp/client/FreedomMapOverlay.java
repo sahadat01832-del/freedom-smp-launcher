@@ -69,11 +69,11 @@ public final class FreedomMapOverlay {
     private static final int ISO_BMP_W = 320;
     private static final int ISO_BMP_H = 240;
 
-    private static final int COL_BG = 0xEA070B14;
-    private static final int COL_GOLD = 0xFFF59E0B;
-    private static final int COL_CYAN = 0xFF38BDF8;
-    private static final int COL_EMERALD = 0xFF10B981;
-    private static final int COL_ROSE = 0xFFF43F5E;
+    private static final int COL_BG = 0xEA05080F;
+    private static final int COL_GOLD = 0xFF2DD4BF;
+    private static final int COL_CYAN = 0xFF60A5FA;
+    private static final int COL_EMERALD = 0xFF34D399;
+    private static final int COL_ROSE = 0xFFFB7185;
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
@@ -957,7 +957,7 @@ public final class FreedomMapOverlay {
             GradientDrawable bg = new GradientDrawable();
             bg.setColor(0xFF0A1220);
             bg.setCornerRadius(mmRound ? dp(MM_SIZES_DP[mmSizeIdx]) : dp(10));
-            bg.setStroke(dp(1), 0xCC38BDF8);
+            bg.setStroke(dp(1), 0xCC60A5FA);
             canvas.setBackground(bg);
         }
     }
@@ -982,7 +982,7 @@ public final class FreedomMapOverlay {
             compassPill.setTextSize(10f);
             compassPill.setTypeface(Typeface.DEFAULT_BOLD);
             compassPill.setPadding(dp(11), dp(4), dp(11), dp(4));
-            compassPill.setBackground(FreedomGlassKit.pillBg(activity, 0xD812161E, FreedomGlassKit.RIM_SHEET));
+            compassPill.setBackground(FreedomGlassKit.pillBg(activity, 0xD80B1220, FreedomGlassKit.RIM_SHEET));
             compassPill.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) { showWaypointsDialog(); }
             });
@@ -1072,7 +1072,7 @@ public final class FreedomMapOverlay {
         mmFooter.setGravity(Gravity.CENTER);
         mmFooter.setSingleLine(true);
         GradientDrawable fBg = new GradientDrawable();
-        fBg.setColor(0xCC070B14);
+        fBg.setColor(0xCC05080F);
         fBg.setCornerRadius(dp(6));
         mmFooter.setBackground(fBg);
         mmFooter.setPadding(dp(4), dp(1), dp(4), dp(1));
@@ -1091,7 +1091,7 @@ public final class FreedomMapOverlay {
         GradientDrawable tbBg = new GradientDrawable();
         tbBg.setColor(0xE00B1120);
         tbBg.setCornerRadius(dp(12));
-        tbBg.setStroke(dp(1), 0x6638BDF8);
+        tbBg.setStroke(dp(1), 0x6660A5FA);
         fsToolbar.setBackground(tbBg);
 
         locBtn = makeTbBtn(showMyLocation ? "My Location: ON" : "My Location: HIDDEN",
@@ -1291,7 +1291,7 @@ public final class FreedomMapOverlay {
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setPadding(dp(8), dp(5), dp(8), dp(5));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF0E1422);
+        bg.setColor(0xFF0F1724);
         bg.setCornerRadius(dp(8));
         bg.setStroke(dp(1), 0x44FFFFFF);
         tv.setBackground(bg);
@@ -1378,7 +1378,7 @@ public final class FreedomMapOverlay {
                 info.setTextColor(FreedomGlassKit.TEXT);
                 info.setTextSize(10.8f);
                 row.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                Button btn = FreedomGlassKit.makeSmallButton(activity, "Manage", 0xFF232A38, new View.OnClickListener() {
+                Button btn = FreedomGlassKit.makeSmallButton(activity, "Manage", 0xFF162235, new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         if (ref[0] != null) ref[0].dismiss();
                         promptWaypointActions(w, true);
@@ -1695,7 +1695,7 @@ public final class FreedomMapOverlay {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(COL_EMERALD);
                 c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
-                paint.setColor(0xFF070910);
+                paint.setColor(0xFF05080F);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(1.5f);
                 c.drawCircle(sp[0], sp[1], dp(fullscreen ? 5 : 3), paint);
@@ -1725,7 +1725,7 @@ public final class FreedomMapOverlay {
                     paint.setColor(wp.color);
                     float r = dp(fullscreen ? 6 : 4);
                     c.drawCircle(sp[0], sp[1], r, paint);
-                    paint.setColor(0xFF070910);
+                    paint.setColor(0xFF05080F);
                     paint.setStyle(Paint.Style.STROKE);
                     paint.setStrokeWidth(1.8f);
                     c.drawCircle(sp[0], sp[1], r, paint);
@@ -1771,7 +1771,7 @@ public final class FreedomMapOverlay {
             arrow.lineTo(0, -r * 0.35f);
             arrow.lineTo(r * 0.72f, -r * 0.72f);
             arrow.close();
-            paint.setColor(0xFF070910);
+            paint.setColor(0xFF05080F);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(2.4f);
             c.drawPath(arrow, paint);
@@ -1808,7 +1808,7 @@ public final class FreedomMapOverlay {
                 c.drawLine(cx - dp(8), cy, cx + dp(8), cy, paint);
                 c.drawLine(cx, cy - dp(8), cx, cy + dp(8), paint);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xCC070B14);
+                paint.setColor(0xCC05080F);
                 c.drawRect(0, h - dp(22), w, h, paint);
                 paint.setColor(0xFFF8FAFC);
                 paint.setTextSize(dp(10));

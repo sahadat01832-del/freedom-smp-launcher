@@ -65,13 +65,13 @@ public final class FreedomSkinsTab {
     private static final java.util.Map<String, String> REMOTE_SKIN_SHAS = new java.util.concurrent.ConcurrentHashMap<>();
     private static volatile long lastRemoteSkinPollMs = 0L;
 
-    private static final int COL_CARD = 0xFF0E1422;
-    private static final int COL_CARD_SEL = 0xFF182238;
-    private static final int COL_BORDER = 0xFF1F2D46;
-    private static final int COL_GOLD = 0xFFF59E0B;
-    private static final int COL_GOLD_BRIGHT = 0xFFFBBF24;
-    private static final int COL_CYAN = 0xFF38BDF8;
-    private static final int COL_EMERALD = 0xFF10B981;
+    private static final int COL_CARD = 0xFF0F1724;
+    private static final int COL_CARD_SEL = 0xFF172A3C;
+    private static final int COL_BORDER = 0xFF1E3048;
+    private static final int COL_GOLD = 0xFF2DD4BF;
+    private static final int COL_GOLD_BRIGHT = 0xFF5EEAD4;
+    private static final int COL_CYAN = 0xFF60A5FA;
+    private static final int COL_EMERALD = 0xFF34D399;
     private static final int COL_TEXT = 0xFFF8FAFC;
     private static final int COL_MUTED = 0xFF94A3B8;
 
@@ -637,7 +637,7 @@ public final class FreedomSkinsTab {
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(COL_CARD);
         bg.setCornerRadius(dp(activity, 10));
-        bg.setStroke(dp(activity, 1), 0x66F59E0B);
+        bg.setStroke(dp(activity, 1), 0x662DD4BF);
         card.setBackground(bg);
 
         final TextView title = new TextView(activity);
@@ -658,7 +658,7 @@ public final class FreedomSkinsTab {
         final View barTrack = new View(activity);
         final View barFill = new View(activity);
         GradientDrawable trBg = new GradientDrawable();
-        trBg.setColor(0xFF1F2D46);
+        trBg.setColor(0xFF1E3048);
         trBg.setCornerRadius(dp(activity, 3));
         barTrack.setBackground(trBg);
         GradientDrawable fiBg = new GradientDrawable();
