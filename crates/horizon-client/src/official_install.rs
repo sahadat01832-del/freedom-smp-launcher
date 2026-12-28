@@ -102,7 +102,7 @@ pub fn cleanup_download_cache(home: &Path) -> Result<()> {
     {
         return Err("Refusing redirected installer cache path".into());
     }
-    fs::remove_dir_all(cache)?;
+    retry_remove_dir_all(&cache)?;
     Ok(())
 }
 
@@ -124,7 +124,7 @@ fn cleanup_system_download_cache() -> Result<()> {
     {
         return Err("Refusing redirected system installer cache".into());
     }
-    fs::remove_dir_all(cache)?;
+    retry_remove_dir_all(&cache)?;
     Ok(())
 }
 
@@ -298,7 +298,7 @@ impl Download {
                     let _ = fs::remove_file(&partial);
                     return Err("Mojang file checksum or size mismatch".into());
                 }
-                fs::rename(&partial, &self.path)?;
+                retry_rename(&partial, &self.path)?;
                 Ok(())
             })();
             if result.is_ok() {
@@ -406,8 +406,9 @@ fn is_transient_win_fs_err(e: &std::io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
-        if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+        // ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145)
+        if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145)) {
             return true;
         }
     }
@@ -416,12 +417,13 @@ fn is_transient_win_fs_err(e: &std::io::Error) -> bool {
 
 fn retry_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut last = None;
-    for attempt in 0..12 {
+    for attempt in 0..36 {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if is_transient_win_fs_err(&e) && attempt < 11 => {
+            Err(e) if is_transient_win_fs_err(&e) && attempt < 35 => {
                 last = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                let delay_ms = if attempt < 12 { 250 } else { 500 };
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             Err(e) => return Err(e),
         }
@@ -431,20 +433,61 @@ fn retry_rename(from: &Path, to: &Path) -> std::io::Result<()> {
 
 fn retry_remove_dir_all(path: &Path) -> std::io::Result<()> {
     let mut last = None;
-    for attempt in 0..12 {
+    for attempt in 0..20 {
         if !path.exists() {
             return Ok(());
         }
         match fs::remove_dir_all(path) {
             Ok(()) => return Ok(()),
-            Err(e) if is_transient_win_fs_err(&e) && attempt < 11 => {
+            Err(e) if is_transient_win_fs_err(&e) && attempt < 19 => {
                 last = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::thread::sleep(std::time::Duration::from_millis(300));
             }
             Err(e) => return Err(e),
         }
     }
     Err(last.unwrap())
+}
+
+#[cfg(windows)]
+fn copy_or_link_tree_excluding_markers(
+    src_root: &Path,
+    dst_root: &Path,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> std::io::Result<()> {
+    fs::create_dir_all(dst_root)?;
+    let mut stack = vec![(src_root.to_path_buf(), dst_root.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        if created_dirs.insert(dst_dir.clone()) {
+            fs::create_dir_all(&dst_dir)?;
+        }
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let name = entry.file_name();
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(&name);
+            if file_type.is_dir() {
+                stack.push((src_path, dst_path));
+            } else if file_type.is_file() {
+                if src_dir == src_root
+                    && matches!(
+                        name.to_str(),
+                        Some("android-downloads-v2.json" | "audio-complete.json")
+                    )
+                {
+                    continue;
+                }
+                if dst_path.exists() {
+                    let _ = fs::remove_file(&dst_path);
+                }
+                if fs::hard_link(&src_path, &dst_path).is_err() {
+                    fs::copy(&src_path, &dst_path)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + Sync) -> Result<()> {
@@ -576,11 +619,24 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
     }
     let versions = home.join(".local/horizon-client");
     fs::create_dir_all(&versions)?;
-    let stage = versions.join("official.partial");
+    let mut stage = versions.join("official.partial");
     if stage.exists() {
-        retry_remove_dir_all(&stage)?;
+        if let Err(err) = retry_remove_dir_all(&stage) {
+            if cfg!(windows) && is_transient_win_fs_err(&err) {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                stage = versions.join(format!("official.partial.{stamp}"));
+                if stage.exists() {
+                    let _ = retry_remove_dir_all(&stage);
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
     }
-    fs::create_dir(&stage)?;
+    fs::create_dir_all(&stage)?;
     let result = (|| -> Result<()> {
         let client_file = files.first().ok_or("Missing client.jar download")?;
         let mut zip = zip::ZipArchive::new(client_file.open()?)?;
@@ -622,6 +678,8 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
                 report(InstallStage::Extract, extracted, total_items);
             }
         }
+        drop(zip);
+        drop(read_buf);
         let downloads: std::collections::HashMap<_, _> = files
             .iter()
             .map(|file| (file.path.as_path(), file))
@@ -664,7 +722,6 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
             })?;
         }
         report(InstallStage::Finalize, 0, 0);
-        fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
         // Android can evict cache files under storage pressure. The verified
         // index was already decoded above; finalization must not reopen it.
         fs::write(stage.join("asset-index.json"), serde_json::to_vec(&index)?)
@@ -675,19 +732,49 @@ pub fn install_with_progress(home: &Path, progress: impl Fn(InstallProgress) + S
         if cfg!(feature = "audio") {
             fs::write(stage.join("audio-complete.json"), b"{}")?;
         }
+        fs::write(stage.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
         let destination = versions.join(version);
         let backup = versions.join(format!("{version}.previous"));
         if backup.exists() && !destination.exists() {
             retry_rename(&backup, &destination)?;
         }
         if backup.exists() {
-            retry_remove_dir_all(&backup)?;
+            let _ = retry_remove_dir_all(&backup);
         }
+        let mut destination_moved = false;
         if destination.exists() {
-            retry_rename(&destination, &backup)?;
+            match retry_rename(&destination, &backup) {
+                Ok(()) => destination_moved = true,
+                Err(err) if cfg!(windows) && is_transient_win_fs_err(&err) => {
+                    log::warn!(
+                        "Could not move existing Minecraft resources aside ({err}); will activate in-place"
+                    );
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         if let Err(error) = retry_rename(&stage, &destination) {
-            if backup.exists() {
+            #[cfg(windows)]
+            if is_transient_win_fs_err(&error) {
+                log::warn!(
+                    "Directory rename blocked by Windows file lock ({error}); activating via zero-copy hard-link tree"
+                );
+                let mut activate_dirs: HashSet<PathBuf> = HashSet::new();
+                copy_or_link_tree_excluding_markers(&stage, &destination, &mut activate_dirs)
+                    .map_err(|e| format!("Could not activate prepared Minecraft resources: {e}"))?;
+                if !destination.join("horizon-resources.json").is_file() {
+                    return Err("Missing bundled engine data for this version".into());
+                }
+                if cfg!(feature = "audio") {
+                    fs::write(destination.join("audio-complete.json"), b"{}")?;
+                }
+                fs::write(destination.join("android-downloads-v2.json"), b"{\"schema\":2}")?;
+                if backup.exists() {
+                    let _ = retry_remove_dir_all(&backup);
+                }
+                return Ok(());
+            }
+            if destination_moved && backup.exists() {
                 let _ = retry_rename(&backup, &destination);
             }
             return Err(format!("Could not activate prepared Minecraft resources: {error}").into());
