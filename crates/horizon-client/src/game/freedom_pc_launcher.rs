@@ -22,35 +22,35 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 
-// Flagship Obsidian-Navy Palette
-const BG_CANVAS: u32 = color::hex(0x070B13, 255);
-const BG_SIDEBAR: u32 = color::hex(0x0B101B, 255);
-const BG_HEADER: u32 = color::hex(0x0A0F1A, 255);
-const BG_CARD: u32 = color::hex(0x101726, 255);
-const BG_CARD_HOVER: u32 = color::hex(0x151E31, 255);
-const BG_CARD_SEL: u32 = color::hex(0x18243A, 255);
-const BG_INPUT: u32 = color::hex(0x080D16, 255);
-const BG_BTN: u32 = color::hex(0x1A2538, 255);
-const BG_BTN_HOVER: u32 = color::hex(0x24324B, 255);
-const BORDER_SUBTLE: u32 = color::hex(0xFFFFFF, 22);
-const BORDER_STRONG: u32 = color::hex(0xFFFFFF, 46);
+// Freedom Midnight Palette: deep obsidian surfaces, aurora teal accent, crisp neutral text.
+const BG_CANVAS: u32 = color::hex(0x05080F, 255);
+const BG_SIDEBAR: u32 = color::hex(0x080D16, 255);
+const BG_HEADER: u32 = color::hex(0x090F19, 255);
+const BG_CARD: u32 = color::hex(0x0F1724, 255);
+const BG_CARD_HOVER: u32 = color::hex(0x141F30, 255);
+const BG_CARD_SEL: u32 = color::hex(0x172A3C, 255);
+const BG_INPUT: u32 = color::hex(0x060A12, 255);
+const BG_BTN: u32 = color::hex(0x162235, 255);
+const BG_BTN_HOVER: u32 = color::hex(0x1F3049, 255);
+const BORDER_SUBTLE: u32 = color::hex(0xFFFFFF, 20);
+const BORDER_STRONG: u32 = color::hex(0xFFFFFF, 52);
 
-const ACCENT: u32 = color::hex(0xF59E0B, 255);
-const ACCENT_HOVER: u32 = color::hex(0xFBBF24, 255);
-const ACCENT_SOFT: u32 = color::hex(0xF59E0B, 34);
-const ACCENT_BORDER: u32 = color::hex(0xF59E0B, 145);
-const ON_ACCENT: u32 = color::hex(0x090D16, 255);
+const ACCENT: u32 = color::hex(0x2DD4BF, 255);
+const ACCENT_HOVER: u32 = color::hex(0x5EEAD4, 255);
+const ACCENT_SOFT: u32 = color::hex(0x2DD4BF, 30);
+const ACCENT_BORDER: u32 = color::hex(0x2DD4BF, 150);
+const ON_ACCENT: u32 = color::hex(0x03110F, 255);
 
-const EMERALD: u32 = color::hex(0x10B981, 255);
-const EMERALD_SOFT: u32 = color::hex(0x10B981, 32);
-const SKY: u32 = color::hex(0x38BDF8, 255);
-const SKY_SOFT: u32 = color::hex(0x38BDF8, 32);
-const CORAL: u32 = color::hex(0xEF4444, 255);
-const CORAL_BG: u32 = color::hex(0x3B161B, 255);
+const EMERALD: u32 = color::hex(0x34D399, 255);
+const EMERALD_SOFT: u32 = color::hex(0x34D399, 30);
+const SKY: u32 = color::hex(0x60A5FA, 255);
+const SKY_SOFT: u32 = color::hex(0x60A5FA, 30);
+const CORAL: u32 = color::hex(0xF87171, 255);
+const CORAL_BG: u32 = color::hex(0x3A1A20, 255);
 
 const TEXT: u32 = color::hex(0xF8FAFC, 255);
 const TEXT_SEC: u32 = color::hex(0xCBD5E1, 255);
-const TEXT_MUTED: u32 = color::hex(0x7C8EA6, 255);
+const TEXT_MUTED: u32 = color::hex(0x7D8DA3, 255);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavPage {
@@ -75,9 +75,9 @@ impl NavPage {
     ];
     fn label(self) -> &'static str {
         match self {
-            NavPage::Home => "Home & Play",
+            NavPage::Home => "Dashboard",
             NavPage::Shaders => "Shaders",
-            NavPage::Mods => "Mods & Packs",
+            NavPage::Mods => "Mods & Content",
             NavPage::Skins => "Skins",
             NavPage::Graphics => "Graphics",
             NavPage::Voice => "Voice Chat",
@@ -86,13 +86,13 @@ impl NavPage {
     }
     fn subtitle(self) -> &'static str {
         match self {
-            NavPage::Home => "One-click play, live server status, player profile & updates",
-            NavPage::Shaders => "Freedom Native WGSL shader + Java (.zip / Iris / OptiFine) packs",
-            NavPage::Mods => "Built-in performance mods & local resource pack management",
-            NavPage::Skins => "30+ starter wardrobe skins + custom PNG import (Android/PC synced)",
-            NavPage::Graphics => "Backend, render scale, VSync/FPS cap, PipelineCache & RAM tuning",
-            NavPage::Voice => "Desktop 3D & Team Voice settings with per-server isolation",
-            NavPage::Updates => "Checks freedom-smp-config for new PC releases & server bridge",
+            NavPage::Home => "One-click play, live server status, profile and release notes",
+            NavPage::Shaders => "Freedom Native WGSL shader plus Java zip and Iris packs",
+            NavPage::Mods => "Built-in performance mods and local resource pack manager",
+            NavPage::Skins => "30+ starter skins with custom PNG import, synced to Android",
+            NavPage::Graphics => "Backend, render scale, VSync, FPS cap, pipeline cache and RAM tuning",
+            NavPage::Voice => "Desktop 3D and team voice with per-server isolation",
+            NavPage::Updates => "Release channel and server bridge status for Freedom SMP",
         }
     }
     fn icon(self) -> Icon {
@@ -883,25 +883,29 @@ impl PcLauncherApp {
         ui.fill(0.0, 0.0, side_w, h, BG_SIDEBAR);
         ui.fill(side_w - 1.0, 0.0, 1.0, h, BORDER_SUBTLE);
 
-        // Brand crest with subtle amber halo
-        ui.rounded(12.0, 12.0, 42.0, 42.0, 11.0, ACCENT_SOFT);
-        ui.rounded(15.0, 15.0, 36.0, 36.0, 9.0, ACCENT);
-        ui.text_centered(Face::SemiBold, 17.5, 33.0, 21.0, ON_ACCENT, "F");
-        ui.text(Face::SemiBold, 14.5, 59.0, 15.0, TEXT, "Freedom SMP");
-        self.badge(ui, 59.0, 34.0, &format!("PC v{LAUNCHER_VERSION}"), ACCENT, ACCENT_SOFT);
+        // Brand crest with soft aurora ring
+        ui.rounded(10.0, 10.0, 46.0, 46.0, 13.0, ACCENT_SOFT);
+        ui.rounded(13.0, 13.0, 40.0, 40.0, 11.0, BG_CARD);
+        ui.border(13.0, 13.0, 40.0, 40.0, 11.0, ACCENT_BORDER);
+        ui.text_centered(Face::SemiBold, 18.0, 33.0, 22.0, ACCENT, "F");
+        ui.text(Face::SemiBold, 13.5, 64.0, 14.0, TEXT, "FREEDOM");
+        ui.text(Face::Medium, 8.5, 64.0, 33.0, ACCENT, "SMP LAUNCHER");
+        self.badge(ui, 64.0, 46.0, &format!("v{LAUNCHER_VERSION}"), TEXT_SEC, BG_CARD);
 
         // Navigation rail
-        let mut ny = 74.0;
+        ui.text(Face::SemiBold, 8.5, 18.0, 78.0, TEXT_MUTED, "NAVIGATION");
+        ui.fill(18.0, 91.0, side_w - 36.0, 1.0, BORDER_SUBTLE);
+        let mut ny = 101.0;
         for pg in NavPage::ALL {
             let active = self.page == pg;
             let rect = [12.0, ny, side_w - 24.0, 36.0];
             let hov = hit_rect(ui.cursor, rect);
             if active {
-                ui.rounded(rect[0], rect[1], rect[2], rect[3], 9.0, BG_CARD_SEL);
-                ui.border(rect[0], rect[1], rect[2], rect[3], 9.0, ACCENT_SOFT);
-                ui.rounded(rect[0], rect[1] + 7.0, 3.0, 22.0, 1.5, ACCENT);
+                ui.rounded(rect[0], rect[1], rect[2], rect[3], 10.0, BG_CARD_SEL);
+                ui.border(rect[0], rect[1], rect[2], rect[3], 10.0, ACCENT_BORDER);
+                ui.rounded(rect[0], rect[1] + 8.0, 3.0, 20.0, 1.5, ACCENT);
             } else if hov {
-                ui.rounded(rect[0], rect[1], rect[2], rect[3], 9.0, BG_CARD);
+                ui.rounded(rect[0], rect[1], rect[2], rect[3], 10.0, BG_CARD);
             }
             let ic_col = if active { ACCENT } else { TEXT_MUTED };
             ui.icon(pg.icon(), rect[0] + 12.0, rect[1] + 10.0, 15.0, ic_col);
@@ -919,8 +923,21 @@ impl PcLauncherApp {
                 ui.rounded(rect[0] + rect[2] - 16.0, rect[1] + 14.0, 8.0, 8.0, 4.0, EMERALD);
             }
             self.hits.push((rect, ClickAct::Nav(pg)));
-            ny += 41.0;
+            ny += 38.0;
         }
+
+        // Server endpoint pill
+        let server_dot = match &self.status {
+            Some(s) if s.online => EMERALD,
+            Some(_) => CORAL,
+            None => ACCENT,
+        };
+        let addr = format!("{}:{}", self.cfg.server_host, self.cfg.server_port);
+        ui.rounded(12.0, h - 154.0, side_w - 24.0, 28.0, 8.0, BG_CARD);
+        ui.border(12.0, h - 154.0, side_w - 24.0, 28.0, 8.0, BORDER_SUBTLE);
+        ui.rounded(22.0, h - 144.0, 7.0, 7.0, 3.5, server_dot);
+        let afit = ui.fit_text(Face::Mono, 9.0, &addr, side_w - 50.0);
+        ui.text(Face::Mono, 9.0, 34.0, h - 146.0, TEXT_SEC, &afit);
 
         // Bottom device RAM profile badge
         let total_mb = freedom_pc::system_total_ram_mb();
@@ -991,12 +1008,15 @@ impl PcLauncherApp {
         // Drop any clickable hit regions that scrolled up behind the header bar
         self.hits.retain(|(r, _)| r[0] < cx || r[1] >= 58.0);
 
-        // Crisp top header bar
+        // Crisp top header bar with page icon tile
         ui.fill(cx, 0.0, cw, 58.0, BG_HEADER);
         ui.fill(cx, 57.0, cw, 1.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 17.0, cx + 22.0, 11.0, TEXT, self.page.label());
-        let sub = ui.fit_text(Face::Regular, 10.5, self.page.subtitle(), (cw - 360.0).max(80.0));
-        ui.text(Face::Regular, 10.5, cx + 22.0, 34.0, TEXT_MUTED, &sub);
+        ui.rounded(cx + 18.0, 13.0, 32.0, 32.0, 9.0, BG_CARD);
+        ui.border(cx + 18.0, 13.0, 32.0, 32.0, 9.0, BORDER_SUBTLE);
+        ui.icon(self.page.icon(), cx + 27.0, 22.0, 14.0, ACCENT);
+        ui.text(Face::SemiBold, 16.5, cx + 62.0, 10.0, TEXT, self.page.label());
+        let sub = ui.fit_text(Face::Regular, 10.5, self.page.subtitle(), (cw - 430.0).max(80.0));
+        ui.text(Face::Regular, 10.5, cx + 62.0, 33.0, TEXT_MUTED, &sub);
 
         let (st_col, st_txt) = match &self.status {
             Some(s) if s.online => (
@@ -1055,16 +1075,16 @@ impl PcLauncherApp {
                 w,
                 h,
                 GradientDirection::Vertical,
-                color::hex(0x071226, 255),
-                color::hex(0x281B33, 255),
-                Some((0.52, color::hex(0x132648, 255))),
+                color::hex(0x050D1A, 255),
+                color::hex(0x101B2E, 255),
+                Some((0.54, color::hex(0x0C2233, 255))),
                 28,
             );
-            // Diagonal ambient aurora veil (emerald -> sky glow)
+            // Diagonal ambient aurora veil (teal -> blue glow)
             for (fx, fy, rw, rh, col) in [
-                (0.42, -0.08, 0.34, 0.42, color::hex(0x10B981, 20)),
-                (0.56, 0.04, 0.28, 0.36, color::hex(0x38BDF8, 22)),
-                (0.66, 0.16, 0.38, 0.56, color::hex(0xF59E0B, 18)),
+                (0.40, -0.08, 0.36, 0.44, color::hex(0x2DD4BF, 22)),
+                (0.55, 0.04, 0.30, 0.38, color::hex(0x60A5FA, 20)),
+                (0.66, 0.16, 0.38, 0.56, color::hex(0x0EA5E9, 18)),
             ] {
                 let rad = (h * rh * 0.5).max(20.0);
                 ui.rounded(x + w * fx, y + h * fy, w * rw, h * rh, rad, col);
@@ -1085,11 +1105,11 @@ impl PcLauncherApp {
             let sun_x = x + w * 0.78;
             let sun_y = y + h * 0.58;
             for (r, col) in [
-                (132.0, color::hex(0xF59E0B, 14)),
-                (94.0, color::hex(0xF59E0B, 28)),
-                (62.0, color::hex(0xFBBF24, 54)),
-                (38.0, color::hex(0xFDE68A, 110)),
-                (26.0, color::hex(0xFEF3C7, 215)),
+                (136.0, color::hex(0x2DD4BF, 14)),
+                (96.0, color::hex(0x2DD4BF, 30)),
+                (64.0, color::hex(0x5EEAD4, 58)),
+                (40.0, color::hex(0xA7F3EB, 118)),
+                (26.0, color::hex(0xD5FAF4, 220)),
             ] {
                 ui.rounded(sun_x - r, sun_y - r, r * 2.0, r * 2.0, r, col);
             }
@@ -1101,8 +1121,8 @@ impl PcLauncherApp {
             ui.fill(ix + 16.0, iy + 15.0, 22.0, 6.0, color::hex(0x11192A, 210));
             ui.fill(ix + 24.0, iy - 12.0, 4.0, 12.0, color::hex(0x1F2937, 220));
             ui.rounded(ix + 16.0, iy - 22.0, 20.0, 12.0, 3.0, color::hex(0x0E3A32, 225));
-            // Far voxel mountain ridge with subtle amber rim light
-            let far_col = color::hex(0x142038, 255);
+            // Far voxel mountain ridge with subtle aurora rim light
+            let far_col = color::hex(0x101D30, 255);
             for (fx, fw, fh) in [
                 (0.49, 0.10, 0.30), (0.58, 0.11, 0.44), (0.67, 0.09, 0.35),
                 (0.75, 0.12, 0.48), (0.85, 0.09, 0.39), (0.92, 0.10, 0.32),
@@ -1111,22 +1131,22 @@ impl PcLauncherApp {
                 let bh = h * fh;
                 let by = y + h - bh;
                 ui.fill(bx, by, w * fw, bh, far_col);
-                ui.fill(bx, by, w * fw, 2.0, color::hex(0xFBBF24, 52));
+                ui.fill(bx, by, w * fw, 2.0, color::hex(0x5EEAD4, 60));
             }
-            // Atmospheric horizon mist band between far and near ridges
+            // Atmospheric mist band between far and near ridges
             ui.fill_gradient(
                 x + w * 0.42,
                 y + h * 0.62,
                 w * 0.60,
                 h * 0.38,
                 GradientDirection::Vertical,
-                color::hex(0xF59E0B, 0),
-                color::hex(0xF59E0B, 22),
+                color::hex(0x2DD4BF, 0),
+                color::hex(0x2DD4BF, 24),
                 None,
                 10,
             );
             // Near obsidian foreground blocks
-            let near_col = color::hex(0x09101E, 255);
+            let near_col = color::hex(0x060C16, 255);
             for (fx, fw, fh) in [
                 (0.44, 0.09, 0.15), (0.52, 0.12, 0.24), (0.63, 0.10, 0.19),
                 (0.72, 0.09, 0.27), (0.80, 0.13, 0.22), (0.91, 0.11, 0.28),
@@ -1135,19 +1155,19 @@ impl PcLauncherApp {
                 let bh = h * fh;
                 ui.fill(bx, y + h - bh, w * fw, bh, near_col);
             }
-            // Left readability shade + warm amber hairline rim
+            // Left readability shade + aurora hairline rim
             ui.fill_gradient(
                 x,
                 y,
                 w * 0.64,
                 h,
                 GradientDirection::Horizontal,
-                color::hex(0x070B13, 224),
-                color::hex(0x070B13, 0),
+                color::hex(0x05080F, 226),
+                color::hex(0x05080F, 0),
                 None,
                 16,
             );
-            ui.fill(x, y + h - 2.5, w, 2.5, color::hex(0xF59E0B, 72));
+            ui.fill(x, y + h - 2.5, w, 2.5, color::hex(0x2DD4BF, 82));
         });
         ui.stroke_rounded(x, y, w, h, 14.0, 1.0, BORDER_STRONG);
     }
@@ -1157,7 +1177,7 @@ impl PcLauncherApp {
         self.draw_hero_art(ui, x, y, w, hero_h);
 
         // Top badge pill inside Hero
-        let bw = self.badge(ui, x + 24.0, y + 20.0, "MINECRAFT 26.3  •  CROSS-PLAY", SKY, color::hex(0x0B1221, 210));
+        let bw = self.badge(ui, x + 24.0, y + 20.0, "FREEDOM SMP  •  MINECRAFT 26.3", ACCENT, color::hex(0x07131C, 220));
         let _ = bw;
 
         // 1-Click Smoothness / Performance Mode switcher pill (top-right inside Hero)
@@ -1194,14 +1214,15 @@ impl PcLauncherApp {
             }
         }
 
-        ui.text(Face::SemiBold, 28.0, x + 24.0, y + 46.0, TEXT, "Freedom SMP");
+        ui.text(Face::SemiBold, 30.0, x + 24.0, y + 46.0, TEXT, "Freedom SMP");
+        ui.rounded(x + 24.0, y + 86.0, 38.0, 2.5, 1.25, ACCENT);
         ui.text(
             Face::Regular,
-            12.0,
+            11.5,
             x + 24.0,
-            y + 82.0,
+            y + 94.0,
             TEXT_SEC,
-            "Native Desktop Client  •  Java & Native Shaders  •  3D Voice",
+            "Native Desktop Client  •  Shaders  •  Mods  •  3D Voice",
         );
 
         // Action area: M3 Expressive wavy live downloader bar OR Error retry OR 1-Click Play
@@ -1591,7 +1612,7 @@ impl PcLauncherApp {
 
     fn draw_mods(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Official Horizon Mods");
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Freedom Built-In Mods");
         ry += 22.0;
         for (id, name, desc) in OFFICIAL_MODS {
             let on = self.cfg.enabled_mods.iter().any(|m| m == id);
@@ -2009,7 +2030,7 @@ impl PcLauncherApp {
                 self.show_toast(format!("Mod {} toggled", id), SKY);
             }
             ClickAct::ImportMod => {
-                if let Some(p) = freedom_pc::pick_file("Import Horizon mod (.hmod)", "hmod") {
+                if let Some(p) = freedom_pc::pick_file("Import Freedom Mod (.hmod)", "hmod") {
                     if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                         let dir = self.home.join("horizon-mods");
                         let _ = std::fs::create_dir_all(&dir);

@@ -1,4 +1,4 @@
-Freedom SMP Launcher — PC Edition v2.9.0 (Windows x64)
+Freedom SMP Launcher — PC Edition v2.9.1 (Windows x64)
 ========================================================
 
 How to run (1-Click Play — NO Java or extra launcher needed!):
