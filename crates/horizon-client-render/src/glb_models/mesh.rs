@@ -37,16 +37,27 @@ impl TextureData {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BoneMap {
     pub hips: Option<usize>,
     pub spine: Option<usize>,
     pub chest: Option<usize>,
+    pub neck: Option<usize>,
     pub head: Option<usize>,
+    pub shoulder_l: Option<usize>,
+    pub shoulder_r: Option<usize>,
     pub arm_l: Option<usize>,
     pub arm_r: Option<usize>,
+    pub forearm_l: Option<usize>,
+    pub forearm_r: Option<usize>,
+    pub hand_l: Option<usize>,
+    pub hand_r: Option<usize>,
     pub leg_l: Option<usize>,
     pub leg_r: Option<usize>,
+    pub shin_l: Option<usize>,
+    pub shin_r: Option<usize>,
+    pub foot_l: Option<usize>,
+    pub foot_r: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -103,10 +114,19 @@ impl GltfModel {
 fn is_core_bone(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     const KEYS: &[&str] = &[
-        "hip", "pelvis", "root", "spine", "chest", "neck", "head", "arm", "shoulder",
-        "clavicle", "hand", "wrist", "leg", "thigh", "calf", "shin", "foot", "ankle", "toe",
+        "hip", "pelvis", "root", "spine", "chest", "neck", "head", "arm", "forearm", "elbow",
+        "shoulder", "clavicle", "collar", "hand", "wrist", "leg", "upleg", "thigh", "calf",
+        "shin", "knee", "foot", "ankle", "toe", "upperbody", "lowerbody", "kata", "ude",
+        "hiji", "tekubi", "ashi", "hiza", "ashikubi", "koshi", "kubi", "atama",
     ];
-    KEYS.iter().any(|k| l.contains(k))
+    if KEYS.iter().any(|k| l.contains(k)) {
+        return true;
+    }
+    const JP_KEYS: &[&str] = &[
+        "腰", "下半身", "上半身", "首", "頭", "肩", "腕", "ひじ", "肘", "手首", "手", "足",
+        "ひざ", "膝", "足首",
+    ];
+    JP_KEYS.iter().any(|k| name.contains(k))
 }
 
 fn node_globals(doc: &gltf::Document) -> Vec<Mat4> {
@@ -235,61 +255,380 @@ fn normalize_weights(w: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn fuzzy_bone_map(names: &[String]) -> BoneMap {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Center,
+    Left,
+    Right,
+}
+
+fn tokenize_bone(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if c.is_ascii_alphanumeric() {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = chars.get(i + 1).copied();
+            let split_camel = !cur.is_empty()
+                && c.is_ascii_uppercase()
+                && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                    || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                        && next.is_some_and(|n| n.is_ascii_lowercase())));
+            if split_camel {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn detect_side(raw: &str, tokens: &[String]) -> Side {
+    if raw.contains('左') {
+        return Side::Left;
+    }
+    if raw.contains('右') {
+        return Side::Right;
+    }
+    // Check explicit side tokens first (most reliable for Mixamo, VRM, Blender, MMD).
+    let has_left_tok = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "l" | "left" | "lft" | "hidari"));
+    let has_right_tok = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "r" | "right" | "rgt" | "migi"));
+    if has_left_tok && !has_right_tok {
+        return Side::Left;
+    }
+    if has_right_tok && !has_left_tok {
+        return Side::Right;
+    }
+    let l = raw.to_ascii_lowercase();
+    if l.starts_with("left") || l.contains(":left") || l.ends_with(".l") || l.ends_with("_l") {
+        Side::Left
+    } else if l.starts_with("right")
+        || l.contains(":right")
+        || l.ends_with(".r")
+        || l.ends_with("_r")
+    {
+        Side::Right
+    } else {
+        Side::Center
+    }
+}
+
+fn is_ignored_accessory_bone(raw: &str, tokens: &[String]) -> bool {
+    const IGNORED_JP: &[&str] = &[
+        "指", "つま先", "髪", "スカート", "目", "頬", "耳", "捩", "補助", "先", "ik",
+        "親指", "人指", "中指", "薬指", "小指",
+    ];
+    let lower = raw.to_ascii_lowercase();
+    if IGNORED_JP.iter().any(|k| raw.contains(k) || lower.contains(k)) {
+        return true;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "thumb"
+                | "index"
+                | "middle"
+                | "ring"
+                | "pinky"
+                | "little"
+                | "finger"
+                | "fingers"
+                | "toe"
+                | "toes"
+                | "hair"
+                | "skirt"
+                | "cape"
+                | "ribbon"
+                | "headwear"
+                | "hat"
+                | "helmet"
+                | "ear"
+                | "ears"
+                | "eye"
+                | "eyes"
+                | "eyebrow"
+                | "eyelid"
+                | "cheek"
+                | "jaw"
+                | "tongue"
+                | "twist"
+                | "roll"
+                | "ik"
+                | "end"
+                | "tip"
+                | "target"
+                | "pole"
+        )
+    })
+}
+
+fn set_if_better(slot: &mut Option<usize>, score: &mut u8, idx: usize, prio: u8) {
+    if prio > *score {
+        *slot = Some(idx);
+        *score = prio;
+    }
+}
+
+/// Fuzzy-maps humanoid bone names from Mixamo (`mixamorig:*`), VRM (`J_Bip_*` /
+/// camelCase), Blender (`.L`/`.R`, `_L`/`_R`), and PMX/MMD (Japanese & romanized)
+/// rigs onto a normalized `BoneMap`.
+#[must_use]
+pub fn fuzzy_bone_map(names: &[String]) -> BoneMap {
     let mut map = BoneMap::default();
-    let mut spine_candidates: Vec<usize> = Vec::new();
+    let mut sc_hips = 0u8;
+    let mut sc_spine = 0u8;
+    let mut sc_chest = 0u8;
+    let mut sc_neck = 0u8;
+    let mut sc_head = 0u8;
+    let mut sc_shoulder_l = 0u8;
+    let mut sc_shoulder_r = 0u8;
+    let mut sc_arm_l = 0u8;
+    let mut sc_arm_r = 0u8;
+    let mut sc_forearm_l = 0u8;
+    let mut sc_forearm_r = 0u8;
+    let mut sc_hand_l = 0u8;
+    let mut sc_hand_r = 0u8;
+    let mut sc_leg_l = 0u8;
+    let mut sc_leg_r = 0u8;
+    let mut sc_shin_l = 0u8;
+    let mut sc_shin_r = 0u8;
+    let mut sc_foot_l = 0u8;
+    let mut sc_foot_r = 0u8;
+
+    let mut spine_candidates: Vec<(usize, String)> = Vec::new();
+
     for (i, name) in names.iter().enumerate() {
-        let l = name.to_ascii_lowercase();
-        let left = l.contains("left") || l.ends_with("_l") || l.contains("_l_") || l.ends_with(".l");
-        let right = l.contains("right") || l.ends_with("_r") || l.contains("_r_") || l.ends_with(".r");
-        if map.hips.is_none() && (l.contains("hips") || l.contains("pelvis")) {
-            map.hips = Some(i);
+        let lower = name.to_ascii_lowercase();
+        let tokens = tokenize_bone(name);
+        if is_ignored_accessory_bone(name, &tokens) {
+            continue;
         }
-        if l.contains("spine") {
-            spine_candidates.push(i);
+        let side = detect_side(name, &tokens);
+        let has = |w: &str| tokens.iter().any(|t| t == w);
+        let has_any = |ws: &[&str]| ws.iter().any(|w| has(w));
+        let is_mixamo = lower.contains("mixamorig");
+
+        // --- Core torso / head ---
+        if has("hips") || has("pelvis") || lower.contains("lowerbody") || name.contains("下半身") {
+            let p = if has("hips") || name.contains("下半身") { 10 } else { 8 };
+            set_if_better(&mut map.hips, &mut sc_hips, i, p);
+        } else if name.contains("腰") || has("koshi") {
+            set_if_better(&mut map.hips, &mut sc_hips, i, 7);
         }
-        if map.chest.is_none() && (l.contains("chest") || l.contains("spine2") || l.contains("upperchest")) {
-            map.chest = Some(i);
-        }
-        if map.head.is_none() && l.contains("head") && !l.contains("headwear") {
-            map.head = Some(i);
-        }
-        let armish = l.contains("arm") || l.contains("shoulder") || l.contains("clavicle");
-        if armish {
-            if map.arm_l.is_none() && left {
-                map.arm_l = Some(i);
+
+        if has("spine")
+            || has("spine1")
+            || has("spine2")
+            || has("spine3")
+            || has("upperbody")
+            || has("upperbody2")
+            || name.contains("上半身")
+        {
+            spine_candidates.push((i, lower.clone()));
+            if name.contains("上半身2") || has("upperbody2") || has("spine2") || has("spine3") {
+                set_if_better(&mut map.chest, &mut sc_chest, i, 9);
+            } else if name.contains("上半身") || has("upperbody") || has("spine") {
+                set_if_better(&mut map.spine, &mut sc_spine, i, 8);
+            } else if has("spine1") {
+                set_if_better(&mut map.spine, &mut sc_spine, i, 7);
+                set_if_better(&mut map.chest, &mut sc_chest, i, 5);
             }
-            if map.arm_r.is_none() && right {
-                map.arm_r = Some(i);
-            }
         }
-        let legish = l.contains("thigh") || l.contains("leg") || l.contains("calf");
-        if legish {
-            if map.leg_l.is_none() && left {
-                map.leg_l = Some(i);
+        if (has("upper") && has("chest")) || has("upperchest") {
+            set_if_better(&mut map.chest, &mut sc_chest, i, 12);
+        } else if has("chest") || has("thorax") {
+            set_if_better(&mut map.chest, &mut sc_chest, i, 10);
+        }
+        if has("neck") || has("kubi") || name.contains("首") && !name.contains("手首") && !name.contains("足首") {
+            set_if_better(&mut map.neck, &mut sc_neck, i, 10);
+        }
+        if (has("head") || has("atama") || name.contains("頭")) && !lower.contains("headwear") {
+            set_if_better(&mut map.head, &mut sc_head, i, 10);
+        }
+
+        // --- Shoulders / clavicles ---
+        let is_shoulder = has_any(&["shoulder", "clavicle", "collar", "kata"]) || name.contains("肩");
+        if is_shoulder {
+            let p = if has("shoulder") || name.contains("肩") { 10 } else { 8 };
+            match side {
+                Side::Left => set_if_better(&mut map.shoulder_l, &mut sc_shoulder_l, i, p),
+                Side::Right => set_if_better(&mut map.shoulder_r, &mut sc_shoulder_r, i, p),
+                Side::Center => {}
             }
-            if map.leg_r.is_none() && right {
-                map.leg_r = Some(i);
+            continue;
+        }
+
+        // --- Hands / wrists ---
+        let is_hand = has_any(&["hand", "wrist", "tekubi"])
+            || name.contains("手首")
+            || (name.contains("手") && !name.contains("手首"));
+        if is_hand {
+            let p = if has("hand") || name.contains("手首") { 10 } else { 8 };
+            match side {
+                Side::Left => set_if_better(&mut map.hand_l, &mut sc_hand_l, i, p),
+                Side::Right => set_if_better(&mut map.hand_r, &mut sc_hand_r, i, p),
+                Side::Center => {}
+            }
+            continue;
+        }
+
+        // --- Forearms / elbows (check before upper arm!) ---
+        let is_forearm = has_any(&["forearm", "elbow", "hiji"])
+            || (has("fore") && has("arm"))
+            || (has("lower") && has("arm"))
+            || lower.contains("forearm")
+            || lower.contains("lowerarm")
+            || name.contains("ひじ")
+            || name.contains("肘");
+        if is_forearm {
+            let p = if has("forearm")
+                || (has("fore") && has("arm"))
+                || (has("lower") && has("arm"))
+                || name.contains("ひじ")
+                || name.contains("肘")
+            {
+                10
+            } else {
+                8
+            };
+            match side {
+                Side::Left => set_if_better(&mut map.forearm_l, &mut sc_forearm_l, i, p),
+                Side::Right => set_if_better(&mut map.forearm_r, &mut sc_forearm_r, i, p),
+                Side::Center => {}
+            }
+            continue;
+        }
+
+        // --- Upper arms ---
+        let is_upper_arm = (has("upper") && has("arm"))
+            || has("upperarm")
+            || has("bicep")
+            || has("humerus")
+            || has("arm")
+            || has("ude")
+            || name.contains("腕");
+        if is_upper_arm {
+            let p = if (has("upper") && has("arm")) || has("upperarm") || name.contains("腕") {
+                10
+            } else if has("bicep") || has("humerus") {
+                9
+            } else {
+                7
+            };
+            match side {
+                Side::Left => set_if_better(&mut map.arm_l, &mut sc_arm_l, i, p),
+                Side::Right => set_if_better(&mut map.arm_r, &mut sc_arm_r, i, p),
+                Side::Center => {}
+            }
+            continue;
+        }
+
+        // --- Feet / ankles (check before shin/thigh because 足首 contains 足!) ---
+        let is_foot = has_any(&["foot", "ankle", "ashikubi"]) || name.contains("足首");
+        if is_foot {
+            let p = if has("foot") || name.contains("足首") { 10 } else { 8 };
+            match side {
+                Side::Left => set_if_better(&mut map.foot_l, &mut sc_foot_l, i, p),
+                Side::Right => set_if_better(&mut map.foot_r, &mut sc_foot_r, i, p),
+                Side::Center => {}
+            }
+            continue;
+        }
+
+        // --- Shins / lower legs / calves / knees (check before upper leg!) ---
+        let is_shin = has_any(&["shin", "calf", "knee", "lowerleg", "tibia", "hiza"])
+            || (has("lower") && has("leg"))
+            || name.contains("ひざ")
+            || name.contains("膝")
+            || (is_mixamo && has("leg") && !has("up"));
+        if is_shin {
+            let p = if has_any(&["shin", "calf", "lowerleg", "tibia"])
+                || (has("lower") && has("leg"))
+                || name.contains("ひざ")
+                || name.contains("膝")
+                || (is_mixamo && has("leg"))
+            {
+                10
+            } else {
+                8
+            };
+            match side {
+                Side::Left => set_if_better(&mut map.shin_l, &mut sc_shin_l, i, p),
+                Side::Right => set_if_better(&mut map.shin_r, &mut sc_shin_r, i, p),
+                Side::Center => {}
+            }
+            continue;
+        }
+
+        // --- Thighs / upper legs ---
+        let is_upper_leg = has_any(&["thigh", "upleg", "upperleg", "femur", "ashi"])
+            || (has("up") && has("leg"))
+            || (has("upper") && has("leg"))
+            || has("leg")
+            || name.contains("足");
+        if is_upper_leg {
+            let p = if has_any(&["thigh", "upleg", "upperleg", "femur"])
+                || (has("up") && has("leg"))
+                || (has("upper") && has("leg"))
+                || name.contains("足")
+            {
+                10
+            } else {
+                7
+            };
+            match side {
+                Side::Left => set_if_better(&mut map.leg_l, &mut sc_leg_l, i, p),
+                Side::Right => set_if_better(&mut map.leg_r, &mut sc_leg_r, i, p),
+                Side::Center => {}
             }
         }
     }
+
+    // Refine spine/chest if multiple spine bones were seen without explicit chest.
     if map.spine.is_none() {
-        map.spine = spine_candidates.first().copied();
+        map.spine = spine_candidates.first().map(|(i, _)| *i);
     }
     if map.chest.is_none() {
-        map.chest = spine_candidates.get(1).copied().or(map.spine);
+        map.chest = spine_candidates
+            .iter()
+            .rev()
+            .find(|(i, _)| Some(*i) != map.spine)
+            .map(|(i, _)| *i)
+            .or(map.spine);
     }
-    // Fallback skeleton layout for unnamed / non-standard rigs.
+
+    // Fallback skeleton layout ONLY for truly unnamed / non-standard rigs
+    // where zero humanoid names matched at all.
+    let any_matched = map.hips.is_some()
+        || map.spine.is_some()
+        || map.chest.is_some()
+        || map.neck.is_some()
+        || map.head.is_some()
+        || map.arm_l.is_some()
+        || map.arm_r.is_some()
+        || map.leg_l.is_some()
+        || map.leg_r.is_some();
     let n = names.len();
-    if n > 0 {
-        map.hips.get_or_insert(0);
-        map.spine.get_or_insert(n / 4);
-        map.chest.get_or_insert(n / 3);
-        map.head.get_or_insert(n.saturating_sub(1));
-        map.arm_l.get_or_insert(n / 3 + 1);
-        map.arm_r.get_or_insert(n / 3 + 2);
-        map.leg_l.get_or_insert(n / 2);
-        map.leg_r.get_or_insert((n / 2 + 1).min(n - 1));
+    if !any_matched && n > 0 {
+        map.hips = Some(0);
+        map.spine = Some(n / 4);
+        map.chest = Some(n / 3);
+        map.head = Some(n.saturating_sub(1));
+        map.arm_l = Some((n / 3 + 1).min(n - 1));
+        map.arm_r = Some((n / 3 + 2).min(n - 1));
+        map.leg_l = Some((n / 2).min(n - 1));
+        map.leg_r = Some((n / 2 + 1).min(n - 1));
     }
     map
 }
@@ -334,12 +673,19 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
                 .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
         })
         .unwrap_or_default();
+    let old_node_to_skin_pos: HashMap<usize, usize> = old_joints
+        .iter()
+        .enumerate()
+        .map(|(pos, &node)| (node, pos))
+        .collect();
     for &old in &kept_old {
         let node = doc.nodes().nth(old).ok_or_else(|| "joint node missing".to_string())?;
         joint_names.push(node.name().unwrap_or("").to_string());
         joint_nodes.push(old);
         rest_local.push(Mat4::from_cols_array_2d(&node.transform().matrix()));
-        inverse_bind.push(ibm_all.get(old).copied().unwrap_or(Mat4::IDENTITY));
+        // glTF inverseBindMatrices are indexed by skin joint order, not node index.
+        let ibm_idx = old_node_to_skin_pos.get(&old).copied().unwrap_or(usize::MAX);
+        inverse_bind.push(ibm_all.get(ibm_idx).copied().unwrap_or(Mat4::IDENTITY));
         // Nearest kept joint ancestor.
         let mut p = node_parent[old];
         let mut guard = 0usize;
@@ -531,4 +877,222 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
         has_skin,
         bone_map,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn bone_map_matches_mixamo_names() {
+        let names = s(&[
+            "mixamorig:Hips",
+            "mixamorig:Spine",
+            "mixamorig:Spine1",
+            "mixamorig:Spine2",
+            "mixamorig:Neck",
+            "mixamorig:Head",
+            "mixamorig:LeftShoulder",
+            "mixamorig:LeftArm",
+            "mixamorig:LeftForeArm",
+            "mixamorig:LeftHand",
+            "mixamorig:LeftHandThumb1",
+            "mixamorig:LeftHandIndex1",
+            "mixamorig:RightShoulder",
+            "mixamorig:RightArm",
+            "mixamorig:RightForeArm",
+            "mixamorig:RightHand",
+            "mixamorig:LeftUpLeg",
+            "mixamorig:LeftLeg",
+            "mixamorig:LeftFoot",
+            "mixamorig:LeftToeBase",
+            "mixamorig:RightUpLeg",
+            "mixamorig:RightLeg",
+            "mixamorig:RightFoot",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(0));
+        assert_eq!(m.spine, Some(1));
+        assert_eq!(m.chest, Some(3));
+        assert_eq!(m.neck, Some(4));
+        assert_eq!(m.head, Some(5));
+        assert_eq!(m.shoulder_l, Some(6));
+        assert_eq!(m.arm_l, Some(7));
+        assert_eq!(m.forearm_l, Some(8));
+        assert_eq!(m.hand_l, Some(9));
+        assert_eq!(m.shoulder_r, Some(12));
+        assert_eq!(m.arm_r, Some(13));
+        assert_eq!(m.forearm_r, Some(14));
+        assert_eq!(m.hand_r, Some(15));
+        assert_eq!(m.leg_l, Some(16));
+        assert_eq!(m.shin_l, Some(17));
+        assert_eq!(m.foot_l, Some(18));
+        assert_eq!(m.leg_r, Some(20));
+        assert_eq!(m.shin_r, Some(21));
+        assert_eq!(m.foot_r, Some(22));
+    }
+
+    #[test]
+    fn bone_map_matches_vrm_names() {
+        let names = s(&[
+            "J_Bip_C_Hips",
+            "J_Bip_C_Spine",
+            "J_Bip_C_Chest",
+            "J_Bip_C_UpperChest",
+            "J_Bip_C_Neck",
+            "J_Bip_C_Head",
+            "J_Bip_L_Shoulder",
+            "J_Bip_L_UpperArm",
+            "J_Bip_L_LowerArm",
+            "J_Bip_L_Hand",
+            "J_Bip_R_Shoulder",
+            "J_Bip_R_UpperArm",
+            "J_Bip_R_LowerArm",
+            "J_Bip_R_Hand",
+            "J_Bip_L_UpperLeg",
+            "J_Bip_L_LowerLeg",
+            "J_Bip_L_Foot",
+            "J_Bip_R_UpperLeg",
+            "J_Bip_R_LowerLeg",
+            "J_Bip_R_Foot",
+            "J_Sec_Hair1_01",
+            "J_Sec_Skirt_L_01",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(0));
+        assert_eq!(m.spine, Some(1));
+        assert_eq!(m.chest, Some(3));
+        assert_eq!(m.neck, Some(4));
+        assert_eq!(m.head, Some(5));
+        assert_eq!(m.shoulder_l, Some(6));
+        assert_eq!(m.arm_l, Some(7));
+        assert_eq!(m.forearm_l, Some(8));
+        assert_eq!(m.hand_l, Some(9));
+        assert_eq!(m.shoulder_r, Some(10));
+        assert_eq!(m.arm_r, Some(11));
+        assert_eq!(m.forearm_r, Some(12));
+        assert_eq!(m.hand_r, Some(13));
+        assert_eq!(m.leg_l, Some(14));
+        assert_eq!(m.shin_l, Some(15));
+        assert_eq!(m.foot_l, Some(16));
+        assert_eq!(m.leg_r, Some(17));
+        assert_eq!(m.shin_r, Some(18));
+        assert_eq!(m.foot_r, Some(19));
+    }
+
+    #[test]
+    fn bone_map_matches_blender_and_camel_case_names() {
+        let names = s(&[
+            "pelvis",
+            "spine",
+            "chest",
+            "neck",
+            "head",
+            "DEF-shoulder.L",
+            "DEF-upper_arm.L",
+            "DEF-forearm.L",
+            "DEF-hand.L",
+            "shoulder_R",
+            "upper_arm_R",
+            "forearm_R",
+            "wrist_R",
+            "thigh.L",
+            "shin.L",
+            "foot.L",
+            "thigh_R",
+            "calf_R",
+            "ankle_R",
+            "finger_index.L",
+            "foot_IK.R",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(0));
+        assert_eq!(m.spine, Some(1));
+        assert_eq!(m.chest, Some(2));
+        assert_eq!(m.neck, Some(3));
+        assert_eq!(m.head, Some(4));
+        assert_eq!(m.shoulder_l, Some(5));
+        assert_eq!(m.arm_l, Some(6));
+        assert_eq!(m.forearm_l, Some(7));
+        assert_eq!(m.hand_l, Some(8));
+        assert_eq!(m.shoulder_r, Some(9));
+        assert_eq!(m.arm_r, Some(10));
+        assert_eq!(m.forearm_r, Some(11));
+        assert_eq!(m.hand_r, Some(12));
+        assert_eq!(m.leg_l, Some(13));
+        assert_eq!(m.shin_l, Some(14));
+        assert_eq!(m.foot_l, Some(15));
+        assert_eq!(m.leg_r, Some(16));
+        assert_eq!(m.shin_r, Some(17));
+        assert_eq!(m.foot_r, Some(18));
+    }
+
+    #[test]
+    fn bone_map_matches_pmx_mmd_japanese_names() {
+        let names = s(&[
+            "下半身",
+            "上半身",
+            "上半身2",
+            "首",
+            "頭",
+            "左肩",
+            "左腕",
+            "左ひじ",
+            "左手首",
+            "右肩",
+            "右腕",
+            "右肘",
+            "右手首",
+            "左足",
+            "左ひざ",
+            "左足首",
+            "右足",
+            "右膝",
+            "右足首",
+            "左足IK",
+            "左腕捩",
+            "左人指１",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(0));
+        assert_eq!(m.spine, Some(1));
+        assert_eq!(m.chest, Some(2));
+        assert_eq!(m.neck, Some(3));
+        assert_eq!(m.head, Some(4));
+        assert_eq!(m.shoulder_l, Some(5));
+        assert_eq!(m.arm_l, Some(6));
+        assert_eq!(m.forearm_l, Some(7));
+        assert_eq!(m.hand_l, Some(8));
+        assert_eq!(m.shoulder_r, Some(9));
+        assert_eq!(m.arm_r, Some(10));
+        assert_eq!(m.forearm_r, Some(11));
+        assert_eq!(m.hand_r, Some(12));
+        assert_eq!(m.leg_l, Some(13));
+        assert_eq!(m.shin_l, Some(14));
+        assert_eq!(m.foot_l, Some(15));
+        assert_eq!(m.leg_r, Some(16));
+        assert_eq!(m.shin_r, Some(17));
+        assert_eq!(m.foot_r, Some(18));
+    }
+
+    #[test]
+    fn unnamed_rig_uses_fallback_without_hijacking_named_missing_bones() {
+        let unnamed = s(&["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"]);
+        let mu = fuzzy_bone_map(&unnamed);
+        assert_eq!(mu.hips, Some(0));
+        assert_eq!(mu.head, Some(7));
+        assert!(mu.forearm_l.is_none());
+        assert!(mu.hand_l.is_none());
+
+        let partial = s(&["Hips", "Hair_01", "Hair_02", "Skirt_01"]);
+        let mp = fuzzy_bone_map(&partial);
+        assert_eq!(mp.hips, Some(0));
+        assert!(mp.arm_l.is_none());
+        assert!(mp.forearm_l.is_none());
+        assert!(mp.hand_l.is_none());
+    }
 }

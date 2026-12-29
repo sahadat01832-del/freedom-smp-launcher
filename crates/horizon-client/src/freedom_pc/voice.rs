@@ -47,6 +47,12 @@ const MAX_AUTH_RETRIES: u8 = 4;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
+pub const JITTER_TARGET_FRAMES: usize = 4; // 80 ms cushion
+pub const JITTER_MAX_FRAMES: usize = 12;   // 240 ms cap
+#[cfg(feature = "desktop-voice")]
+const PLC_MAX_FRAMES: u32 = 2;
+#[cfg(feature = "desktop-voice")]
+const PLC_GAINS: [f32; 2] = [0.65, 0.30];
 
 const STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -1340,8 +1346,9 @@ fn recv_loop(
                             let left_g = eff * ((1.0 - pan) * 0.5 + 0.5).clamp(0.0, 1.0);
                             let right_g = eff * ((1.0 + pan) * 0.5 + 0.5).clamp(0.0, 1.0);
                             if let Ok(mut q) = shared.playback_stereo.lock() {
-                                while q.len() > 9600 {
-                                    q.pop_front();
+                                let max_samples = FRAME_SAMPLES * JITTER_MAX_FRAMES;
+                                while q.len() + pcm.len() > max_samples {
+                                    let _ = q.pop_front();
                                 }
                                 for &s in &pcm {
                                     let f = f32::from(s) / 32768.0;
@@ -1558,6 +1565,11 @@ fn start_audio_streams(
         let mut phase = 0.0f64;
         let mut cur = (0.0f32, 0.0f32);
         let mut primed = false;
+        let mut last_frame = vec![(0.0f32, 0.0f32); FRAME_SAMPLES];
+        let mut has_last_frame = false;
+        let mut write_idx = 0usize;
+        let mut plc_buf = VecDeque::<(f32, f32)>::with_capacity(FRAME_SAMPLES);
+        let mut missing_frames = 0u32;
         let mut fill_f32 = move |out_frames: usize, write_sample: &mut dyn FnMut(usize, usize, f32)| {
             let Ok(mut q) = shared_out.playback_stereo.lock() else {
                 for fi in 0..out_frames {
@@ -1568,7 +1580,7 @@ fn start_audio_streams(
                 return;
             };
             if !primed {
-                if q.len() < FRAME_SAMPLES * 2 {
+                if q.len() < FRAME_SAMPLES * JITTER_TARGET_FRAMES {
                     for fi in 0..out_frames {
                         for ci in 0..channels {
                             write_sample(fi, ci, 0.0);
@@ -1577,17 +1589,40 @@ fn start_audio_streams(
                     return;
                 }
                 primed = true;
+                missing_frames = 0;
             }
             for fi in 0..out_frames {
                 phase += step;
                 while phase >= 1.0 {
                     phase -= 1.0;
-                    match q.pop_front() {
-                        Some(v) => cur = v,
-                        None => {
-                            cur = (0.0, 0.0);
-                            primed = false;
+                    if let Some(v) = q.pop_front() {
+                        missing_frames = 0;
+                        plc_buf.clear();
+                        cur = v;
+                        last_frame[write_idx] = v;
+                        write_idx = (write_idx + 1) % FRAME_SAMPLES;
+                        has_last_frame = true;
+                    } else if let Some(v) = plc_buf.pop_front() {
+                        cur = v;
+                    } else if has_last_frame && missing_frames < PLC_MAX_FRAMES {
+                        let step_idx = missing_frames as usize;
+                        missing_frames += 1;
+                        let start_g = if step_idx == 0 { 1.0 } else { PLC_GAINS[step_idx - 1] };
+                        let end_g = PLC_GAINS[step_idx];
+                        let denom = FRAME_SAMPLES as f32;
+                        for i in 0..FRAME_SAMPLES {
+                            let idx = (write_idx + i) % FRAME_SAMPLES;
+                            let g = start_g + (end_g - start_g) * (i as f32 / denom);
+                            let s = last_frame[idx];
+                            plc_buf.push_back((s.0 * g, s.1 * g));
                         }
+                        cur = plc_buf.pop_front().unwrap_or((0.0, 0.0));
+                    } else {
+                        cur = (0.0, 0.0);
+                        primed = false;
+                        missing_frames = 0;
+                        has_last_frame = false;
+                        plc_buf.clear();
                     }
                 }
                 if channels >= 2 {

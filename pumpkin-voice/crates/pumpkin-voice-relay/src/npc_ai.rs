@@ -27,8 +27,8 @@ use tokio::sync::mpsc;
 
 use crate::npc_audio::{PlaybackQueue, VadDetector};
 use crate::npc_config::{
-    ConfigWatcher, NpcAiConfig, NpcEntry, ProviderConfig, disable_config_file, now_epoch,
-    sibling_path, write_status_atomic,
+    ConfigWatcher, NpcAiConfig, NpcEntry, ProviderConfig, disable_config_file, mask_key_slot,
+    now_epoch, sibling_path, write_status_atomic,
 };
 use crate::npc_gemini::{SessionCmd, SessionEvent, spawn_gemini_session};
 use crate::npc_text::{BrainReply, brain_reply, plan_blueprint};
@@ -38,8 +38,10 @@ const FRAME_INTERVAL_MS: u64 = 20;
 const RELOAD_POLL_SECS: u64 = 3;
 const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
+const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
+const PUMP_HOOK_CHANNEL_CAP: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ListenerSnapshot {
@@ -184,8 +186,154 @@ impl NpcAiHandle {
     }
 }
 
+/// Shared snapshot read by the dedicated 20 ms drift-corrected audio pump thread.
+/// Keeps the audio pump lock-light and free of disk I/O or async hook awaits.
+struct AudioPumpAgent {
+    name: String,
+    tag: String,
+    room: String,
+    pos: PlayerPos,
+    range: pumpkin_voice_core::spatial::VoiceRange,
+    hook_enabled: bool,
+    playback: Arc<Mutex<PlaybackQueue>>,
+    last_anim_hook: Option<Instant>,
+}
+
+fn is_key_cooldown_error(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("1008")
+        || r.contains("billing")
+        || r.contains("http 401")
+        || r.contains("http 403")
+        || r.contains("401 unauthorized")
+        || r.contains("403 forbidden")
+        || r.contains("permission")
+        || r.contains("api key not valid")
+        || r.contains("key invalid")
+}
+
+fn key_cooldown_id(vendor: &str, key: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in vendor.bytes().chain(std::iter::once(b':')).chain(key.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+#[derive(Default)]
+struct KeyHealth {
+    cooldowns: HashMap<String, Instant>,
+}
+
+impl KeyHealth {
+    fn mark_cooldown(&mut self, vendor: &str, key: &str, duration: Duration) {
+        self.cooldowns
+            .insert(key_cooldown_id(vendor, key), Instant::now() + duration);
+    }
+
+    fn is_cooling_down(&self, vendor: &str, key: &str, now: Instant) -> bool {
+        self.cooldowns
+            .get(&key_cooldown_id(vendor, key))
+            .map(|until| now < *until)
+            .unwrap_or(false)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.cooldowns.retain(|_, until| now < *until);
+    }
+
+    fn cooling_count(&self, now: Instant) -> usize {
+        self.cooldowns.values().filter(|until| now < **until).count()
+    }
+}
+
+fn pick_healthy_live_slot(
+    slots: &[(ProviderConfig, String)],
+    start_slot: usize,
+    health: &KeyHealth,
+    now: Instant,
+) -> Option<(usize, ProviderConfig, String)> {
+    if slots.is_empty() {
+        return None;
+    }
+    for offset in 0..slots.len() {
+        let idx = (start_slot + offset) % slots.len();
+        let (p, k) = &slots[idx];
+        if !health.is_cooling_down(p.effective_vendor(), k, now) {
+            return Some((idx, p.clone(), k.clone()));
+        }
+    }
+    None
+}
+
+fn spawn_audio_pump_thread(
+    udp_socket: UdpSocket,
+    listeners: Arc<RwLock<Vec<ListenerSnapshot>>>,
+    pump_agents: Arc<RwLock<Vec<AudioPumpAgent>>>,
+    hook_tx: mpsc::Sender<Value>,
+) {
+    let _ = thread::Builder::new()
+        .name("pv-npc-pump".to_string())
+        .spawn(move || {
+            let interval = Duration::from_millis(FRAME_INTERVAL_MS);
+            let mut next_deadline = Instant::now() + interval;
+            let mut send_buf = Vec::with_capacity(512);
+            loop {
+                let now = Instant::now();
+                if now < next_deadline {
+                    thread::sleep(next_deadline - now);
+                } else if now.duration_since(next_deadline) > interval * 3 {
+                    // Reset only after severe scheduler stall to avoid burst catch-up.
+                    next_deadline = now;
+                }
+                next_deadline += interval;
+
+                let Ok(mut agents) = pump_agents.write() else {
+                    continue;
+                };
+                if agents.is_empty() {
+                    continue;
+                }
+                for ag in agents.iter_mut() {
+                    let next_frame = match ag.playback.lock() {
+                        Ok(mut q) => q.pop_frame(),
+                        Err(_) => None,
+                    };
+                    let Some((seq, adpcm)) = next_frame else {
+                        continue;
+                    };
+                    if let Ok(guard) = listeners.read() {
+                        for l in guard.iter() {
+                            if l.room != ag.room || !l.has_pos {
+                                continue;
+                            }
+                            let (gain, pan, dist) = compute_spatial(ag.pos, l.pos, ag.range);
+                            if gain <= 0.005 {
+                                continue;
+                            }
+                            encode_audio_down(&mut send_buf, seq, gain, pan, dist, 0, &ag.name, &adpcm);
+                            let _ = udp_socket.send_to(&send_buf, l.addr);
+                        }
+                    }
+                    if ag.hook_enabled {
+                        let allow = ag
+                            .last_anim_hook
+                            .map(|t| t.elapsed() >= ANIMATE_MIN_INTERVAL)
+                            .unwrap_or(true);
+                        if allow {
+                            ag.last_anim_hook = Some(Instant::now());
+                            let _ = hook_tx.try_send(build_swing_hand_hook_payload(&ag.tag));
+                        }
+                    }
+                }
+            }
+        });
+}
+
 struct NpcRuntime {
     cfg: NpcEntry,
+    current_pos: PlayerPos,
     vad: VadDetector,
     playback: Arc<Mutex<PlaybackQueue>>,
     cmd_tx: Option<mpsc::Sender<SessionCmd>>,
@@ -193,10 +341,10 @@ struct NpcRuntime {
     prebuffer: VecDeque<i16>,
     last_activity: Instant,
     last_look_hook: Option<Instant>,
-    last_anim_hook: Option<Instant>,
     backoff_until: Option<Instant>,
     decode_buf: Vec<i16>,
     live_slot: usize,
+    active_key: Option<(String, String)>,
     active_provider: Option<String>,
 }
 
@@ -206,8 +354,10 @@ impl NpcRuntime {
             cfg.effective_vad_threshold(),
             cfg.effective_barge_in_threshold(),
         );
+        let current_pos = cfg.position.to_player_pos();
         Self {
             cfg,
+            current_pos,
             vad,
             playback: Arc::new(Mutex::new(PlaybackQueue::new())),
             cmd_tx: None,
@@ -215,10 +365,10 @@ impl NpcRuntime {
             prebuffer: VecDeque::with_capacity(PREBUFFER_MAX_SAMPLES),
             last_activity: Instant::now(),
             last_look_hook: None,
-            last_anim_hook: None,
             backoff_until: None,
             decode_buf: Vec::with_capacity(320),
             live_slot: 0,
+            active_key: None,
             active_provider: None,
         }
     }
@@ -321,29 +471,56 @@ fn live_slots(cfg: &NpcAiConfig) -> Vec<(ProviderConfig, String)> {
     out
 }
 
-fn broadcast_npc_frame(
-    udp_socket: &UdpSocket,
-    listeners: &Arc<RwLock<Vec<ListenerSnapshot>>>,
-    npc: &NpcEntry,
-    seq: u32,
-    adpcm: &[u8],
-    send_buf: &mut Vec<u8>,
+fn sync_shared_positions(
+    runtimes: &HashMap<String, NpcRuntime>,
+    targets: &RwLock<Vec<NpcSpatialTarget>>,
+    pump_agents: &RwLock<Vec<AudioPumpAgent>>,
 ) {
-    let npc_pos = npc.position.to_player_pos();
-    let range = npc.voice_range();
-    let Ok(guard) = listeners.read() else {
-        return;
-    };
-    for l in guard.iter() {
-        if l.room != npc.room || !l.has_pos {
-            continue;
+    let mut new_targets = Vec::with_capacity(runtimes.len());
+    let mut new_pump = Vec::with_capacity(runtimes.len());
+    for (id, rt) in runtimes {
+        let r = rt.cfg.effective_radius();
+        new_targets.push(NpcSpatialTarget {
+            id: id.clone(),
+            room: rt.cfg.room.clone(),
+            pos: rt.current_pos,
+            radius_sq: r * r,
+        });
+        new_pump.push(AudioPumpAgent {
+            name: rt.cfg.name.clone(),
+            tag: rt.cfg.effective_tag().to_string(),
+            room: rt.cfg.room.clone(),
+            pos: rt.current_pos,
+            range: rt.cfg.voice_range(),
+            hook_enabled: rt.cfg.pumpkin_hook_enabled,
+            playback: Arc::clone(&rt.playback),
+            last_anim_hook: None,
+        });
+    }
+    if let Ok(mut guard) = targets.write() {
+        *guard = new_targets;
+    }
+    if let Ok(mut guard) = pump_agents.write() {
+        *guard = new_pump;
+    }
+}
+
+fn update_live_pos(
+    npc_id: &str,
+    npc_tag: &str,
+    pos: PlayerPos,
+    targets: &RwLock<Vec<NpcSpatialTarget>>,
+    pump_agents: &RwLock<Vec<AudioPumpAgent>>,
+) {
+    if let Ok(mut guard) = targets.write() {
+        if let Some(t) = guard.iter_mut().find(|t| t.id == npc_id) {
+            t.pos = pos;
         }
-        let (gain, pan, dist) = compute_spatial(npc_pos, l.pos, range);
-        if gain <= 0.005 {
-            continue;
+    }
+    if let Ok(mut guard) = pump_agents.write() {
+        if let Some(a) = guard.iter_mut().find(|a| a.tag == npc_tag) {
+            a.pos = pos;
         }
-        encode_audio_down(send_buf, seq, gain, pan, dist, 0, &npc.name, adpcm);
-        let _ = udp_socket.send_to(send_buf, l.addr);
     }
 }
 
@@ -352,21 +529,14 @@ fn apply_config_to_runtimes(
     runtimes: &mut HashMap<String, NpcRuntime>,
     any_enabled: &AtomicBool,
     targets: &RwLock<Vec<NpcSpatialTarget>>,
+    pump_agents: &RwLock<Vec<AudioPumpAgent>>,
 ) {
     let active = cfg.active_npcs();
     let mut keep = HashSet::with_capacity(active.len());
-    let mut new_targets = Vec::with_capacity(active.len());
 
     for entry in active {
         let id = entry.id.trim().to_string();
         keep.insert(id.clone());
-        let r = entry.effective_radius();
-        new_targets.push(NpcSpatialTarget {
-            id: id.clone(),
-            room: entry.room.clone(),
-            pos: entry.position.to_player_pos(),
-            radius_sq: r * r,
-        });
         if let Some(rt) = runtimes.get_mut(&id) {
             rt.update_cfg(entry);
         } else {
@@ -385,9 +555,7 @@ fn apply_config_to_runtimes(
         }
     }
 
-    if let Ok(mut guard) = targets.write() {
-        *guard = new_targets;
-    }
+    sync_shared_positions(runtimes, targets, pump_agents);
     any_enabled.store(!runtimes.is_empty(), Ordering::Relaxed);
 }
 
@@ -395,6 +563,7 @@ fn build_status_json(
     cfg: &NpcAiConfig,
     runtimes: &HashMap<String, NpcRuntime>,
     last_error: &str,
+    cooling_down_keys: usize,
 ) -> Value {
     let live_ready = runtimes
         .values()
@@ -423,6 +592,7 @@ fn build_status_json(
         "active_provider": active_provider,
         "active_mode": active_mode,
         "last_error": last_error,
+        "cooling_down_keys": cooling_down_keys,
         "live_ready": live_ready.is_some(),
         "web_search_enabled": cfg.web_search_enabled,
         "providers": cfg.effective_providers().iter().map(|p| json!({
@@ -483,7 +653,17 @@ async fn push_reply_payloads(
         let cmd = cmd.trim().to_ascii_lowercase();
         let allowed = matches!(
             cmd.as_str(),
-            "follow"
+            "gesture"
+                | "swing_hand"
+                | "equip_hand"
+                | "accept_item"
+                | "drop_item"
+                | "touch_block"
+                | "jump"
+                | "sneak"
+                | "stand"
+                | "follow"
+                | "retreat"
                 | "look_at"
                 | "stop"
                 | "attack"
@@ -566,6 +746,8 @@ async fn process_event(
     ev: &Value,
     cfg: &NpcAiConfig,
     runtimes: &mut HashMap<String, NpcRuntime>,
+    targets: &RwLock<Vec<NpcSpatialTarget>>,
+    pump_agents: &RwLock<Vec<AudioPumpAgent>>,
     hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     reaction_tx: &mpsc::Sender<ReactionMsg>,
@@ -579,7 +761,11 @@ async fn process_event(
         }
         return (String::new(), false);
     }
-    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let ev_type = ev
+        .get("type")
+        .or_else(|| ev.get("event"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if ev_type.is_empty() {
         return (String::new(), false);
     }
@@ -608,6 +794,76 @@ async fn process_event(
         );
     };
     match ev_type {
+        "ON_POS" => {
+            let x = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.x)) as f32;
+            let y = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.y)) as f32;
+            let z = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.z)) as f32;
+            let yaw = ev.get("yaw").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.yaw_deg)) as f32;
+            let dim = ev.get("dim").and_then(Value::as_u64).unwrap_or(u64::from(rt.current_pos.dim)) as u8;
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                let pos = PlayerPos { x, y, z, yaw_deg: yaw, dim };
+                rt.current_pos = pos;
+                update_live_pos(&npc_id, rt.cfg.effective_tag(), pos, targets, pump_agents);
+            }
+            (String::new(), false)
+        }
+        "ON_PLAYER_INTERACT" => {
+            rt.last_activity = Instant::now();
+            let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
+            let item = ev.get("hand_item").and_then(Value::as_str).unwrap_or("empty hand");
+            let count = ev.get("item_count").and_then(Value::as_u64).unwrap_or(0);
+            let dist = ev.get("distance").and_then(Value::as_f64).unwrap_or(0.0);
+            let desc = format!(
+                "Body event ON_PLAYER_INTERACT: player {player} right-clicked/interacted with you from {dist:.1}m holding {item} (x{count}). React warmly and naturally (e.g. wave, nod, high_five, accept_item, or speak)."
+            );
+            if rt.session_ready {
+                if let Some(tx) = &rt.cmd_tx {
+                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                    return (
+                        format!("[{npc_id}] event ON_PLAYER_INTERACT by {player} ({item} x{count}) -> live turn sent"),
+                        false,
+                    );
+                }
+            }
+            if cfg.text_providers().is_empty() {
+                return (
+                    format!("[{npc_id}] event ON_PLAYER_INTERACT dropped: no text_only provider configured"),
+                    false,
+                );
+            }
+            let tx = reaction_tx.clone();
+            let cfg_c = cfg.clone();
+            let agent_c = agent.clone();
+            let cache = cache_path.to_path_buf();
+            let id_c = npc_id.clone();
+            tokio::spawn(async move {
+                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache).await;
+                let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+            });
+            (
+                format!("[{npc_id}] event ON_PLAYER_INTERACT by {player} ({item} x{count}) -> text brain dispatched"),
+                true,
+            )
+        }
+        "ON_HAND_CONTACT" => {
+            rt.last_activity = Instant::now();
+            let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("touch");
+            let target = ev.get("target_or_block").and_then(Value::as_str).unwrap_or("something");
+            let hand_item = ev.get("hand_item").and_then(Value::as_str).unwrap_or("bare hand");
+            let result = ev.get("result").and_then(Value::as_str).unwrap_or("ok");
+            let desc = format!(
+                "Body event ON_HAND_CONTACT: kind={kind}, target={target}, hand_item={hand_item}, result={result}. Acknowledge briefly only if interesting or relevant."
+            );
+            if rt.session_ready {
+                if let Some(tx) = &rt.cmd_tx {
+                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                }
+            }
+            (
+                format!("[{npc_id}] event ON_HAND_CONTACT kind={kind} target={target} ({result})"),
+                false,
+            )
+        }
         "ON_DEATH" => {
             rt.close_session();
             rt.live_slot = 0;
@@ -642,8 +898,11 @@ async fn process_event(
                 .map(|v| format!("{v:.1}"))
                 .unwrap_or_else(|| "?".to_string());
             let dir = ev.get("direction").and_then(Value::as_str).unwrap_or("nearby");
+            let mainhand = ev.get("mainhand").and_then(Value::as_str).unwrap_or("empty");
+            let offhand = ev.get("offhand").and_then(Value::as_str).unwrap_or("empty");
+            let can_fight = ev.get("can_fight_back").and_then(Value::as_bool).unwrap_or(agent.free_will_actions);
             let desc = format!(
-                "Body event ON_HURT: player {attacker} hit you with {weapon} for {damage:.1} damage ({dir}). Your remaining HP is {hp}. React freely in your own words. Decide if you want to fight back, step back, or forgive."
+                "Body event ON_HURT: player {attacker} hit you with {weapon} for {damage:.1} damage ({dir}). Remaining HP={hp}. Holding mainhand={mainhand}, offhand={offhand}, can_fight_back={can_fight}. React freely in your own words and decide whether to guard, retreat, fight back, or forgive."
             );
             if rt.session_ready {
                 if let Some(tx) = &rt.cmd_tx {
@@ -680,12 +939,12 @@ async fn process_event(
             if message.is_empty() || player.eq_ignore_ascii_case(&agent.name) {
                 return (String::new(), false);
             }
-            let px = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.x));
-            let py = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.y));
-            let pz = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.z));
-            let dx = px - f64::from(agent.position.x);
-            let dy = py - f64::from(agent.position.y);
-            let dz = pz - f64::from(agent.position.z);
+            let px = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.x));
+            let py = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.y));
+            let pz = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.z));
+            let dx = px - f64::from(rt.current_pos.x);
+            let dy = py - f64::from(rt.current_pos.y);
+            let dz = pz - f64::from(rt.current_pos.z);
             let radius = f64::from(agent.effective_radius());
             if dx * dx + dy * dy + dz * dz > radius * radius * 4.0 {
                 return (
@@ -783,12 +1042,22 @@ async fn run_npc_manager(
     let hook_sock = event_sock.as_ref();
     let status_path = sibling_path(&config_path, "ai_status.json");
     let cache_path = sibling_path(&config_path, "ai_wiki_cache.json");
+    // Dedicated drift-corrected 20 ms UDP audio pump thread (never blocks on hooks/disk I/O).
+    let pump_agents: Arc<RwLock<Vec<AudioPumpAgent>>> = Arc::new(RwLock::new(Vec::new()));
+    let (pump_hook_tx, mut pump_hook_rx) = mpsc::channel::<Value>(PUMP_HOOK_CHANNEL_CAP);
+    spawn_audio_pump_thread(
+        udp_socket,
+        Arc::clone(&listeners),
+        Arc::clone(&pump_agents),
+        pump_hook_tx,
+    );
+
     let mut watcher = ConfigWatcher::new(config_path.clone());
     let mut runtimes: HashMap<String, NpcRuntime> = HashMap::new();
+    let mut key_health = KeyHealth::default();
     let mut warned_missing_key = false;
     let (event_tx, mut event_rx) = mpsc::channel::<(String, SessionEvent)>(128);
     let (reaction_tx, mut reaction_rx) = mpsc::channel::<ReactionMsg>(16);
-    let mut send_buf = Vec::with_capacity(512);
     let mut last_error = String::new();
     let mut last_status_text = String::new();
     let mut auto_off_done = false;
@@ -798,8 +1067,9 @@ async fn run_npc_manager(
     let write_status = |cfg: &NpcAiConfig,
                         runtimes: &HashMap<String, NpcRuntime>,
                         last_error: &str,
+                        cooling: usize,
                         last_text: &mut String| {
-        let val = build_status_json(cfg, runtimes, last_error);
+        let val = build_status_json(cfg, runtimes, last_error, cooling);
         if let Ok(text) = serde_json::to_string(&val) {
             if text != *last_text {
                 *last_text = text;
@@ -810,7 +1080,7 @@ async fn run_npc_manager(
 
     match watcher.poll_reload() {
         Ok(Some(cfg)) => {
-            apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets);
+            apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets, &pump_agents);
             eprintln!(
                 "[NPC_AI] loaded {} enabled={} agents={} keys={} {} hook={}",
                 watcher.path().display(),
@@ -820,7 +1090,7 @@ async fn run_npc_manager(
                 cfg.provider_summary(),
                 cfg.pumpkin_hook_addr
             );
-            write_status(&cfg, &runtimes, &last_error, &mut last_status_text);
+            write_status(&cfg, &runtimes, &last_error, 0, &mut last_status_text);
             if let Some(addr) = parse_hook_addr(&cfg.pumpkin_hook_addr) {
                 if !runtimes.is_empty() {
                     send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false})).await;
@@ -838,18 +1108,16 @@ async fn run_npc_manager(
 
     let mut reload_tick = tokio::time::interval(Duration::from_secs(RELOAD_POLL_SECS));
     reload_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut pace_tick = tokio::time::interval(Duration::from_millis(FRAME_INTERVAL_MS));
-    pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut any_playing = false;
 
     loop {
         tokio::select! {
             _ = reload_tick.tick() => {
+                key_health.prune(Instant::now());
                 match watcher.poll_reload() {
                     Ok(Some(cfg)) => {
                         warned_missing_key = false;
                         auto_off_done = false;
-                        apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets);
+                        apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets, &pump_agents);
                         eprintln!(
                             "[NPC_AI] reloaded {} enabled={} agents={} keys={} {}",
                             watcher.path().display(),
@@ -886,7 +1154,7 @@ async fn run_npc_manager(
                     let mut off = cur.clone();
                     off.enabled = false;
                     off.auto_off_at_epoch = 0;
-                    apply_config_to_runtimes(&off, &mut runtimes, &any_enabled, &targets);
+                    apply_config_to_runtimes(&off, &mut runtimes, &any_enabled, &targets, &pump_agents);
                     eprintln!("[NPC_AI] auto-off timer expired; AI set to OFF");
                 }
 
@@ -909,7 +1177,17 @@ async fn run_npc_manager(
                         rt.close_session();
                     }
                 }
-                write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                write_status(
+                    watcher.current(),
+                    &runtimes,
+                    &last_error,
+                    key_health.cooling_count(Instant::now()),
+                    &mut last_status_text,
+                );
+            }
+            Some(payload) = pump_hook_rx.recv() => {
+                let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
+                send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
             }
             Some(inbound) = inbound_rx.recv() => {
                 let Some(rt) = runtimes.get_mut(&inbound.npc_id) else {
@@ -947,7 +1225,7 @@ async fn run_npc_manager(
                     }
                 }
 
-                // Live audio path only when a live_audio Gemini provider has keys.
+                // Live audio path only when a healthy live_audio Gemini key is available.
                 if rt.cmd_tx.is_none() {
                     if rt.backoff_until.map(|t| Instant::now() < t).unwrap_or(false) {
                         continue;
@@ -962,10 +1240,22 @@ async fn run_npc_manager(
                         }
                         continue;
                     }
+                    let now = Instant::now();
+                    key_health.prune(now);
+                    let Some((slot, provider, key)) = pick_healthy_live_slot(&slots, rt.live_slot, &key_health, now) else {
+                        if !warned_missing_key {
+                            warned_missing_key = true;
+                            eprintln!(
+                                "[NPC_AI] WARN all live_audio keys are on cooldown ({}); text fallback remains active",
+                                key_health.cooling_count(now)
+                            );
+                        }
+                        rt.backoff_until = Some(now + ERROR_BACKOFF);
+                        continue;
+                    };
                     warned_missing_key = false;
-                    let slot = rt.live_slot % slots.len();
                     rt.live_slot = slot;
-                    let (provider, key) = slots[slot].clone();
+                    rt.active_key = Some((provider.effective_vendor().to_string(), key.clone()));
                     rt.active_provider = Some(provider.label());
                     rt.session_ready = false;
                     rt.push_decode_to_prebuffer();
@@ -995,8 +1285,9 @@ async fn run_npc_manager(
                         rt.backoff_until = None;
                         last_error.clear();
                         eprintln!(
-                            "[NPC_AI] [{npc_id}] Live session ready provider={}",
-                            rt.active_provider.as_deref().unwrap_or("?")
+                            "[NPC_AI] [{npc_id}] Live session ready provider={} slot#{}",
+                            rt.active_provider.as_deref().unwrap_or("?"),
+                            rt.live_slot
                         );
                         let pre = rt.take_prebuffer();
                         if !pre.is_empty() {
@@ -1004,14 +1295,18 @@ async fn run_npc_manager(
                                 let _ = tx.try_send(SessionCmd::Audio16(pre));
                             }
                         }
-                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                        write_status(
+                            watcher.current(),
+                            &runtimes,
+                            &last_error,
+                            key_health.cooling_count(Instant::now()),
+                            &mut last_status_text,
+                        );
                     }
                     SessionEvent::Pcm24 { generation, samples } => {
                         rt.last_activity = Instant::now();
                         if let Ok(mut q) = rt.playback.lock() {
-                            if q.push_gemini_pcm24(generation, &samples) > 0 {
-                                any_playing = true;
-                            }
+                            let _ = q.push_gemini_pcm24(generation, &samples);
                         }
                     }
                     SessionEvent::Interrupted => {
@@ -1020,9 +1315,7 @@ async fn run_npc_manager(
                     SessionEvent::TurnComplete => {
                         if let Ok(mut q) = rt.playback.lock() {
                             let g = q.generation();
-                            if q.flush_tail(g) > 0 {
-                                any_playing = true;
-                            }
+                            let _ = q.flush_tail(g);
                         }
                     }
                     SessionEvent::Action { call_id, name, args } => {
@@ -1044,18 +1337,53 @@ async fn run_npc_manager(
                         }
                     }
                     SessionEvent::Closed { reason } => {
-                        eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
-                        // Advance key/provider slot for seamless failover on real errors.
-                        rt.live_slot = rt.live_slot.saturating_add(1);
+                        let failed_slot = rt.live_slot;
+                        let failed_key = rt.active_key.take();
                         rt.active_provider = None;
                         rt.cmd_tx = None;
                         rt.session_ready = false;
                         rt.prebuffer.clear();
-                        if !reason.contains("idle timeout") && !reason.contains("disabled") {
+                        let slots = live_slots(watcher.current());
+                        let next_slot = failed_slot.saturating_add(1);
+                        rt.live_slot = next_slot;
+
+                        if reason.contains("idle timeout") || reason.contains("disabled") {
+                            eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
+                        } else if is_key_cooldown_error(&reason) {
+                            let masked = failed_key
+                                .as_ref()
+                                .map(|(_, k)| mask_key_slot(failed_slot, k))
+                                .unwrap_or_else(|| format!("slot#{failed_slot}"));
+                            if let Some((vendor, key)) = failed_key {
+                                key_health.mark_cooldown(
+                                    &vendor,
+                                    &key,
+                                    Duration::from_secs(KEY_COOLDOWN_SECS),
+                                );
+                            }
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] key {masked} placed on 30m cooldown ({reason}); failing over immediately"
+                            );
+                            let now = Instant::now();
+                            if pick_healthy_live_slot(&slots, next_slot, &key_health, now).is_some() {
+                                // 0 s delay so the next healthy key takes over immediately!
+                                rt.backoff_until = None;
+                            } else {
+                                rt.backoff_until = Some(now + ERROR_BACKOFF);
+                            }
+                            last_error = format!("{npc_id} {masked} cooldown 30m: {reason}");
+                        } else {
+                            eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
                             rt.backoff_until = Some(Instant::now() + ERROR_BACKOFF);
                             last_error = format!("{npc_id}: {reason}");
                         }
-                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                        write_status(
+                            watcher.current(),
+                            &runtimes,
+                            &last_error,
+                            key_health.cooling_count(Instant::now()),
+                            &mut last_status_text,
+                        );
                     }
                 }
             }
@@ -1073,12 +1401,24 @@ async fn run_npc_manager(
                                 }
                             }
                         }
-                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                        write_status(
+                            watcher.current(),
+                            &runtimes,
+                            &last_error,
+                            key_health.cooling_count(Instant::now()),
+                            &mut last_status_text,
+                        );
                     }
                     Err(e) => {
                         eprintln!("[NPC_AI] [{}] text brain error: {e}", msg.npc_id);
                         last_error = format!("{}: {e}", msg.npc_id);
-                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                        write_status(
+                            watcher.current(),
+                            &runtimes,
+                            &last_error,
+                            key_health.cooling_count(Instant::now()),
+                            &mut last_status_text,
+                        );
                     }
                 }
             }
@@ -1093,42 +1433,20 @@ async fn run_npc_manager(
                         let cur = watcher.current().clone();
                         let hook_addr = parse_hook_addr(&cur.pumpkin_hook_addr);
                         let (err, _spawned) = process_event(
-                            &ev, &cur, &mut runtimes, hook_sock, hook_addr, &reaction_tx, &cache_path
+                            &ev, &cur, &mut runtimes, &targets, &pump_agents, hook_sock, hook_addr, &reaction_tx, &cache_path
                         ).await;
                         if !err.is_empty() {
                             eprintln!("[NPC_AI] {err}");
                         }
-                        write_status(&cur, &runtimes, &last_error, &mut last_status_text);
+                        write_status(
+                            &cur,
+                            &runtimes,
+                            &last_error,
+                            key_health.cooling_count(Instant::now()),
+                            &mut last_status_text,
+                        );
                     }
                 }
-            }
-            _ = pace_tick.tick(), if any_playing => {
-                let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
-                let mut still_playing = false;
-                for rt in runtimes.values_mut() {
-                    let (next_frame, has_more) = match rt.playback.lock() {
-                        Ok(mut q) => (q.pop_frame(), !q.is_empty()),
-                        Err(_) => (None, false),
-                    };
-                    if has_more {
-                        still_playing = true;
-                    }
-                    let Some((seq, adpcm)) = next_frame else {
-                        continue;
-                    };
-                    rt.last_activity = Instant::now();
-                    broadcast_npc_frame(&udp_socket, &listeners, &rt.cfg, seq, &adpcm, &mut send_buf);
-
-                    if rt.cfg.pumpkin_hook_enabled {
-                        let allow = rt.last_anim_hook.map(|t| t.elapsed() >= ANIMATE_MIN_INTERVAL).unwrap_or(true);
-                        if allow {
-                            rt.last_anim_hook = Some(Instant::now());
-                            let payload = build_swing_hand_hook_payload(rt.cfg.effective_tag());
-                            send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
-                        }
-                    }
-                }
-                any_playing = still_playing;
             }
         }
     }
@@ -1168,9 +1486,31 @@ mod tests {
             r#"{"enabled":true,"agents":[{"id":"chisa","name":"Chisa","tag":"freedom_guide_npc"}]}"#,
         )
         .unwrap();
-        let st = build_status_json(&cfg, &HashMap::new(), "none");
+        let st = build_status_json(&cfg, &HashMap::new(), "none", 1);
         assert_eq!(st["enabled"], true);
         assert_eq!(st["active_mode"], "text_only");
+        assert_eq!(st["cooling_down_keys"], 1);
         assert!(st["providers"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn key_cooldown_skips_1008_and_selects_next_healthy_key() {
+        let cfg = crate::npc_config::parse_config(
+            r#"{"enabled":true,"providers":[{"priority":1,"mode":"live_audio","vendor":"gemini","api_keys":["keyA","keyB"]}],"agents":[{"id":"chisa","name":"Chisa"}]}"#,
+        )
+        .unwrap();
+        let slots = live_slots(&cfg);
+        assert_eq!(slots.len(), 2);
+        assert!(is_key_cooldown_error("server close 1008: billing required"));
+        assert!(is_key_cooldown_error("HTTP 403 forbidden"));
+        assert!(!is_key_cooldown_error("ws connect timeout"));
+
+        let mut health = KeyHealth::default();
+        health.mark_cooldown("gemini", "keyA", Duration::from_secs(KEY_COOLDOWN_SECS));
+        let now = Instant::now();
+        let picked = pick_healthy_live_slot(&slots, 0, &health, now).unwrap();
+        assert_eq!(picked.0, 1);
+        assert_eq!(picked.2, "keyB");
+        assert_eq!(health.cooling_count(now), 1);
     }
 }

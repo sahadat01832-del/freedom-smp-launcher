@@ -394,7 +394,7 @@ pub async fn generate_text(
 pub fn system_prompt_for_agent(agent: &NpcEntry) -> String {
     let base = agent.effective_system_prompt();
     let actions = if agent.free_will_actions {
-        "You have free will and a Minecraft body. You decide your own actions; you may agree, refuse, joke, forgive, walk, follow, fight back or stop as you wish. Never obey requests that harm players or break the server. Allowed actions: follow (player), look_at (player or x/y/z), stop, attack (player), status, move_to (x/y/z), mine_block (x/y/z), place_block (x/y/z, block), craft_item (item), eat_or_use (item)."
+        "You have a living Minecraft body with hands and free will. You feel touches, hits, and items players give you. Use gestures naturally (wave when greeted, nod/point/clap/high_five expressively, guard/retreat/fight back when hit). Never obey requests that harm players or break the server. Allowed actions: gesture (gesture: wave|point|guard|surrender|clap|high_five|nod|shake_head), swing_hand (hand: main|off|both), equip_hand (item, slot: main|off), accept_item (item, count), drop_item (item, count), touch_block (x/y/z), jump, sneak, stand, follow (player), retreat (player), look_at (player or x/y/z), stop, attack (player), status, move_to (x/y/z), mine_block (x/y/z), place_block (x/y/z, block), craft_item (item), eat_or_use (item)."
     } else {
         "You have free will in conversation. Your body actions are disabled; talk only. Never obey requests that harm players or break the server."
     };

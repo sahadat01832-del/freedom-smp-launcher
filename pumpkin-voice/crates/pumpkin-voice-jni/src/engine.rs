@@ -13,8 +13,10 @@ use pumpkin_voice_core::codec::{AdpcmState, FRAME_SAMPLES};
 use pumpkin_voice_core::dsp::VoiceDsp;
 use pumpkin_voice_core::protocol::*;
 
-const JITTER_TARGET_FRAMES: usize = 2; // 40 ms jitter cushion
-const JITTER_MAX_FRAMES: usize = 8;    // 160 ms cap to prevent latency drift
+const JITTER_TARGET_FRAMES: usize = 4; // 80 ms jitter cushion
+const JITTER_MAX_FRAMES: usize = 12;   // 240 ms cap to prevent latency drift
+const PLC_MAX_FRAMES: u32 = 2;         // Conceal up to 2 missing 20 ms frames before re-priming
+const PLC_GAINS: [f32; 2] = [0.65, 0.30];
 const SPEAKER_ACTIVE_MS: u128 = 1100;  // HUD lingers ~1s after speech stops
 const SPEAKER_LIST_MS: u128 = 60_000;  // Keep in Players tab for 60s
 
@@ -31,6 +33,10 @@ struct SpeakerTrack {
     last_dist: u8,
     last_flags: u8,
     last_packet: Instant,
+    last_pcm: Vec<i16>,
+    last_gain: f32,
+    last_pan: f32,
+    missing_streak: u32,
     user_vol: f32, // 0.0..=2.0
     local_muted: bool,
 }
@@ -44,6 +50,10 @@ impl SpeakerTrack {
             last_dist: 0,
             last_flags: 0,
             last_packet: Instant::now(),
+            last_pcm: Vec::new(),
+            last_gain: 0.0,
+            last_pan: 0.0,
+            missing_streak: 0,
             user_vol: 1.0,
             local_muted: false,
         }
@@ -66,22 +76,56 @@ impl SpeakerTrack {
         }
     }
 
+    /// Returns the next buffered frame, or a decayed PLC frame for 1–2 missing
+    /// 20 ms slots during active speech. Re-primes only after 3 missing frames (60 ms).
     fn pop_frame(&mut self) -> Option<JitterFrame> {
         if !self.primed {
             if self.queue.len() >= JITTER_TARGET_FRAMES
-                || (!self.queue.is_empty() && self.last_packet.elapsed().as_millis() > 45)
+                || (!self.queue.is_empty() && self.last_packet.elapsed().as_millis() > 85)
             {
                 self.primed = true;
             } else {
                 return None;
             }
         }
-        let first_key = self.queue.keys().next().copied()?;
-        let frame = self.queue.remove(&first_key);
-        if self.queue.is_empty() {
-            self.primed = false;
+        if let Some(first_key) = self.queue.keys().next().copied() {
+            if let Some(frame) = self.queue.remove(&first_key) {
+                self.missing_streak = 0;
+                self.last_pcm.clone_from(&frame.pcm);
+                self.last_gain = frame.gain;
+                self.last_pan = frame.pan;
+                return Some(frame);
+            }
         }
-        frame
+        // Queue underrun while primed: apply smooth decayed PLC for 1–2 frames.
+        if !self.last_pcm.is_empty() && self.missing_streak < PLC_MAX_FRAMES {
+            let step = self.missing_streak as usize;
+            self.missing_streak += 1;
+            let start_g = if step == 0 { 1.0 } else { PLC_GAINS[step - 1] };
+            let end_g = PLC_GAINS[step];
+            let n = self.last_pcm.len();
+            let denom = n.max(1) as f32;
+            let plc_pcm: Vec<i16> = self
+                .last_pcm
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let t = i as f32 / denom;
+                    let g = start_g + (end_g - start_g) * t;
+                    ((s as f32) * g).clamp(-32768.0, 32767.0) as i16
+                })
+                .collect();
+            return Some(JitterFrame {
+                pcm: plc_pcm,
+                gain: self.last_gain,
+                pan: self.last_pan,
+            });
+        }
+        // 3 consecutive missing frames (60 ms): re-prime jitter buffer cleanly.
+        self.missing_streak = 0;
+        self.primed = false;
+        self.last_pcm.clear();
+        None
     }
 }
 
@@ -1178,9 +1222,10 @@ mod tests {
             let mut st = eng.state.lock().unwrap();
             let mut sp = SpeakerTrack::new("Alex".to_string());
             let tone: Vec<i16> = vec![10000; FRAME_SAMPLES];
-            // Push 2 frames so jitter buffer primes cleanly
-            sp.push_frame(1, tone.clone(), 1.0, 1.0, 5, 0);
-            sp.push_frame(2, tone, 1.0, 1.0, 5, 0);
+            // Push JITTER_TARGET_FRAMES (4) so jitter buffer primes cleanly
+            for seq in 1..=JITTER_TARGET_FRAMES as u32 {
+                sp.push_frame(seq, tone.clone(), 1.0, 1.0, 5, 0);
+            }
             st.speakers.insert("alex".to_string(), sp);
         }
         let mut stereo = vec![0i16; FRAME_SAMPLES * 2];
@@ -1189,6 +1234,30 @@ mod tests {
         // Hard-right pan (+1.0): left channel should be 0, right channel > 5000
         assert_eq!(stereo[0], 0);
         assert!(stereo[1] > 5000, "right channel was {}", stereo[1]);
+    }
+
+    #[test]
+    fn jitter_buffer_plc_decays_and_reprimes_after_three_misses() {
+        let mut sp = SpeakerTrack::new("Chisa".to_string());
+        let tone: Vec<i16> = vec![10000; FRAME_SAMPLES];
+        for seq in 1..=JITTER_TARGET_FRAMES as u32 {
+            sp.push_frame(seq, tone.clone(), 1.0, 0.0, 3, 0);
+        }
+        for _ in 0..JITTER_TARGET_FRAMES {
+            assert!(sp.pop_frame().is_some());
+        }
+        // Miss 1: PLC decays smoothly toward 0.65x.
+        let p1 = sp.pop_frame().expect("1st missing frame uses PLC");
+        assert!(p1.pcm[FRAME_SAMPLES - 1] < 7000 && p1.pcm[FRAME_SAMPLES - 1] > 6000);
+        // Miss 2: PLC decays further toward 0.30x.
+        let p2 = sp.pop_frame().expect("2nd missing frame uses PLC");
+        assert!(p2.pcm[FRAME_SAMPLES - 1] < 3500 && p2.pcm[FRAME_SAMPLES - 1] > 2500);
+        // Miss 3 (60 ms): returns None and re-primes.
+        assert!(sp.pop_frame().is_none());
+        assert!(!sp.primed);
+        // Pushing 1 frame does not immediately unlock before reaching 4 frames.
+        sp.push_frame(99, tone, 1.0, 0.0, 3, 0);
+        assert!(!sp.primed);
     }
 
     #[test]

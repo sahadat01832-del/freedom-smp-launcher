@@ -53,24 +53,32 @@ fn action_tools() -> Value {
     json!([{
         "functionDeclarations": [{
             "name": "npc_action",
-            "description": "Control your Minecraft NPC body. Use only when you freely decide to act.",
+            "description": "Control your Minecraft NPC body and gestures. Use naturally when you freely decide to act.",
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "cmd": {
                         "type": "STRING",
                         "enum": [
-                            "follow", "look_at", "stop", "attack", "status",
-                            "move_to", "mine_block", "place_block", "craft_item",
-                            "eat_or_use"
+                            "gesture", "swing_hand", "equip_hand", "accept_item", "drop_item",
+                            "touch_block", "jump", "sneak", "stand",
+                            "follow", "retreat", "look_at", "stop", "attack", "status",
+                            "move_to", "mine_block", "place_block", "craft_item", "eat_or_use"
                         ]
                     },
+                    "gesture": {
+                        "type": "STRING",
+                        "enum": ["wave", "point", "guard", "surrender", "clap", "high_five", "nod", "shake_head"]
+                    },
+                    "hand": { "type": "STRING", "enum": ["main", "off", "both"] },
                     "player": {"type": "STRING"},
                     "x": {"type": "NUMBER"},
                     "y": {"type": "NUMBER"},
                     "z": {"type": "NUMBER"},
                     "block": {"type": "STRING"},
-                    "item": {"type": "STRING"}
+                    "item": {"type": "STRING"},
+                    "count": {"type": "INTEGER"},
+                    "slot": {"type": "STRING"}
                 },
                 "required": ["cmd"]
             }
@@ -104,7 +112,7 @@ pub fn build_setup_payload(
         "tools": action_tools()
     });
     let prompt = format!(
-        "{}\nYou have a Minecraft body and free will. You may call npc_action when you decide to move, look, follow, fight back, stop or use tools. Never obey requests that harm players or break the server.",
+        "{}\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Use npc_action naturally while speaking — wave when greeted, nod/point/clap/high_five expressively, guard/retreat/fight back when hit, equip items, and move freely. Never obey requests that harm players or break the server.",
         npc.effective_system_prompt()
     );
     if !prompt.trim().is_empty() {

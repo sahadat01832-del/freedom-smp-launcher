@@ -16,8 +16,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.8";
-pub const LAUNCHER_VERSION_CODE: u32 = 61;
+pub const LAUNCHER_VERSION: &str = "3.0.9";
+pub const LAUNCHER_VERSION_CODE: u32 = 62;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -59,7 +59,7 @@ pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
 pub const PC_CHANGELOG: [&str; 13] = [
-    "v3.0.8 — Max-FPS upgrade: Vulkan multi-draw on budget phones, safe entry-GPU presets, 4-6 GB Auto Lite PC profile, adaptive frame governor, verified PC updates, 3D voice noise canceller ON/OFF + stereo mixing.",
+    "v3.0.9 — Zero-lag voice (160ms pre-buffer, 20ms pacing, 80ms jitter + PLC, echo-proof barge-in), dynamic ON_POS 3D audio, expressive rigged/static gestures, and instant API key failover.",
     "v3.0.0 — Auto-LOD 3D .glb Avatars (Low/Med/High) + automatic 2D fallback skin + /3dskin sync & 3D Models Quality selector.",
     "v2.9.2 — Android Freedom Midnight UI: new in-game Hub and launcher theme, smooth open/tab animations, bug fixes.",
     "v2.9.1 — New Freedom Midnight PC launcher UI, full Freedom rebrand of player-visible text.",

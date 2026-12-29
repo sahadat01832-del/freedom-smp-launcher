@@ -11,6 +11,15 @@ pub const GEMINI_INPUT_RATE: u32 = 16_000;
 pub const GEMINI_OUTPUT_RATE: u32 = 24_000;
 /// Maximum queued 20 ms frames (~12 seconds of audio) to bound RAM on ARMv7.
 pub const MAX_PLAYBACK_QUEUE_FRAMES: usize = 600;
+/// Hold turn start until 8 frames (160 ms) are buffered or `TurnComplete` arrives.
+pub const TURN_PREBUFFER_FRAMES: usize = 8;
+/// Echo-proof barge-in: require 9 consecutive loud frames (180 ms) after grace window.
+pub const BARGE_IN_MIN_FRAMES: u32 = 9;
+/// Grace window right after NPC starts speaking (18 * 20 ms = 360 ms >= 350 ms).
+pub const BARGE_IN_GRACE_FRAMES: u32 = 18;
+/// Hard floor for echo-proof barge-in threshold.
+pub const BARGE_IN_MIN_THRESHOLD: f32 = 0.08;
+pub const DEFAULT_BARGE_IN_THRESHOLD: f32 = 0.095;
 
 /// Computes normalized RMS energy `[0.0, 1.0]` of a 16-bit PCM frame.
 #[inline]
@@ -121,7 +130,7 @@ impl Resampler24To16 {
     }
 }
 
-/// Lightweight VAD & barge-in detector operating on 20 ms 16 kHz frames.
+/// Lightweight VAD & echo-proof barge-in detector operating on 20 ms 16 kHz frames.
 #[derive(Clone, Debug)]
 pub struct VadDetector {
     threshold: f32,
@@ -130,27 +139,43 @@ pub struct VadDetector {
     hangover_remaining: u32,
     barge_in_streak: u32,
     barge_in_min_frames: u32,
+    was_speaking: bool,
+    grace_remaining: u32,
 }
 
 impl VadDetector {
     pub fn new(threshold: f32, barge_in_threshold: f32) -> Self {
+        let thr = threshold.clamp(0.003, 0.5);
+        let floor = (thr * 2.5).max(BARGE_IN_MIN_THRESHOLD).min(0.6);
         Self {
-            threshold: threshold.clamp(0.003, 0.5),
-            barge_in_threshold: barge_in_threshold.clamp(threshold.clamp(0.003, 0.5), 0.6),
+            threshold: thr,
+            barge_in_threshold: barge_in_threshold.max(floor).clamp(floor, 0.6),
             hangover_frames: 16, // 320 ms hold so syllables don't chop
             hangover_remaining: 0,
             barge_in_streak: 0,
-            barge_in_min_frames: 2, // 40 ms debounce to prevent pop false-interrupts
+            barge_in_min_frames: BARGE_IN_MIN_FRAMES,
+            was_speaking: false,
+            grace_remaining: 0,
         }
     }
 
     pub fn update_thresholds(&mut self, threshold: f32, barge_in_threshold: f32) {
         self.threshold = threshold.clamp(0.003, 0.5);
-        self.barge_in_threshold = barge_in_threshold.clamp(self.threshold, 0.6);
+        let floor = (self.threshold * 2.5).max(BARGE_IN_MIN_THRESHOLD).min(0.6);
+        self.barge_in_threshold = barge_in_threshold.max(floor).clamp(floor, 0.6);
     }
 
     /// Evaluates one frame. Returns `(voice_active, trigger_barge_in)`.
     pub fn analyze(&mut self, pcm: &[i16], npc_is_speaking: bool) -> (bool, bool) {
+        if npc_is_speaking && !self.was_speaking {
+            self.grace_remaining = BARGE_IN_GRACE_FRAMES;
+            self.barge_in_streak = 0;
+        } else if !npc_is_speaking {
+            self.grace_remaining = 0;
+            self.barge_in_streak = 0;
+        }
+        self.was_speaking = npc_is_speaking;
+
         let rms = pcm_rms(pcm);
         let active_now = rms >= self.threshold;
         if active_now {
@@ -160,21 +185,27 @@ impl VadDetector {
         }
 
         let mut trigger_barge_in = false;
-        if npc_is_speaking && rms >= self.barge_in_threshold {
-            self.barge_in_streak = self.barge_in_streak.saturating_add(1);
-            if self.barge_in_streak >= self.barge_in_min_frames {
-                trigger_barge_in = true;
+        if npc_is_speaking {
+            if self.grace_remaining > 0 {
+                self.grace_remaining -= 1;
+                self.barge_in_streak = 0;
+            } else if rms >= self.barge_in_threshold {
+                self.barge_in_streak = self.barge_in_streak.saturating_add(1);
+                if self.barge_in_streak >= self.barge_in_min_frames {
+                    trigger_barge_in = true;
+                    self.barge_in_streak = 0;
+                }
+            } else {
                 self.barge_in_streak = 0;
             }
-        } else {
-            self.barge_in_streak = 0;
         }
 
         (active_now || self.hangover_remaining > 0, trigger_barge_in)
     }
 }
 
-/// Paced 20 ms IMA-ADPCM output queue with generation-guarded instant barge-in flush.
+/// Paced 20 ms IMA-ADPCM output queue with 160 ms turn pre-buffer and
+/// generation-guarded instant barge-in flush.
 pub struct PlaybackQueue {
     resampler: Resampler24To16,
     pending_pcm16: Vec<i16>,
@@ -182,6 +213,8 @@ pub struct PlaybackQueue {
     frames: VecDeque<Vec<u8>>,
     generation: u64,
     seq: u32,
+    turn_started: bool,
+    turn_complete: bool,
 }
 
 impl Default for PlaybackQueue {
@@ -199,6 +232,8 @@ impl PlaybackQueue {
             frames: VecDeque::with_capacity(64),
             generation: 0,
             seq: 1,
+            turn_started: false,
+            turn_complete: false,
         }
     }
 
@@ -225,9 +260,14 @@ impl PlaybackQueue {
         self.drain_complete_frames()
     }
 
-    /// Flushes any trailing partial frame (< 320 samples) at `turnComplete` with zero-padding.
+    /// Flushes any trailing partial frame (< 320 samples) at `turnComplete` with zero-padding
+    /// and releases the turn pre-buffer even for short utterances (< 8 frames).
     pub fn flush_tail(&mut self, expected_gen: u64) -> usize {
-        if expected_gen != self.generation || self.pending_pcm16.is_empty() {
+        if expected_gen != self.generation {
+            return 0;
+        }
+        self.turn_complete = true;
+        if self.pending_pcm16.is_empty() {
             return 0;
         }
         if self.pending_pcm16.len() < FRAME_SAMPLES {
@@ -253,8 +293,26 @@ impl PlaybackQueue {
     }
 
     /// Pops the next 20 ms ADPCM frame along with its monotonic sequence number.
+    /// At the start of a new turn, waits until `TURN_PREBUFFER_FRAMES` (160 ms) are
+    /// queued OR `flush_tail` (`turnComplete`) has fired.
     pub fn pop_frame(&mut self) -> Option<(u32, Vec<u8>)> {
+        if self.frames.is_empty() {
+            self.turn_started = false;
+            self.turn_complete = false;
+            return None;
+        }
+        if !self.turn_started {
+            if self.frames.len() >= TURN_PREBUFFER_FRAMES || self.turn_complete {
+                self.turn_started = true;
+            } else {
+                return None;
+            }
+        }
         let frame = self.frames.pop_front()?;
+        if self.frames.is_empty() {
+            self.turn_started = false;
+            self.turn_complete = false;
+        }
         let s = self.seq;
         self.seq = self.seq.wrapping_add(1);
         Some((s, frame))
@@ -267,6 +325,8 @@ impl PlaybackQueue {
         self.pending_pcm16.clear();
         self.resampler.reset();
         self.adpcm_enc = AdpcmState::new();
+        self.turn_started = false;
+        self.turn_complete = false;
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
@@ -322,26 +382,56 @@ mod tests {
 
     #[test]
     fn vad_gates_silence_and_debounces_barge_in() {
-        let mut vad = VadDetector::new(0.025, 0.05);
+        let mut vad = VadDetector::new(0.025, DEFAULT_BARGE_IN_THRESHOLD);
         let silence = vec![0i16; FRAME_SAMPLES];
         let loud = sine_wave(GEMINI_INPUT_RATE, 300.0, FRAME_SAMPLES, 12_000.0);
 
-        assert_eq!(vad.analyze(&silence, true), (false, false));
+        assert_eq!(vad.analyze(&silence, false), (false, false));
 
-        // Single loud frame activates VAD but does NOT immediately barge-in (40ms debounce).
-        let (active1, barge1) = vad.analyze(&loud, true);
-        assert!(active1);
-        assert!(!barge1);
+        // During the 350 ms grace window (18 frames), even loud echo must NOT trigger barge-in.
+        for _ in 0..BARGE_IN_GRACE_FRAMES {
+            let (active, barge) = vad.analyze(&loud, true);
+            assert!(active);
+            assert!(!barge);
+        }
 
-        // Second consecutive loud frame triggers barge-in.
-        let (active2, barge2) = vad.analyze(&loud, true);
-        assert!(active2);
-        assert!(barge2);
+        // After grace window, require 9 consecutive loud frames (180 ms).
+        for _ in 0..(BARGE_IN_MIN_FRAMES - 1) {
+            let (active, barge) = vad.analyze(&loud, true);
+            assert!(active);
+            assert!(!barge);
+        }
+        let (active_hit, barge_hit) = vad.analyze(&loud, true);
+        assert!(active_hit);
+        assert!(barge_hit);
 
         // Hangover keeps VAD active right after speech ends.
         let (active_tail, barge_tail) = vad.analyze(&silence, false);
         assert!(active_tail);
         assert!(!barge_tail);
+    }
+
+    #[test]
+    fn playback_queue_prebuffers_eight_frames_or_releases_on_turn_complete() {
+        let mut q = PlaybackQueue::new();
+        let gen0 = q.generation();
+        let pcm24 = sine_wave(GEMINI_OUTPUT_RATE, 500.0, 2400, 10_000.0); // ~5 frames
+        let pushed = q.push_gemini_pcm24(gen0, &pcm24);
+        assert!(pushed < TURN_PREBUFFER_FRAMES);
+        // Must hold playback until 8 frames queued OR turnComplete arrives.
+        assert!(q.pop_frame().is_none());
+
+        // Reaching >= 8 frames unlocks steady 20 ms playback.
+        let _ = q.push_gemini_pcm24(gen0, &pcm24);
+        assert!(q.len() >= TURN_PREBUFFER_FRAMES);
+        assert!(q.pop_frame().is_some());
+
+        // Short turn released immediately by flush_tail (turnComplete).
+        let gen1 = q.interrupt_and_flush();
+        assert!(q.push_gemini_pcm24(gen1, &pcm24) >= 4);
+        assert!(q.pop_frame().is_none());
+        let _ = q.flush_tail(gen1);
+        assert!(q.pop_frame().is_some());
     }
 
     #[test]
@@ -369,8 +459,9 @@ mod tests {
         assert_eq!(q.push_gemini_pcm24(gen0, &pcm24), 0);
         assert!(q.is_empty());
 
-        // New generation resumes cleanly with monotonic sequence numbers.
+        // New generation resumes cleanly with monotonic sequence numbers once turn completes.
         assert!(q.push_gemini_pcm24(gen1, &pcm24) >= 2);
+        let _ = q.flush_tail(gen1);
         let (seq2, f2) = q.pop_frame().unwrap();
         assert!(seq2 > seq1);
         assert_eq!(f2.len(), ENCODED_FRAME_BYTES);

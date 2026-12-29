@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 
-use super::anim::{AnimInput, sample_joint_matrices};
+use super::anim::{AnimInput, Gesture, sample_joint_matrices, static_model_motion};
 use super::mesh::GltfModel;
 use super::{MAX_JOINTS, global};
 
@@ -33,8 +33,18 @@ pub struct AvatarDraw {
     pub speed: f32,
     pub airborne: bool,
     pub sneaking: bool,
-    /// Attack swing progress 1.0 -> 0.0.
+    /// Right-hand (mainhand) attack swing progress 1.0 -> 0.0.
     pub swing: f32,
+    /// Left-hand (offhand) attack swing progress 1.0 -> 0.0.
+    pub swing_left: f32,
+    /// Body turn rate in degrees per second (for subtle turn-lean on static meshes).
+    pub turn_rate: f32,
+    /// Hurt / recoil intensity 0.0 -> 1.0.
+    pub hurt: f32,
+    /// Active expressive gesture overlay.
+    pub gesture: Gesture,
+    /// Elapsed seconds inside the active gesture.
+    pub gesture_time: f32,
     /// Animation clock in seconds.
     pub time: f32,
 }
@@ -444,19 +454,22 @@ impl GlbRenderer {
                 self.models.insert(key.clone(), gpu);
                 key
             };
+            let anim_input = AnimInput {
+                speed: draw.speed,
+                airborne: draw.airborne,
+                sneaking: draw.sneaking,
+                swing: draw.swing,
+                swing_left: draw.swing_left,
+                head_yaw: draw.head_yaw,
+                head_pitch: draw.head_pitch,
+                turn_rate: draw.turn_rate,
+                hurt: draw.hurt,
+                gesture: draw.gesture,
+                gesture_time: draw.gesture_time,
+                time: draw.time,
+            };
             let joints = if model.has_skin {
-                sample_joint_matrices(
-                    &model,
-                    &AnimInput {
-                        speed: draw.speed,
-                        airborne: draw.airborne,
-                        sneaking: draw.sneaking,
-                        swing: draw.swing,
-                        head_yaw: draw.head_yaw,
-                        head_pitch: draw.head_pitch,
-                        time: draw.time,
-                    },
-                )
+                sample_joint_matrices(&model, &anim_input)
             } else {
                 Vec::new()
             };
@@ -473,26 +486,27 @@ impl GlbRenderer {
                     uniform.joints[j] = m.to_cols_array_2d();
                 }
             }
-            // Static / unrigged meshes (0 joints) get a gentle floating bob + lean
-            // so they never look frozen.
-            let bob = if model.has_skin {
-                0.0
+            // Static / unrigged meshes (0 joints) get subtle, strictly clamped
+            // upright breathing, walk-bob, turn-lean, and gesture feedback.
+            let static_m = if model.has_skin {
+                None
             } else {
-                0.04 * (draw.time * 2.2).sin() + 0.015 * (draw.time * 1.3).sin()
+                Some(static_model_motion(&anim_input))
             };
-            let lean = if model.has_skin {
-                0.0
-            } else {
-                (draw.speed * 0.05).clamp(-0.25, 0.25)
-            };
+            let bob = static_m.map_or(0.0, |m| m.bob_y);
+            let pitch = static_m.map_or(0.0, |m| m.pitch_x);
+            let roll = static_m.map_or(0.0, |m| m.roll_z);
+            let extra_yaw = static_m.map_or(0.0, |m| m.yaw_y);
+            let scale = draw.scale.max(0.05) * static_m.map_or(1.0, |m| m.breathe_scale);
             let world = Mat4::from_translation(Vec3::new(
                 draw.position[0],
                 draw.position[1] + draw.y_offset + bob,
                 draw.position[2],
             )) * Mat4::from_rotation_y(
-                (draw.yaw + draw.yaw_offset_deg).to_radians(),
-            ) * Mat4::from_rotation_x(lean)
-                * Mat4::from_scale(Vec3::splat(draw.scale.max(0.05)));
+                (draw.yaw + draw.yaw_offset_deg).to_radians() + extra_yaw,
+            ) * Mat4::from_rotation_x(pitch)
+                * Mat4::from_rotation_z(roll)
+                * Mat4::from_scale(Vec3::splat(scale));
             uniform.model = world.to_cols_array_2d();
             queue.write_buffer(&self.slots[i].buffer, 0, bytemuck::bytes_of(&uniform));
             if let Some(gpu) = self.models.get_mut(&key) {

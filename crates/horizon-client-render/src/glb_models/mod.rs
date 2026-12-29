@@ -19,8 +19,9 @@ pub mod manifest;
 pub mod mesh;
 pub mod renderer;
 
+pub use anim::{Gesture, StaticMotion};
 pub use manifest::{LodSpec, Manifest, ManifestAnimations, ManifestLod, ModelEntry};
-pub use mesh::{GltfModel, Vertex};
+pub use mesh::{BoneMap, GltfModel, Vertex};
 pub use renderer::{AvatarDraw, GlbRenderer};
 
 use std::collections::{HashMap, HashSet};
@@ -94,6 +95,7 @@ pub struct ModelStore {
     failed: Mutex<HashSet<String>>,
     remote_models: RwLock<HashMap<String, String>>,
     remote_npcs: RwLock<HashMap<String, String>>,
+    remote_gestures: RwLock<HashMap<String, (Gesture, u64)>>,
     local_model: RwLock<String>,
     quality: AtomicU8,
     auto_tier: AtomicU8,
@@ -195,6 +197,7 @@ impl ModelStore {
             failed: Mutex::new(HashSet::new()),
             remote_models: RwLock::new(HashMap::new()),
             remote_npcs: RwLock::new(HashMap::new()),
+            remote_gestures: RwLock::new(HashMap::new()),
             local_model: RwLock::new(String::new()),
             quality: AtomicU8::new(QUALITY_AUTO),
             auto_tier: AtomicU8::new(TIER_HIGH),
@@ -383,6 +386,53 @@ impl ModelStore {
                 }
             }
         }
+        // Optional gesture sync map (backwards-compatible with older servers).
+        if let Some(map) = val.get("gestures").and_then(serde_json::Value::as_object)
+            && let Ok(mut gestures) = self.remote_gestures.write()
+        {
+            gestures.clear();
+            for (entity_key, raw) in map {
+                let wire = raw
+                    .as_str()
+                    .or_else(|| raw.get("gesture").and_then(serde_json::Value::as_str));
+                if let Some(w) = wire
+                    && let Some((g, seq)) = Gesture::parse_wire(w)
+                {
+                    let key = entity_key.trim().to_ascii_lowercase();
+                    if !key.is_empty() {
+                        gestures.insert(key, (g, seq.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sets a synced gesture entry for an entity UUID or username.
+    pub fn set_entity_gesture(&self, key: &str, gesture: Gesture, seq: u64) {
+        let k = key.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return;
+        }
+        if let Ok(mut gestures) = self.remote_gestures.write() {
+            if gesture == Gesture::None {
+                gestures.remove(&k);
+            } else {
+                gestures.insert(k, (gesture, seq));
+            }
+        }
+    }
+
+    /// Reads an optional synced gesture entry for an entity UUID or username.
+    #[must_use]
+    pub fn entity_gesture(&self, key: &str) -> Option<(Gesture, u64)> {
+        let k = key.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        self.remote_gestures
+            .read()
+            .ok()
+            .and_then(|g| g.get(&k).copied())
     }
 
     /// Updates one player's remote model id (`""` clears it).
@@ -558,6 +608,10 @@ pub fn set_remote_models_json(json: &str) {
 
 pub fn set_remote_model(username: &str, model_id: &str) {
     global().set_remote_model(username, model_id);
+}
+
+pub fn set_entity_gesture(key: &str, gesture: Gesture, seq: u64) {
+    global().set_entity_gesture(key, gesture, seq);
 }
 
 pub fn set_local_model(model_id: &str) {

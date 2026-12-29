@@ -268,9 +268,10 @@ impl NpcEntry {
 
     pub fn effective_barge_in_threshold(&self) -> f32 {
         let base = self.effective_vad_threshold();
+        let floor = (base * 2.5).max(0.08).min(0.6);
         match self.barge_in_threshold {
-            Some(v) if v.is_finite() => v.clamp(base, 0.6),
-            _ => (base * 1.45).max(0.045).min(0.6),
+            Some(v) if v.is_finite() => v.max(floor).clamp(floor, 0.6),
+            _ => (base * 2.5).max(0.095).min(0.6),
         }
     }
 
@@ -551,6 +552,15 @@ pub fn sanitize_secret(text: &str, api_key: &str) -> String {
         return text.to_string();
     }
     text.replace(api_key, "<redacted>")
+}
+
+/// Safe non-secret identifier for a key slot in logs and `ai_status.json`.
+pub fn mask_key_slot(slot: usize, key: &str) -> String {
+    let t = key.trim();
+    if t.len() <= 8 {
+        return format!("slot#{slot}(len={})", t.len());
+    }
+    format!("slot#{slot}({}...{})", &t[..4], &t[t.len() - 4..])
 }
 
 pub fn resolve_config_path() -> PathBuf {
