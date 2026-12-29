@@ -55,9 +55,11 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.pumpkinvoice.app.NativeVoiceEngine;
@@ -285,6 +287,12 @@ public final class FreedomFloatingMenu {
     private volatile boolean inMultiplayerSession = false;
     private volatile boolean voiceAuthReceivedThisSession = false;
     private volatile boolean quietVoiceCmdSentThisSession = false;
+    private final AtomicInteger voiceAuthGen = new AtomicInteger(0);
+    private volatile boolean voiceAuthInFlight = false;
+    private volatile boolean voiceShopSyncedForSession = false;
+    private volatile boolean voiceTokenRejectedThisSession = false;
+    private volatile boolean repairVoiceCmdSentThisSession = false;
+    private volatile long lastVoiceConnectAttemptMs = 0L;
     private volatile String voiceDiagStatus = "Singleplayer";
     private volatile int micRmsPercent = 0;
     private View micMeterFill = null;
@@ -525,7 +533,7 @@ public final class FreedomFloatingMenu {
             if (!paused && (inMultiplayerSession || (panelOpen && activeTab <= 2))) {
                 pollVoiceAsync();
             }
-            ui.postDelayed(this, panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS);
+            ui.postDelayed(this, voiceAuthInFlight ? 250L : (panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS));
         }
     };
 
@@ -830,11 +838,26 @@ public final class FreedomFloatingMenu {
                     return;
                 }
                 if (st == null) return;
-                if (st.tokenHex != null && !st.tokenHex.isEmpty()) {
-                    String savedTok = prefs.getTokenHex();
-                    if (!st.tokenHex.equals(savedTok)) {
-                        prefs.setTokenHex(st.tokenHex);
+                if (st.connected) {
+                    if (st.tokenHex != null && !st.tokenHex.isEmpty()) {
+                        String savedTok = prefs.getTokenHex();
+                        if (!st.tokenHex.equals(savedTok)) {
+                            prefs.setTokenHex(st.tokenHex);
+                        }
                     }
+                    voiceAuthInFlight = false;
+                    voiceTokenRejectedThisSession = false;
+                    voiceDiagStatus = "Connected";
+                    if (!voiceShopSyncedForSession) {
+                        voiceShopSyncedForSession = true;
+                        try { eng.requestShopSync(); } catch (Throwable ignored) {}
+                    }
+                } else if (st.lastError != null && !st.lastError.isEmpty() && isBadTokenError(st.lastError)) {
+                    final int rejectGen = voiceAuthGen.get();
+                    voiceAuthInFlight = false;
+                    voiceShopSyncedForSession = false;
+                    try { eng.disconnect(); } catch (Throwable ignored) {}
+                    triggerCleanRepairAsync(rejectGen, "Saved token expired — re-pairing...");
                 }
                 long nowMs = System.currentTimeMillis();
                 if (inMultiplayerSession && (nowMs - lastBadgeSyncMs) >= 15000L && mapOverlay != null) {
@@ -1176,8 +1199,97 @@ public final class FreedomFloatingMenu {
         return "freedom_smp";
     }
 
+    private static boolean isBadTokenError(String err) {
+        if (err == null || err.isEmpty()) return false;
+        String e = err.toLowerCase(Locale.ROOT);
+        return e.contains("saved voice link")
+                || e.contains("bad token")
+                || e.contains("invalid token")
+                || e.contains("invalid saved token")
+                || e.contains("pair again")
+                || e.contains("pair with /voice");
+    }
+
+    private void triggerCleanRepairAsync(final int gen, final String statusMsg) {
+        if (voiceAuthGen.get() != gen) return;
+        prefs.setTokenHex("");
+        voiceTokenRejectedThisSession = true;
+        voiceAuthInFlight = false;
+        voiceShopSyncedForSession = false;
+        voiceDiagStatus = statusMsg;
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || activity.isFinishing() || !inMultiplayerSession || voiceAuthGen.get() != gen) return;
+                if (!repairVoiceCmdSentThisSession) {
+                    repairVoiceCmdSentThisSession = true;
+                    quietVoiceCmdSentThisSession = true;
+                    try {
+                        if (activity instanceof dev.horizon.android.HorizonActivity) {
+                            ((dev.horizon.android.HorizonActivity) activity).nativeRequestVoiceCommand();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                if (panelOpen && activeTab == 2) refreshActiveTab(lastState);
+            }
+        });
+    }
+
+    private void retryVoiceTokenIfIdle() {
+        if (destroyed || !inMultiplayerSession || voiceAuthInFlight || voiceAuthReceivedThisSession || voiceTokenRejectedThisSession) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastVoiceConnectAttemptMs < 5000L) return;
+        final String token = prefs.getTokenHex();
+        final String user = currentUsername;
+        if (token.isEmpty() || user.isEmpty()) return;
+        final String h = resolveVoiceHost(null);
+        final int p = resolveVoicePort(0);
+        final int gen = voiceAuthGen.incrementAndGet();
+        lastVoiceConnectAttemptMs = now;
+        voiceAuthInFlight = true;
+        voiceShopSyncedForSession = false;
+        runVoiceTask(new Runnable() {
+            @Override
+            public void run() {
+                if (destroyed || !inMultiplayerSession || voiceAuthGen.get() != gen || voiceAuthReceivedThisSession) {
+                    return;
+                }
+                if (voice == null) initVoiceEngineOffUi();
+                NativeVoiceEngine eng = voice;
+                if (eng == null) {
+                    voiceAuthInFlight = false;
+                    return;
+                }
+                String res;
+                try {
+                    res = eng.connectToken(h, p, user, token);
+                } catch (Throwable err) {
+                    res = "ERR:" + err.getMessage();
+                }
+                if (voiceAuthGen.get() != gen) return;
+                if (res != null && "OK".equals(res)) {
+                    voiceDiagStatus = "Authenticating voice...";
+                } else if (isBadTokenError(res)) {
+                    triggerCleanRepairAsync(gen, "Saved token invalid — re-pairing...");
+                } else {
+                    voiceAuthInFlight = false;
+                    voiceDiagStatus = "UDP error: " + (res == null ? "no reply" : res);
+                }
+            }
+        });
+    }
+
     private void teardownServerIsolation() {
         inMultiplayerSession = false;
+        voiceAuthGen.incrementAndGet();
+        voiceAuthInFlight = false;
+        voiceShopSyncedForSession = false;
+        voiceTokenRejectedThisSession = false;
+        repairVoiceCmdSentThisSession = false;
+        voiceAuthReceivedThisSession = false;
+        quietVoiceCmdSentThisSession = false;
         extVoice.disconnect();
         serverSession.leaveServer();
         FreedomEconomyClient.clearCache();
@@ -1210,6 +1322,11 @@ public final class FreedomFloatingMenu {
         inMultiplayerSession = true;
         voiceAuthReceivedThisSession = false;
         quietVoiceCmdSentThisSession = false;
+        voiceAuthInFlight = false;
+        voiceShopSyncedForSession = false;
+        voiceTokenRejectedThisSession = false;
+        repairVoiceCmdSentThisSession = false;
+        final int joinGen = voiceAuthGen.incrementAndGet();
         if (!userMutedThisSession) {
             micMuted = false;
         }
@@ -1300,18 +1417,37 @@ public final class FreedomFloatingMenu {
         final String user = currentUsername;
         final String h = resolveVoiceHost(null);
         final int p = resolveVoicePort(0);
+        if (!token.isEmpty() && !user.isEmpty()) {
+            voiceAuthInFlight = true;
+            lastVoiceConnectAttemptMs = System.currentTimeMillis();
+        }
         runVoiceTask(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || !inMultiplayerSession || voiceAuthGen.get() != joinGen || voiceAuthReceivedThisSession) {
+                    return;
+                }
                 if (voice == null) initVoiceEngineOffUi();
                 NativeVoiceEngine eng = voice;
-                if (eng == null) return;
-                if (!token.isEmpty() && !user.isEmpty()) {
+                if (eng == null) {
+                    voiceAuthInFlight = false;
+                    return;
+                }
+                if (!token.isEmpty() && !user.isEmpty() && !voiceTokenRejectedThisSession) {
+                    String res;
                     try {
-                        eng.connectToken(h, p, user, token);
-                        eng.requestShopSync();
+                        res = eng.connectToken(h, p, user, token);
                     } catch (Throwable err) {
-                        voiceDiagStatus = "UDP error: " + err.getMessage();
+                        res = "ERR:" + err.getMessage();
+                    }
+                    if (voiceAuthGen.get() != joinGen) return;
+                    if (res != null && "OK".equals(res)) {
+                        voiceDiagStatus = "Authenticating voice...";
+                    } else if (isBadTokenError(res)) {
+                        triggerCleanRepairAsync(joinGen, "Saved token invalid — re-pairing...");
+                    } else {
+                        voiceAuthInFlight = false;
+                        voiceDiagStatus = "UDP error: " + (res == null ? "no reply" : res);
                     }
                 }
                 ui.post(new Runnable() {
@@ -1330,7 +1466,7 @@ public final class FreedomFloatingMenu {
         ui.postDelayed(new Runnable() {
             @Override
             public void run() {
-                if (destroyed || activity.isFinishing() || !inMultiplayerSession) return;
+                if (destroyed || activity.isFinishing() || !inMultiplayerSession || voiceAuthGen.get() != joinGen) return;
                 boolean connectedNow = (lastState != null && lastState.connected);
                 if (!connectedNow && !voiceAuthReceivedThisSession && !quietVoiceCmdSentThisSession) {
                     quietVoiceCmdSentThisSession = true;
@@ -1360,6 +1496,11 @@ public final class FreedomFloatingMenu {
     public void onAutoVoiceAuth(final String username, final String code, final String host, final int port) {
         inMultiplayerSession = true;
         voiceAuthReceivedThisSession = true;
+        voiceShopSyncedForSession = false;
+        voiceAuthInFlight = true;
+        voiceTokenRejectedThisSession = false;
+        lastVoiceConnectAttemptMs = System.currentTimeMillis();
+        final int pairGen = voiceAuthGen.incrementAndGet();
         if (!userMutedThisSession) {
             micMuted = false;
         }
@@ -1378,20 +1519,25 @@ public final class FreedomFloatingMenu {
         runVoiceTask(new Runnable() {
             @Override
             public void run() {
+                if (destroyed || !inMultiplayerSession || voiceAuthGen.get() != pairGen) return;
                 if (voice == null) initVoiceEngineOffUi();
                 NativeVoiceEngine eng = voice;
-                if (eng == null) return;
+                if (eng == null) {
+                    voiceAuthInFlight = false;
+                    return;
+                }
                 String res = null;
                 try {
                     res = eng.pair(h, p, user, code);
                 } catch (Throwable err) {
                     res = "ERR:" + err.getMessage();
                 }
+                if (voiceAuthGen.get() != pairGen) return;
                 if (res != null && ("OK".equals(res) || res.startsWith("OK:"))) {
                     String tok = res.startsWith("OK:") ? res.substring(3).trim() : "";
                     if (!tok.isEmpty()) prefs.setTokenHex(tok);
-                    voiceDiagStatus = "Connected";
-                    try { eng.requestShopSync(); } catch (Throwable ignored) {}
+                    voiceDiagStatus = "Confirming voice link...";
+                    // Do NOT send requestShopSync() until pollVoiceAsync() confirms st.connected == true.
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
@@ -1400,10 +1546,11 @@ public final class FreedomFloatingMenu {
                             if (hasMicPermission()) startAudioLoops();
                             pollVoiceAsync();
                             ui.removeCallbacks(pollScheduleTask);
-                            ui.postDelayed(pollScheduleTask, panelOpen ? POLL_OPEN_MS : POLL_CLOSED_MS);
+                            ui.postDelayed(pollScheduleTask, 250L);
                         }
                     });
                 } else {
+                    voiceAuthInFlight = false;
                     final String errMsg = (res == null || res.isEmpty()) ? "UDP timeout / no reply" : res;
                     voiceDiagStatus = "Pair failed (" + errMsg + ")";
                     ui.post(new Runnable() {
@@ -2397,8 +2544,8 @@ public final class FreedomFloatingMenu {
                 micPermRequested = true;
                 ensureMicPermission();
             }
-            if (inMultiplayerSession && (lastState == null || !lastState.connected) && !prefs.getTokenHex().isEmpty() && !currentUsername.isEmpty()) {
-                onServerJoined(currentUsername);
+            if (inMultiplayerSession && (lastState == null || !lastState.connected)) {
+                retryVoiceTokenIfIdle();
             }
             if (activeTab == 0 || activeTab == 1 || activeTab == 2) {
                 FreedomHubTabs.refreshEconomyDataAsync(

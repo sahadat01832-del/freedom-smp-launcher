@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
 import org.json.JSONArray;
@@ -139,6 +140,7 @@ public final class FreedomWorldMapStore {
     private final Object lock = new Object();
     private final Object ioWriteLock = new Object();
     private final AtomicBoolean flushQueued = new AtomicBoolean(false);
+    private final AtomicInteger cacheEpochGen = new AtomicInteger(0);
     // Reusable scratch buffers guarded strictly by ioWriteLock (avoids 1.5 MB LOS queue churn).
     private int[] writePixels;
     private short[] writeHeights;
@@ -149,6 +151,15 @@ public final class FreedomWorldMapStore {
     private final ExecutorService ioExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
             Thread t = new Thread(r, "freedom-worldmap-io");
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.setDaemon(true);
+            return t;
+        }
+    });
+    // Small dedicated pool so 64x64 thumbnail reads load smoothly in parallel without blocking behind sync/ISO bake.
+    private final ExecutorService thumbExec = Executors.newFixedThreadPool(2, new ThreadFactory() {
+        @Override public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "freedom-worldmap-thumb");
             t.setPriority(Thread.MIN_PRIORITY);
             t.setDaemon(true);
             return t;
@@ -173,6 +184,9 @@ public final class FreedomWorldMapStore {
     private final float[] isoDstPts = new float[8];
     private volatile long lastSaveCheckMs = 0L;
     /** Revision per generated server region tile already merged into the cache. */
+    private static final String PREF_WORLD_EPOCH_PREFIX = "world_epoch_";
+    private static final int SYNC_FLUSH_BATCH = 12;
+    private static final int SYNC_NOTIFY_BATCH = 8;
     private final SharedPreferences srvPrefs;
     private final Set<String> serverSyncing = new HashSet<>();
     private final Set<String> hdDetailSyncing = new HashSet<>();
@@ -192,6 +206,59 @@ public final class FreedomWorldMapStore {
      * channel. Runs strictly on the low-priority io thread and caches merged
      * tiles permanently in the regular region files.
      */
+    private void purgeLayerCacheSync(String sk, String layerKey, String newEpoch) {
+        synchronized (lock) {
+            if (!sk.equals(serverKey)) return;
+            cacheEpochGen.incrementAndGet();
+            Iterator<Map.Entry<String, Region>> lit = lru.entrySet().iterator();
+            while (lit.hasNext()) {
+                Region r = lit.next().getValue();
+                if (r.layerKey.equals(layerKey)) {
+                    lit.remove();
+                }
+            }
+            String prefix = layerKey + ":";
+            Iterator<Map.Entry<String, Bitmap>> iit = isoLru.entrySet().iterator();
+            while (iit.hasNext()) {
+                Map.Entry<String, Bitmap> e = iit.next();
+                if (e.getKey().startsWith(prefix)) {
+                    iit.remove();
+                }
+            }
+            Iterator<Map.Entry<String, Bitmap>> tit = thumbLru.entrySet().iterator();
+            while (tit.hasNext()) {
+                Map.Entry<String, Bitmap> e = tit.next();
+                if (e.getKey().startsWith(prefix)) {
+                    tit.remove();
+                }
+            }
+            diskIndex.remove(layerKey);
+            cachedRegionCounts.put(layerKey, 0);
+            indexedLayers.add(layerKey);
+        }
+        // Let ART GC reclaim detached bitmaps safely so an in-flight UI drawBitmap never crashes.
+        File dir = new File(new File(new File(appCtx.getFilesDir(), "worldmap"), sk), layerKey);
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String n = f.getName();
+                if (n.endsWith(".bin") || n.endsWith(".t64") || n.endsWith(".tmp")) {
+                    try { f.delete(); } catch (Throwable ignored) {}
+                }
+            }
+        }
+        SharedPreferences.Editor ed = srvPrefs.edit();
+        String lodPrefix = "srvlod2_" + layerKey + "_";
+        String hdPrefix = "srvhd_" + layerKey + "_";
+        for (String key : srvPrefs.getAll().keySet()) {
+            if (key.startsWith(lodPrefix) || key.startsWith(hdPrefix)) {
+                ed.remove(key);
+            }
+        }
+        ed.putString(PREF_WORLD_EPOCH_PREFIX + sk + "_" + layerKey, newEpoch).apply();
+        Log.i(TAG, "World epoch changed -> purged stale cache for " + sk + "/" + layerKey + " (epoch=" + newEpoch + ")");
+    }
+
     public void syncServerWorldAsync(final Context ctx, final String layerKey, final int dimCode, final Runnable onChanged) {
         if (dimCode != 0) return; // the generated .mca world feed is the Overworld
         final String sk;
@@ -206,13 +273,27 @@ public final class FreedomWorldMapStore {
         ioExec.execute(new Runnable() {
             @Override public void run() {
                 int merged = 0;
+                int sinceFlush = 0;
+                int sinceNotify = 0;
+                boolean purged = false;
                 try {
                     String idx = FreedomSecurityManager.apiGet(ctx, "/api/features/worldmap/index?dim=overworld", 6000);
                     if (idx != null && !idx.isEmpty()) {
                         JSONObject o = new JSONObject(idx);
                         JSONArray arr = o.optJSONArray("regions");
                         if (o.optBoolean("ok", false) && arr != null) {
-                            for (int i = 0; i < arr.length() && merged < 24; i++) {
+                            String epochKey = PREF_WORLD_EPOCH_PREFIX + sk + "_" + layerKey;
+                            String serverEpoch = o.optString("world_epoch", "").trim();
+                            if (!serverEpoch.isEmpty()) {
+                                String cachedEpoch = srvPrefs.getString(epochKey, "");
+                                if (!serverEpoch.equals(cachedEpoch)) {
+                                    purgeLayerCacheSync(sk, layerKey, serverEpoch);
+                                    purged = true;
+                                }
+                            }
+                            if (purged && onChanged != null) onChanged.run();
+                            for (int i = 0; i < arr.length(); i++) {
+                                if (!sk.equals(getServerKey())) break;
                                 JSONObject r = arr.optJSONObject(i);
                                 if (r == null) continue;
                                 int rx = r.optInt("rx", Integer.MIN_VALUE);
@@ -237,8 +318,34 @@ public final class FreedomWorldMapStore {
                                 if (size <= 0 || REGION_SIZE % size != 0 || pix.length < size * size * 2 || hgt.length < size * size) continue;
                                 if (mergeServerTileOffset(layerKey, rx, rz, size, 0, 0, pix, hgt, false)) {
                                     merged++;
+                                    sinceFlush++;
+                                    sinceNotify++;
                                 }
-                                srvPrefs.edit().putString(rk, t.optString("rev", rev)).apply();
+                                String newRev = t.optString("rev", rev);
+                                SharedPreferences.Editor ed = srvPrefs.edit();
+                                ed.putString(rk, newRev);
+                                // Invalidate cached 1:1 HD quadrants for this region so zoom-in refreshes too.
+                                String hdBase = "srvhd_" + layerKey + "_" + rx + "_" + rz + "_";
+                                for (int qx = 0; qx <= 1; qx++) {
+                                    for (int qz = 0; qz <= 1; qz++) {
+                                        ed.remove(hdBase + qx + "_" + qz);
+                                    }
+                                }
+                                ed.apply();
+                                // Delete stale disk thumbnail so next load matches the fresh revision.
+                                File thumbFile = new File(new File(new File(appCtx.getFilesDir(), "worldmap"), sk),
+                                        layerKey + File.separator + "r." + rx + "." + rz + ".t64");
+                                if (thumbFile.isFile()) {
+                                    try { thumbFile.delete(); } catch (Throwable ignored) {}
+                                }
+                                if (sinceFlush >= SYNC_FLUSH_BATCH) {
+                                    drainDirtyRegionsDirect();
+                                    sinceFlush = 0;
+                                }
+                                if (sinceNotify >= SYNC_NOTIFY_BATCH && onChanged != null) {
+                                    sinceNotify = 0;
+                                    onChanged.run();
+                                }
                             }
                         }
                     }
@@ -249,10 +356,11 @@ public final class FreedomWorldMapStore {
                         serverSyncing.remove(guard);
                     }
                 }
-                if (merged > 0) {
-                    // Flush all merged regions in ONE coalesced pass instead of once per loop iteration.
+                if (sinceFlush > 0) {
                     flushDirtyAsync();
-                    if (onChanged != null) onChanged.run();
+                }
+                if ((merged > 0 || purged) && onChanged != null) {
+                    onChanged.run();
                 }
             }
         });
@@ -391,10 +499,13 @@ public final class FreedomWorldMapStore {
                     int hv = 64 + rawH;
                     if (hv < -64) hv = -64;
                     if (hv > 511) hv = 511;
-                    // NW Topographic Hill-Shading: h(x,z) - h(x-1,z-1)
+                    // NW Topographic Hill-Shading: h(x,z) - h(x-1,z-1) (skip unmapped -128 sentinel neighbors)
                     int nwH = hv;
                     if (tx > 0 && tz > 0) {
-                        nwH = 64 + (int) hgt[(tz - 1) * size + (tx - 1)];
+                        int nwRaw = hgt[(tz - 1) * size + (tx - 1)];
+                        if (nwRaw != -128) {
+                            nwH = 64 + nwRaw;
+                        }
                     }
                     int slope = hv - nwH;
                     float shade = Math.max(0.76f, Math.min(1.22f, 1.0f + slope * 0.048f));
@@ -404,7 +515,7 @@ public final class FreedomWorldMapStore {
                         int hRow = (lz + dz) * REGION_SIZE + offX + lx;
                         int sRow = dz * spanX + lx;
                         for (int dx = 0; dx < bpp; dx++) {
-                            if (!exactDetail && reg.heights[hRow + dx] != HEIGHT_EMPTY) continue;
+                            // Allow fresh server tile revisions to overwrite stale cached pixels.
                             reg.heights[hRow + dx] = (short) hv;
                             if (strip[sRow + dx] != argb) {
                                 strip[sRow + dx] = argb;
@@ -475,13 +586,19 @@ public final class FreedomWorldMapStore {
         boolean useFullIso = zoom >= ZOOM_FULL_MIN;
         bmpPaint.setFilterBitmap(zoom < 1.25f || !useFullIso);
 
-        // Track nearest unbaked region for prioritized baking (max MAX_CONCURRENT_ISO_BAKES).
+        // Track nearest unbaked region (max MAX_CONCURRENT_ISO_BAKES) and up to MAX_CONCURRENT_REGION_LOADS thumbnails.
         int bestBakeRx = 0, bestBakeRz = 0;
         String bestBakeKey = null;
         double bestBakeDist = Double.MAX_VALUE;
-        int bestThumbRx = 0, bestThumbRz = 0;
-        String bestThumbKey = null;
-        double bestThumbDist = Double.MAX_VALUE;
+        int thumbSlots;
+        synchronized (lock) {
+            thumbSlots = Math.max(0, MAX_CONCURRENT_REGION_LOADS - thumbLoadingKeys.size());
+        }
+        final int[] thumbRx = thumbSlots > 0 ? new int[thumbSlots] : null;
+        final int[] thumbRz = thumbSlots > 0 ? new int[thumbSlots] : null;
+        final String[] thumbKey = thumbSlots > 0 ? new String[thumbSlots] : null;
+        final double[] thumbDist = thumbSlots > 0 ? new double[thumbSlots] : null;
+        if (thumbDist != null) java.util.Arrays.fill(thumbDist, Double.MAX_VALUE);
 
         for (int rz = rz0; rz <= rz1; rz++) {
             for (int rx = rx0; rx <= rx1; rx++) {
@@ -539,16 +656,17 @@ public final class FreedomWorldMapStore {
                     bestBakeRx = rx;
                     bestBakeRz = rz;
                 }
-                if (canQueueThumb && distSq < bestThumbDist) {
-                    bestThumbDist = distSq;
-                    bestThumbKey = k;
-                    bestThumbRx = rx;
-                    bestThumbRz = rz;
+                if (canQueueThumb && thumbSlots > 0) {
+                    insertTopThumb(thumbRx, thumbRz, thumbKey, thumbDist, rx, rz, k, distSq);
                 }
             }
         }
-        if (bestThumbKey != null) {
-            queueThumbLoadAsync(layerKey, bestThumbRx, bestThumbRz, bestThumbKey, onReady);
+        if (thumbKey != null) {
+            for (int ti = 0; ti < thumbKey.length; ti++) {
+                if (thumbKey[ti] != null) {
+                    queueThumbLoadAsync(layerKey, thumbRx[ti], thumbRz[ti], thumbKey[ti], onReady);
+                }
+            }
         }
         if (bestBakeKey != null) {
             final String lk = layerKey;
@@ -1039,9 +1157,15 @@ public final class FreedomWorldMapStore {
         int bestFullRx = 0, bestFullRz = 0;
         String bestFullKey = null;
         double bestFullDist = Double.MAX_VALUE;
-        int bestThumbRx = 0, bestThumbRz = 0;
-        String bestThumbKey = null;
-        double bestThumbDist = Double.MAX_VALUE;
+        int thumbSlots;
+        synchronized (lock) {
+            thumbSlots = Math.max(0, MAX_CONCURRENT_REGION_LOADS - thumbLoadingKeys.size());
+        }
+        final int[] thumbRx = thumbSlots > 0 ? new int[thumbSlots] : null;
+        final int[] thumbRz = thumbSlots > 0 ? new int[thumbSlots] : null;
+        final String[] thumbKey = thumbSlots > 0 ? new String[thumbSlots] : null;
+        final double[] thumbDist = thumbSlots > 0 ? new double[thumbSlots] : null;
+        if (thumbDist != null) java.util.Arrays.fill(thumbDist, Double.MAX_VALUE);
 
         for (int rz = rz0; rz <= rz1; rz++) {
             for (int rx = rx0; rx <= rx1; rx++) {
@@ -1092,11 +1216,15 @@ public final class FreedomWorldMapStore {
                     bestFullRx = rx;
                     bestFullRz = rz;
                 }
-                if (queueThumb && distSq < bestThumbDist) {
-                    bestThumbDist = distSq;
-                    bestThumbKey = k;
-                    bestThumbRx = rx;
-                    bestThumbRz = rz;
+                if (queueThumb && thumbSlots > 0) {
+                    insertTopThumb(thumbRx, thumbRz, thumbKey, thumbDist, rx, rz, k, distSq);
+                }
+            }
+        }
+        if (thumbKey != null) {
+            for (int ti = 0; ti < thumbKey.length; ti++) {
+                if (thumbKey[ti] != null) {
+                    queueThumbLoadAsync(layerKey, thumbRx[ti], thumbRz[ti], thumbKey[ti], onAsyncLoaded);
                 }
             }
         }
@@ -1122,14 +1250,37 @@ public final class FreedomWorldMapStore {
                     if (onAsyncLoaded != null) onAsyncLoaded.run();
                 }
             });
-        } else if (bestThumbKey != null) {
-            queueThumbLoadAsync(layerKey, bestThumbRx, bestThumbRz, bestThumbKey, onAsyncLoaded);
         }
+    }
+
+    private static void insertTopThumb(
+            int[] outRx, int[] outRz, String[] outKey, double[] outDist,
+            int rx, int rz, String key, double distSq) {
+        int n = outKey.length;
+        int pos = -1;
+        for (int i = 0; i < n; i++) {
+            if (distSq < outDist[i]) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos < 0) return;
+        for (int i = n - 1; i > pos; i--) {
+            outDist[i] = outDist[i - 1];
+            outKey[i] = outKey[i - 1];
+            outRx[i] = outRx[i - 1];
+            outRz[i] = outRz[i - 1];
+        }
+        outDist[pos] = distSq;
+        outKey[pos] = key;
+        outRx[pos] = rx;
+        outRz[pos] = rz;
     }
 
     private void queueThumbLoadAsync(
             final String layerKey, final int rx, final int rz, final String key, final Runnable onLoaded) {
         final String sk;
+        final int gen;
         synchronized (lock) {
             if (thumbLru.containsKey(key) || thumbLoadingKeys.contains(key)
                     || thumbLoadingKeys.size() >= MAX_CONCURRENT_REGION_LOADS) {
@@ -1137,10 +1288,12 @@ public final class FreedomWorldMapStore {
             }
             thumbLoadingKeys.add(key);
             sk = serverKey;
+            gen = cacheEpochGen.get();
         }
-        ioExec.execute(new Runnable() {
+        thumbExec.execute(new Runnable() {
             @Override public void run() {
                 try {
+                    if (gen != cacheEpochGen.get()) return;
                     File dir = new File(new File(new File(appCtx.getFilesDir(), "worldmap"), sk), layerKey);
                     File thumbFile = new File(dir, "r." + rx + "." + rz + ".t64");
                     Bitmap tb = null;
@@ -1154,12 +1307,12 @@ public final class FreedomWorldMapStore {
                         if (tmp != null) {
                             tb = buildThumbnail(tmp.bmp);
                             if (!tmp.bmp.isRecycled()) tmp.bmp.recycle();
-                            if (tb != null) saveThumbFile(thumbFile, tb);
+                            if (tb != null && gen == cacheEpochGen.get()) saveThumbFile(thumbFile, tb);
                         }
                     }
                     if (tb != null) {
                         synchronized (lock) {
-                            if (sk.equals(serverKey)) {
+                            if (sk.equals(serverKey) && gen == cacheEpochGen.get()) {
                                 putThumbLocked(key, tb);
                             } else if (!tb.isRecycled()) {
                                 tb.recycle();
@@ -1214,7 +1367,7 @@ public final class FreedomWorldMapStore {
                         int rowOff = dy * REGION_SIZE + x0;
                         for (int dx = 0; dx < block; dx += 2) {
                             int px = rowBuf[rowOff + dx];
-                            if (((px >>> 24) & 0xFF) < 80) continue;
+                            if (((px >>> 24) & 0xFF) < 80 || (px & 0x00FFFFFF) == 0) continue;
                             sumR += (px >>> 16) & 0xFF;
                             sumG += (px >>> 8) & 0xFF;
                             sumB += px & 0xFF;
@@ -1526,7 +1679,9 @@ public final class FreedomWorldMapStore {
             }
         }
         try {
+            thumbExec.shutdown();
             ioExec.shutdown();
+            thumbExec.awaitTermination(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
             ioExec.awaitTermination(250L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable ignored) {}
     }

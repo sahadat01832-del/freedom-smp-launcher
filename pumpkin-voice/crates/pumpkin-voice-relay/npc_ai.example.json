@@ -1,0 +1,32 @@
+{
+  "_comment": "Copy to /data/user/0/org.pumpkinpocket/files/pumpkin-server/data/npc_ai.json on Galaxy A6+. Hot-reloaded automatically every ~3s without restarting pumpkin-voice-relay. NEVER commit real API keys.",
+  "enabled": false,
+  "api_key_env": "GEMINI_API_KEY",
+  "gemini_model": "gemini-live-1",
+  "ws_url": "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+  "idle_timeout_secs": 18,
+  "pumpkin_hook_addr": "127.0.0.1:19150",
+  "npcs": [
+    {
+      "id": "chisa",
+      "tag": "freedom_guide_npc",
+      "name": "Chisa",
+      "enabled": true,
+      "room": "freedom_smp",
+      "voice": "Zephyr",
+      "language": "Bangla and English",
+      "system_prompt": "You are Chisa, a warm, cheerful guide NPC standing at spawn on Freedom SMP. Give short, natural spoken answers (1-2 sentences) to help players explore, trade in the Smart Shop, form voice teams, and enjoy the server.",
+      "position": {
+        "x": 3.5,
+        "y": 65.0,
+        "z": 43.5,
+        "dim": 0
+      },
+      "radius": 7.5,
+      "broadcast_range": "normal",
+      "vad_threshold": 0.025,
+      "barge_in_threshold": 0.045,
+      "pumpkin_hook_enabled": true
+    }
+  ]
+}

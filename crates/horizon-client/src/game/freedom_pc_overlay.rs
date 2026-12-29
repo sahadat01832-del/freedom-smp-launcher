@@ -294,6 +294,10 @@ pub(super) struct FreedomPcState {
     hud_perf_updated_at: Option<Instant>,
     feedback_cat: u8,
     feedback_comment: String,
+    voice_join_at: Option<Instant>,
+    voice_auth_received_this_session: bool,
+    voice_fallback_sent_this_session: bool,
+    voice_repair_cooldown_until: Option<Instant>,
 }
 
 impl Default for FreedomPcState {
@@ -392,6 +396,10 @@ impl Default for FreedomPcState {
             hud_perf_updated_at: None,
             feedback_cat: 0,
             feedback_comment: String::new(),
+            voice_join_at: None,
+            voice_auth_received_this_session: false,
+            voice_fallback_sent_this_session: false,
+            voice_repair_cooldown_until: None,
         }
     }
 }
@@ -442,6 +450,10 @@ impl FreedomPcState {
         self.active_addr = addr.to_owned();
         self.session.enter_server(addr, addr);
         self.map.switch_server(&self.home, &self.session.server_id);
+        self.voice_join_at = Some(Instant::now());
+        self.voice_auth_received_this_session = false;
+        self.voice_fallback_sent_this_session = false;
+        self.voice_repair_cooldown_until = None;
         if self.session.mode != SessionMode::FreedomSmp {
             self.voice.connect_external(
                 &self.cfg.voice_host,
@@ -451,6 +463,18 @@ impl FreedomPcState {
                 &self.cfg.mic_device,
             );
         } else {
+            // Try fast in-memory saved-token auth first (single-flight; never races with pair).
+            if self
+                .voice
+                .has_saved_token_for(&self.cfg.voice_host, self.cfg.voice_port, username)
+            {
+                let _ = self.voice.connect_saved_token(
+                    &self.cfg.voice_host,
+                    self.cfg.voice_port,
+                    username,
+                    &self.cfg.mic_device,
+                );
+            }
             self.spawn_native_refresh(username);
         }
         // Report live server activity & start playtime session telemetry (matches Android).
@@ -479,6 +503,10 @@ impl FreedomPcState {
     pub fn on_server_leave(&mut self) {
         freedom_bridge::push_playtime_leave();
         self.voice.disconnect();
+        self.voice_join_at = None;
+        self.voice_auth_received_this_session = false;
+        self.voice_fallback_sent_this_session = false;
+        self.voice_repair_cooldown_until = None;
         self.session.leave_server();
         self.active_addr.clear();
         self.native_catalog.clear();
@@ -777,19 +805,73 @@ impl Game<'_> {
 
         // Handle auto-pairing from `freedomsmp:voice_auth` plugin channel or chat.
         if let Some(auth) = freedom_bridge::take_voice_auth() {
+            self.freedom_pc.voice_auth_received_this_session = true;
             let user = if auth.username.is_empty() {
                 self.options.player_name()
             } else {
                 auth.username
             };
-            self.freedom_pc.voice.connect_freedom_paired(
-                &auth.host,
-                auth.port,
+            let host = if auth.host.trim().is_empty() {
+                self.freedom_pc.cfg.voice_host.clone()
+            } else {
+                auth.host
+            };
+            let port = if auth.port == 0 {
+                self.freedom_pc.cfg.voice_port
+            } else {
+                auth.port
+            };
+            if self.freedom_pc.voice.connect_freedom_paired(
+                &host,
+                port,
                 &auth.code,
                 &user,
                 &self.freedom_pc.cfg.mic_device,
-            );
-            self.freedom_pc.show_toast("Voice pairing connected!", EMERALD);
+            ) {
+                self.freedom_pc.show_toast("Pairing Freedom Voice...", SKY);
+            }
+        }
+
+        // Notify only when the relay actually confirms authentication (`PKT_AUTH_OK` / `PKT_EXT_OK`).
+        if self.freedom_pc.voice.take_just_connected() {
+            self.freedom_pc.show_toast("Freedom Voice connected!", EMERALD);
+        }
+
+        // Seamless re-pair after `AUTH REJECT (bad token)` or expired code (cooldown-guarded).
+        if self.freedom_pc.voice.take_needs_repair()
+            && self.freedom_pc.session.joined
+            && self.freedom_pc.session.mode == SessionMode::FreedomSmp
+            && !self.freedom_pc.voice.is_rate_limited()
+        {
+            let now = Instant::now();
+            let ready = self
+                .freedom_pc
+                .voice_repair_cooldown_until
+                .is_none_or(|t| now >= t);
+            if ready {
+                self.freedom_pc.voice_repair_cooldown_until = Some(now + Duration::from_secs(15));
+                self.freedom_pc.voice_auth_received_this_session = false;
+                self.freedom_pc.voice_fallback_sent_this_session = true;
+                freedom_bridge::queue_voice_command();
+                self.freedom_pc
+                    .show_toast("Voice token expired — re-pairing...", ACCENT);
+            }
+        }
+
+        // 2.5s auto-`/voice` fallback (matches Android FreedomFloatingMenu.java) so PC still
+        // auto-connects with zero typing if Play-phase `minecraft:brand` auto-pair is missed.
+        if self.freedom_pc.session.joined
+            && self.freedom_pc.session.mode == SessionMode::FreedomSmp
+            && !self.freedom_pc.voice.is_connected()
+            && !self.freedom_pc.voice_auth_received_this_session
+            && !self.freedom_pc.voice_fallback_sent_this_session
+            && self
+                .freedom_pc
+                .voice_join_at
+                .is_some_and(|joined| joined.elapsed() >= Duration::from_millis(2500))
+        {
+            self.freedom_pc.voice_fallback_sent_this_session = true;
+            freedom_bridge::queue_voice_command();
         }
 
         // Periodic position update for 3D voice & live map snapshot.

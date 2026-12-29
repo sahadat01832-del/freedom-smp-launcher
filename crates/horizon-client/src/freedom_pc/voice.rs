@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::net::UdpSocket;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,19 @@ pub const PKT_ROSTER: u8 = 0x41;
 pub const PKT_EXT_JOIN: u8 = 0x70;
 pub const PKT_EXT_OK: u8 = 0x71;
 pub const PKT_EXT_POS: u8 = 0x72;
+pub const PKT_ERROR: u8 = 0xFF;
+
+// Connection lifecycle states stored atomically in SharedState::conn_state.
+const STATE_IDLE: u8 = 0;
+const STATE_PAIRING: u8 = 1;
+const STATE_AUTHENTICATING: u8 = 2;
+const STATE_CONNECTED: u8 = 3;
+const STATE_NEEDS_REPAIR: u8 = 4;
+
+const PAIR_RETRY_INTERVAL: Duration = Duration::from_millis(1200);
+const AUTH_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
+const MAX_PAIR_RETRIES: u8 = 3;
+const MAX_AUTH_RETRIES: u8 = 4;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
@@ -184,8 +197,42 @@ impl Default for VoiceSnapshot {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SavedToken {
+    token: [u8; 32],
+    host: String,
+    port: u16,
+    user_lower: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActiveTarget {
+    External {
+        host: String,
+        port: u16,
+        room_id: String,
+        user_lower: String,
+    },
+    Pair {
+        host: String,
+        port: u16,
+        code: String,
+        user_lower: String,
+    },
+    Token {
+        host: String,
+        port: u16,
+        user_lower: String,
+    },
+}
+
 struct SharedState {
+    generation: AtomicU64,
+    conn_state: AtomicU8,
     connected: AtomicBool,
+    just_connected: AtomicBool,
+    needs_repair: AtomicBool,
+    rate_limited: AtomicBool,
     muted: AtomicBool,
     open_mic: AtomicBool,
     ptt_held: AtomicBool,
@@ -199,12 +246,18 @@ struct SharedState {
     roster: Mutex<Vec<RosterEntry>>,
     active_speaker: Mutex<String>,
     playback_stereo: Mutex<VecDeque<(f32, f32)>>,
+    saved_token: Mutex<Option<SavedToken>>,
 }
 
 impl SharedState {
     fn new() -> Self {
         Self {
+            generation: AtomicU64::new(0),
+            conn_state: AtomicU8::new(STATE_IDLE),
             connected: AtomicBool::new(false),
+            just_connected: AtomicBool::new(false),
+            needs_repair: AtomicBool::new(false),
+            rate_limited: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             open_mic: AtomicBool::new(false),
             ptt_held: AtomicBool::new(false),
@@ -218,12 +271,19 @@ impl SharedState {
             roster: Mutex::new(Vec::new()),
             active_speaker: Mutex::new(String::new()),
             playback_stereo: Mutex::new(VecDeque::with_capacity(4096)),
+            saved_token: Mutex::new(None),
         }
     }
 
     fn set_status(&self, msg: impl Into<String>) {
         if let Ok(mut g) = self.status.lock() {
             *g = msg.into();
+        }
+    }
+
+    fn clear_saved_token(&self) {
+        if let Ok(mut g) = self.saved_token.lock() {
+            *g = None;
         }
     }
 }
@@ -250,6 +310,7 @@ pub struct VoiceEngine {
     shared: Arc<SharedState>,
     /// Per-connection stop flag so an old RX thread can never leak into a new server room.
     stop_flag: Arc<AtomicBool>,
+    active_target: Option<ActiveTarget>,
     socket: Option<UdpSocket>,
     relay_addr: Option<std::net::SocketAddr>,
     room_id: String,
@@ -276,6 +337,7 @@ impl VoiceEngine {
         Self {
             shared: Arc::new(SharedState::new()),
             stop_flag: Arc::new(AtomicBool::new(true)),
+            active_target: None,
             socket: None,
             relay_addr: None,
             room_id: String::new(),
@@ -294,6 +356,146 @@ impl VoiceEngine {
             self.shared.muted.load(Ordering::Relaxed),
             self.shared.open_mic.load(Ordering::Relaxed),
         )
+    }
+
+    /// Lock-free check for whether a voice connection attempt is active or established.
+    pub fn is_connected(&self) -> bool {
+        self.shared.connected.load(Ordering::Acquire)
+    }
+
+    /// Consumes the one-shot edge flag set when `PKT_AUTH_OK` / `PKT_EXT_OK` completes.
+    pub fn take_just_connected(&self) -> bool {
+        self.shared.just_connected.swap(false, Ordering::AcqRel)
+    }
+
+    /// Consumes the one-shot flag raised when the relay rejects a stale token or expired code.
+    pub fn take_needs_repair(&self) -> bool {
+        self.shared.needs_repair.swap(false, Ordering::AcqRel)
+    }
+
+    /// True if the relay returned a pairing rate-limit error (do not auto-spam `/voice`).
+    pub fn is_rate_limited(&self) -> bool {
+        self.shared.rate_limited.load(Ordering::Acquire)
+    }
+
+    /// Checks whether we hold an in-memory session token matching this relay endpoint & player.
+    pub fn has_saved_token_for(&self, host: &str, port: u16, username: &str) -> bool {
+        let user_lower = username.trim().to_ascii_lowercase();
+        if user_lower.is_empty() {
+            return false;
+        }
+        let host_trim = host.trim();
+        self.shared
+            .saved_token
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|t| {
+                    t.host.eq_ignore_ascii_case(host_trim)
+                        && t.port == port
+                        && t.user_lower == user_lower
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Connects using an in-memory saved session token (`PKT_AUTH`).
+    /// Never interrupts an active pairing, auth, or live connection (single-flight guard).
+    pub fn connect_saved_token(
+        &mut self,
+        host: &str,
+        port: u16,
+        username: &str,
+        mic_device: &str,
+    ) -> bool {
+        let cur_state = self.shared.conn_state.load(Ordering::Acquire);
+        if matches!(cur_state, STATE_PAIRING | STATE_AUTHENTICATING | STATE_CONNECTED) {
+            return false;
+        }
+        let host_trim = host.trim();
+        let user_trim = username.trim();
+        let user_lower = user_trim.to_ascii_lowercase();
+        if host_trim.is_empty() || port == 0 || user_lower.is_empty() {
+            return false;
+        }
+        let token = self.shared.saved_token.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|t| {
+                    t.host.eq_ignore_ascii_case(host_trim)
+                        && t.port == port
+                        && t.user_lower == user_lower
+                })
+                .map(|t| t.token)
+        });
+        let Some(token) = token else {
+            return false;
+        };
+
+        self.disconnect();
+        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
+            self.shared.set_status("Voice relay unreachable");
+            return false;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+        let Ok(rx_sock) = sock.try_clone() else {
+            return false;
+        };
+        let Ok(tx_sock) = sock.try_clone() else {
+            return false;
+        };
+
+        let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop_flag = stop.clone();
+        self.active_target = Some(ActiveTarget::Token {
+            host: host_trim.to_owned(),
+            port,
+            user_lower,
+        });
+        self.room_id = "freedom_smp".to_owned();
+        self.socket = Some(sock);
+        self.relay_addr = Some(addr);
+        self.shared.connected.store(false, Ordering::Release);
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared
+            .conn_state
+            .store(STATE_AUTHENTICATING, Ordering::Release);
+        self.shared.set_status("Reconnecting Freedom Voice...");
+
+        let auth = encode_auth(&token, user_trim);
+        let _ = tx_sock.send_to(&auth, addr);
+
+        let shared = self.shared.clone();
+        let user = user_trim.to_owned();
+        let _ = thread::Builder::new()
+            .name("freedom-pc-voice-rx".into())
+            .spawn(move || {
+                recv_loop(
+                    rx_sock,
+                    addr,
+                    shared,
+                    stop,
+                    my_gen,
+                    RetryMode::Token { token, user },
+                );
+            });
+
+        #[cfg(feature = "desktop-voice")]
+        {
+            self._streams = start_audio_streams(
+                tx_sock,
+                addr,
+                self.shared.clone(),
+                self.stop_flag.clone(),
+                mic_device,
+            );
+        }
+        #[cfg(not(feature = "desktop-voice"))]
+        {
+            let _ = mic_device;
+        }
+        true
     }
 
     pub fn apply_settings(
@@ -360,12 +562,28 @@ impl VoiceEngine {
         username: &str,
         mic_device: &str,
     ) {
+        let host_trim = host.trim();
+        let room_trim = room_id.trim();
+        let user_lower = username.trim().to_ascii_lowercase();
+        let target = ActiveTarget::External {
+            host: host_trim.to_owned(),
+            port,
+            room_id: room_trim.to_owned(),
+            user_lower,
+        };
+        let cur_state = self.shared.conn_state.load(Ordering::Acquire);
+        if self.active_target.as_ref() == Some(&target)
+            && matches!(cur_state, STATE_PAIRING | STATE_AUTHENTICATING | STATE_CONNECTED)
+        {
+            return;
+        }
+
         self.disconnect();
-        if room_id.trim().is_empty() || room_id == "freedom_smp" {
+        if room_trim.is_empty() || room_trim == "freedom_smp" {
             self.shared.set_status("Waiting for server room");
             return;
         }
-        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host, port) else {
+        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
             self.shared.set_status("Voice relay unreachable");
             return;
         };
@@ -379,22 +597,27 @@ impl VoiceEngine {
             return;
         };
 
+        let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
-        self.room_id = room_id.to_owned();
+        self.active_target = Some(target);
+        self.room_id = room_trim.to_owned();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
         self.shared.connected.store(false, Ordering::Release);
-        self.shared.set_status(format!("Joining room {room_id}..."));
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared.conn_state.store(STATE_AUTHENTICATING, Ordering::Release);
+        self.shared.set_status(format!("Joining room {room_trim}..."));
 
-        let join_pkt = encode_ext_join(room_id, username, 0, 0.0, 64.0, 0.0);
+        let join_pkt = encode_ext_join(room_trim, username, 0, 0.0, 64.0, 0.0);
         let _ = tx_sock.send_to(&join_pkt, addr);
 
         let shared = self.shared.clone();
-        let room = room_id.to_owned();
+        let room = room_trim.to_owned();
         let user = username.to_owned();
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
-            recv_loop(rx_sock, addr, shared, stop, RetryMode::External { room, user });
+            recv_loop(rx_sock, addr, shared, stop, my_gen, RetryMode::External { room, user });
         });
 
         #[cfg(feature = "desktop-voice")]
@@ -408,6 +631,7 @@ impl VoiceEngine {
     }
 
     /// Connects to Freedom SMP native voice room using `freedomsmp:voice_auth` 4-digit code.
+    /// Returns `true` if a new pairing attempt was started, or `false` if skipped as duplicate/invalid.
     pub fn connect_freedom_paired(
         &mut self,
         host: &str,
@@ -415,41 +639,78 @@ impl VoiceEngine {
         code: &str,
         username: &str,
         mic_device: &str,
-    ) {
-        self.disconnect();
-        let code_bytes = code.trim().as_bytes();
-        if code_bytes.len() < 4 {
+    ) -> bool {
+        let host_trim = host.trim();
+        let code_trim = code.trim();
+        let user_trim = username.trim();
+        if code_trim.as_bytes().len() < 4 {
             self.shared.set_status("Waiting for /voice code");
-            return;
+            return false;
         }
-        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host, port) else {
+        let target = ActiveTarget::Pair {
+            host: host_trim.to_owned(),
+            port,
+            code: code_trim.to_owned(),
+            user_lower: user_trim.to_ascii_lowercase(),
+        };
+        // Single-flight dedup: ignore duplicate chat/channel triggers for the same active pair code
+        // so we never open a second UDP port or invalidate an in-flight token on the relay.
+        let cur_state = self.shared.conn_state.load(Ordering::Acquire);
+        if self.active_target.as_ref() == Some(&target)
+            && matches!(cur_state, STATE_PAIRING | STATE_AUTHENTICATING | STATE_CONNECTED)
+        {
+            return false;
+        }
+
+        // Fresh pairing supersedes any stale in-flight saved-token auth cleanly.
+        self.shared.clear_saved_token();
+        self.disconnect();
+        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
             self.shared.set_status("Voice relay unreachable");
-            return;
+            return false;
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let Ok(rx_sock) = sock.try_clone() else {
-            return;
+            return false;
         };
         let Ok(tx_sock) = sock.try_clone() else {
-            return;
+            return false;
         };
 
+        let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
+        self.active_target = Some(target);
         self.room_id = "freedom_smp".to_owned();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
         self.shared.connected.store(false, Ordering::Release);
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared.conn_state.store(STATE_PAIRING, Ordering::Release);
         self.shared.set_status("Pairing with Freedom Voice...");
 
-        let pair = encode_pair_req(code, username);
+        let pair = encode_pair_req(code_trim, user_trim);
         let _ = tx_sock.send_to(&pair, addr);
 
         let shared = self.shared.clone();
-        let code_owned = code.to_owned();
-        let user_owned = username.to_owned();
+        let host_owned = host_trim.to_owned();
+        let code_owned = code_trim.to_owned();
+        let user_owned = user_trim.to_owned();
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
-            recv_loop(rx_sock, addr, shared, stop, RetryMode::Pair { code: code_owned, user: user_owned });
+            recv_loop(
+                rx_sock,
+                addr,
+                shared,
+                stop,
+                my_gen,
+                RetryMode::Pair {
+                    host: host_owned,
+                    port,
+                    code: code_owned,
+                    user: user_owned,
+                },
+            );
         });
 
         #[cfg(feature = "desktop-voice")]
@@ -460,6 +721,7 @@ impl VoiceEngine {
         {
             let _ = mic_device;
         }
+        true
     }
 
     /// Sends periodic position updates (`PKT_EXT_POS`) and keepalive pings (`PKT_PING`).
@@ -493,6 +755,9 @@ impl VoiceEngine {
     }
 
     pub fn set_team(&self, mode: u8, team_name: &str) {
+        if self.stop_flag.load(Ordering::Acquire) || !self.shared.connected.load(Ordering::Acquire) {
+            return;
+        }
         let (Some(sock), Some(addr)) = (&self.socket, self.relay_addr) else {
             return;
         };
@@ -508,9 +773,15 @@ impl VoiceEngine {
     }
 
     pub fn disconnect(&mut self) {
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.stop_flag.store(true, Ordering::Release);
         self.stop_flag = Arc::new(AtomicBool::new(true));
+        self.active_target = None;
+        self.shared.conn_state.store(STATE_IDLE, Ordering::Release);
         self.shared.connected.store(false, Ordering::Release);
+        self.shared.just_connected.store(false, Ordering::Release);
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
         self.shared.speaking.store(false, Ordering::Release);
         self.shared.ptt_held.store(false, Ordering::Release);
         self.socket = None;
@@ -605,9 +876,91 @@ pub fn parse_roster(payload: &[u8]) -> Vec<RosterEntry> {
     out
 }
 
+pub fn encode_auth(token: &[u8; 32], username: &str) -> Vec<u8> {
+    let nb = username.trim().as_bytes();
+    let nlen = nb.len().min(32);
+    let mut out = Vec::with_capacity(38 + nlen);
+    out.extend_from_slice(&MAGIC);
+    out.push(PKT_AUTH);
+    out.extend_from_slice(token);
+    out.push(nlen as u8);
+    out.extend_from_slice(&nb[..nlen]);
+    out
+}
+
+pub fn parse_pair_ok(payload: &[u8]) -> Option<([u8; 32], bool, String)> {
+    if payload.len() < 34 {
+        return None;
+    }
+    let mut token = [0u8; 32];
+    token.copy_from_slice(&payload[..32]);
+    let is_admin = payload[32] != 0;
+    let nlen = (payload[33] as usize).min(32);
+    if payload.len() < 34 + nlen {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&payload[34..34 + nlen])
+        .trim()
+        .to_owned();
+    Some((token, is_admin, name))
+}
+
+pub fn parse_error_packet(payload: &[u8]) -> Option<(u8, String)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let code = payload[0];
+    let mlen = payload[1] as usize;
+    let end = (2 + mlen).min(payload.len());
+    let msg = String::from_utf8_lossy(&payload[2..end]).trim().to_owned();
+    Some((code, msg))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayErrorKind {
+    BadToken,
+    BadPairCode,
+    RateLimited,
+    Other,
+}
+
+pub fn classify_relay_error(msg: &str) -> RelayErrorKind {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("bad token")
+        || (lower.contains("saved voice") && lower.contains("invalid"))
+        || (lower.contains("token") && (lower.contains("invalid") || lower.contains("expired")))
+    {
+        RelayErrorKind::BadToken
+    } else if lower.contains("too many wrong codes") || lower.contains("rate limit") {
+        RelayErrorKind::RateLimited
+    } else if lower.contains("code")
+        && (lower.contains("expired")
+            || lower.contains("wrong")
+            || lower.contains("invalid")
+            || lower.contains("no /voice")
+            || lower.contains("matched two"))
+    {
+        RelayErrorKind::BadPairCode
+    } else {
+        RelayErrorKind::Other
+    }
+}
+
 enum RetryMode {
-    External { room: String, user: String },
-    Pair { code: String, user: String },
+    External {
+        room: String,
+        user: String,
+    },
+    Pair {
+        host: String,
+        port: u16,
+        code: String,
+        user: String,
+    },
+    Token {
+        token: [u8; 32],
+        user: String,
+    },
 }
 
 fn recv_loop(
@@ -615,45 +968,141 @@ fn recv_loop(
     addr: std::net::SocketAddr,
     shared: Arc<SharedState>,
     stop: Arc<AtomicBool>,
+    my_gen: u64,
     retry_mode: RetryMode,
 ) {
     let mut buf = [0u8; 1500];
     let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
     let mut last_retry = Instant::now();
     let mut pair_retries = 0u8;
-    while !stop.load(Ordering::Acquire) {
+    let mut auth_retries = 0u8;
+    let mut pending_auth: Option<([u8; 32], String)> = match &retry_mode {
+        RetryMode::Token { token, user, .. } => Some((*token, user.clone())),
+        _ => None,
+    };
+
+    while !stop.load(Ordering::Acquire) && shared.generation.load(Ordering::Acquire) == my_gen {
         match sock.recv_from(&mut buf) {
             Ok((n, src)) => {
                 // Only accept packets from the relay we connected to (blocks spoofed replies).
                 if src != addr || n < 5 || buf[0..4] != MAGIC {
                     continue;
                 }
+                if stop.load(Ordering::Acquire) || shared.generation.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
                 let ptype = buf[4];
                 let rest = &buf[5..n];
                 match ptype {
-                    PKT_PAIR_OK if rest.len() >= 34 => {
-                        let token = &rest[..32];
-                        let nlen = rest[33] as usize;
-                        let name = rest.get(34..34 + nlen).unwrap_or(&[]);
-                        let mut auth = Vec::with_capacity(38 + name.len());
-                        auth.extend_from_slice(&MAGIC);
-                        auth.push(PKT_AUTH);
-                        auth.extend_from_slice(token);
-                        auth.push(name.len().min(32) as u8);
-                        auth.extend_from_slice(&name[..name.len().min(32)]);
-                        let _ = sock.send_to(&auth, addr);
+                    PKT_PAIR_OK => {
+                        let Some((token, _is_admin, parsed_name)) = parse_pair_ok(rest) else {
+                            continue;
+                        };
+                        // Ignore duplicate PKT_PAIR_OK once already connected.
+                        if shared.conn_state.load(Ordering::Acquire) == STATE_CONNECTED {
+                            continue;
+                        }
+                        let (host, port, fallback_user) = match &retry_mode {
+                            RetryMode::Pair { host, port, user, .. } => {
+                                (host.as_str(), *port, user.as_str())
+                            }
+                            _ => continue,
+                        };
+                        let name = if parsed_name.is_empty() {
+                            fallback_user.to_owned()
+                        } else {
+                            parsed_name
+                        };
+                        if name.is_empty() {
+                            continue;
+                        }
+                        // Persist token in memory only if this connection generation is still active.
+                        if shared.generation.load(Ordering::Acquire) == my_gen {
+                            if let Ok(mut g) = shared.saved_token.lock() {
+                                *g = Some(SavedToken {
+                                    token,
+                                    host: host.to_owned(),
+                                    port,
+                                    user_lower: name.to_ascii_lowercase(),
+                                });
+                            }
+                            shared
+                                .conn_state
+                                .store(STATE_AUTHENTICATING, Ordering::Release);
+                        }
+                        let is_first_pair_ok = pending_auth.is_none();
+                        pending_auth = Some((token, name.clone()));
+                        if is_first_pair_ok {
+                            last_retry = Instant::now();
+                            auth_retries = 0;
+                            let auth = encode_auth(&token, &name);
+                            let _ = sock.send_to(&auth, addr);
+                        }
                     }
                     PKT_AUTH_OK => {
-                        shared.connected.store(true, Ordering::Release);
+                        let was_connected = shared.connected.swap(true, Ordering::AcqRel);
+                        shared.conn_state.store(STATE_CONNECTED, Ordering::Release);
+                        shared.needs_repair.store(false, Ordering::Release);
+                        shared.rate_limited.store(false, Ordering::Release);
+                        if !was_connected {
+                            shared.just_connected.store(true, Ordering::Release);
+                        }
                         shared.set_status("Freedom Voice Connected");
                     }
                     PKT_EXT_OK => {
-                        shared.connected.store(true, Ordering::Release);
+                        let was_connected = shared.connected.swap(true, Ordering::AcqRel);
+                        shared.conn_state.store(STATE_CONNECTED, Ordering::Release);
+                        shared.needs_repair.store(false, Ordering::Release);
+                        shared.rate_limited.store(false, Ordering::Release);
+                        if !was_connected {
+                            shared.just_connected.store(true, Ordering::Release);
+                        }
                         let room_label = match &retry_mode {
                             RetryMode::External { room, .. } => room.as_str(),
-                            RetryMode::Pair { .. } => "freedom_smp",
+                            _ => "freedom_smp",
                         };
                         shared.set_status(format!("Isolated Voice ({room_label})"));
+                    }
+                    PKT_ERROR => {
+                        let Some((_code, msg)) = parse_error_packet(rest) else {
+                            continue;
+                        };
+                        let shown = if msg.is_empty() {
+                            "Voice relay error".to_owned()
+                        } else {
+                            msg.chars().take(120).collect()
+                        };
+                        match classify_relay_error(&msg) {
+                            RelayErrorKind::BadToken => {
+                                shared.clear_saved_token();
+                                shared.connected.store(false, Ordering::Release);
+                                shared
+                                    .conn_state
+                                    .store(STATE_NEEDS_REPAIR, Ordering::Release);
+                                shared.needs_repair.store(true, Ordering::Release);
+                                shared.set_status("Voice token invalid — re-pairing...");
+                                break;
+                            }
+                            RelayErrorKind::BadPairCode => {
+                                shared.connected.store(false, Ordering::Release);
+                                shared
+                                    .conn_state
+                                    .store(STATE_NEEDS_REPAIR, Ordering::Release);
+                                shared.needs_repair.store(true, Ordering::Release);
+                                shared.set_status(shown);
+                                break;
+                            }
+                            RelayErrorKind::RateLimited => {
+                                shared.connected.store(false, Ordering::Release);
+                                shared.conn_state.store(STATE_IDLE, Ordering::Release);
+                                shared.rate_limited.store(true, Ordering::Release);
+                                shared.set_status(shown);
+                                break;
+                            }
+                            RelayErrorKind::Other => {
+                                shared.set_status(shown);
+                            }
+                        }
                     }
                     PKT_ROSTER => {
                         let list = parse_roster(rest);
@@ -709,24 +1158,39 @@ fn recv_loop(
                 if is_reset {
                     thread::sleep(Duration::from_millis(80));
                 }
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire)
+                    || shared.generation.load(Ordering::Acquire) != my_gen
+                {
                     break;
                 }
-                if !shared.connected.load(Ordering::Relaxed)
-                    && last_retry.elapsed() >= Duration::from_millis(900)
-                {
-                    last_retry = Instant::now();
-                    match &retry_mode {
-                        RetryMode::External { room, user } => {
-                            let retry = encode_ext_join(room, user, 0, 0.0, 64.0, 0.0);
-                            let _ = sock.send_to(&retry, addr);
+                if !shared.connected.load(Ordering::Acquire) {
+                    if let Some((token, name)) = &pending_auth {
+                        // Once PKT_PAIR_OK is received (or in token mode), retry only idempotent
+                        // PKT_AUTH — never re-send PKT_PAIR_REQ, which would invalidate the token.
+                        if auth_retries < MAX_AUTH_RETRIES
+                            && last_retry.elapsed() >= AUTH_RETRY_INTERVAL
+                        {
+                            last_retry = Instant::now();
+                            auth_retries += 1;
+                            let auth = encode_auth(token, name);
+                            let _ = sock.send_to(&auth, addr);
                         }
-                        RetryMode::Pair { code, user } if pair_retries < 8 => {
-                            pair_retries += 1;
-                            let retry = encode_pair_req(code, user);
-                            let _ = sock.send_to(&retry, addr);
+                    } else if last_retry.elapsed() >= PAIR_RETRY_INTERVAL {
+                        last_retry = Instant::now();
+                        match &retry_mode {
+                            RetryMode::External { room, user } => {
+                                let retry = encode_ext_join(room, user, 0, 0.0, 64.0, 0.0);
+                                let _ = sock.send_to(&retry, addr);
+                            }
+                            RetryMode::Pair { code, user, .. }
+                                if pair_retries < MAX_PAIR_RETRIES =>
+                            {
+                                pair_retries += 1;
+                                let retry = encode_pair_req(code, user);
+                                let _ = sock.send_to(&retry, addr);
+                            }
+                            _ => {}
                         }
-                        RetryMode::Pair { .. } => {}
                     }
                 }
             }
@@ -1069,5 +1533,74 @@ mod tests {
         let pkt = encode_ext_join("ext_abc123", "Steve", 0, 1.0, 64.0, -2.0);
         assert_eq!(&pkt[0..4], &MAGIC);
         assert_eq!(pkt[4], PKT_EXT_JOIN);
+    }
+
+    #[test]
+    fn pair_ok_auth_and_error_helpers() {
+        let mut raw_pair_ok = Vec::new();
+        raw_pair_ok.extend_from_slice(&[7u8; 32]);
+        raw_pair_ok.push(1);
+        raw_pair_ok.push(9);
+        raw_pair_ok.extend_from_slice(b"DON_GAMER");
+        let (tok, is_admin, name) = parse_pair_ok(&raw_pair_ok).expect("valid pair_ok");
+        assert_eq!(tok, [7u8; 32]);
+        assert!(is_admin);
+        assert_eq!(name, "DON_GAMER");
+        assert!(parse_pair_ok(&raw_pair_ok[..36]).is_none());
+
+        let auth = encode_auth(&tok, &name);
+        assert_eq!(&auth[0..4], &MAGIC);
+        assert_eq!(auth[4], PKT_AUTH);
+        assert_eq!(&auth[5..37], &[7u8; 32]);
+        assert_eq!(auth[37], 9);
+        assert_eq!(&auth[38..], b"DON_GAMER");
+
+        let msg = b"Saved voice link is invalid. Run /voice in Minecraft and pair again.";
+        let mut err_pkt = vec![1, msg.len() as u8];
+        err_pkt.extend_from_slice(msg);
+        let (code, text) = parse_error_packet(&err_pkt).expect("valid error");
+        assert_eq!(code, 1);
+        assert_eq!(classify_relay_error(&text), RelayErrorKind::BadToken);
+        assert_eq!(
+            classify_relay_error("[AUTH] REJECT bad token"),
+            RelayErrorKind::BadToken
+        );
+        assert_eq!(
+            classify_relay_error("Your /voice code expired. Run /voice in Minecraft again."),
+            RelayErrorKind::BadPairCode
+        );
+        assert_eq!(
+            classify_relay_error("Too many wrong codes. Wait 60s and try again."),
+            RelayErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_relay_error("Team is invite-only."),
+            RelayErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn saved_token_guard_and_needs_repair_flags() {
+        let mut eng = VoiceEngine::new();
+        assert!(!eng.has_saved_token_for("127.0.0.1", 24454, "DON_GAMER"));
+        {
+            let mut g = eng.shared.saved_token.lock().unwrap();
+            *g = Some(SavedToken {
+                token: [3u8; 32],
+                host: "127.0.0.1".to_owned(),
+                port: 24454,
+                user_lower: "don_gamer".to_owned(),
+            });
+        }
+        assert!(eng.has_saved_token_for("127.0.0.1", 24454, "DON_GAMER"));
+        assert!(!eng.has_saved_token_for("127.0.0.1", 24454, "OTHER"));
+
+        // Active pairing blocks saved-token connect so it cannot race on another UDP port.
+        eng.shared.conn_state.store(STATE_PAIRING, Ordering::Release);
+        assert!(!eng.connect_saved_token("127.0.0.1", 24454, "DON_GAMER", ""));
+
+        eng.shared.needs_repair.store(true, Ordering::Release);
+        assert!(eng.take_needs_repair());
+        assert!(!eng.take_needs_repair());
     }
 }

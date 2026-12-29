@@ -11,6 +11,10 @@
 //! - Hybrid Team Routing (Off / Team Only / Team + Nearby)
 //! - Admin moderation: Global Mute, Unmute, Mute All, Server-Wide Broadcast (Megaphone)
 
+mod npc_ai;
+mod npc_audio;
+mod npc_config;
+mod npc_gemini;
 mod shop;
 
 use std::collections::{HashMap, HashSet};
@@ -807,11 +811,40 @@ fn main() {
     socket
         .set_read_timeout(Some(Duration::from_millis(400)))
         .ok();
+    let npc_config_path = npc_config::resolve_config_path();
+    let npc_ai = match socket.try_clone() {
+        Ok(npc_sock) => {
+            let _ = npc_sock.set_read_timeout(None);
+            npc_ai::NpcAiHandle::spawn(npc_config_path.clone(), npc_sock)
+        }
+        Err(e) => {
+            eprintln!("[NPC_AI] WARN could not clone UDP socket, AI NPC disabled: {e}");
+            npc_ai::NpcAiHandle::disabled()
+        }
+    };
 
     eprintln!(
-        "[PumpkinVoiceRelay v1.5.5] Listening on udp://{} | admins={:?} | kv={} | tokens={} | shop={}",
-        bind_addr, admins, kv_path, issued_tokens.len(), shop_dir
+        "[PumpkinVoiceRelay v1.5.5] Listening on udp://{} | admins={:?} | kv={} | tokens={} | shop={} | npc_cfg={}",
+        bind_addr,
+        admins,
+        kv_path,
+        issued_tokens.len(),
+        shop_dir,
+        npc_config_path.display()
     );
+
+    let sync_npc_listeners = |clients: &HashMap<String, Client>| {
+        let snap = clients
+            .values()
+            .map(|c| npc_ai::ListenerSnapshot {
+                room: c.room.clone(),
+                addr: c.addr,
+                pos: c.pos,
+                has_pos: c.has_pos,
+            })
+            .collect();
+        npc_ai.update_listeners(snap);
+    };
 
     let mut clients: HashMap<String, Client> = HashMap::new();
     let mut addr_to_name: HashMap<SocketAddr, String> = HashMap::new();
@@ -948,6 +981,7 @@ fn main() {
                             send_auth_state(&socket, c, &key, mute_all, &server_muted, &mut send_buf);
                         }
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
+                        sync_npc_listeners(&clients);
                     }
                     PKT_AUTH => {
                         if payload.len() < 33 {
@@ -1007,6 +1041,7 @@ fn main() {
                         addr_to_name.insert(src, key.clone());
                         send_auth_state(&socket, entry, &key, mute_all, &server_muted, &mut send_buf);
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
+                        sync_npc_listeners(&clients);
                     }
                     PKT_TEAM_SET => {
                         let Some(key) = addr_to_name.get(&src).cloned() else { continue };
@@ -1306,13 +1341,18 @@ fn main() {
                             encode_audio_down(&mut send_buf, seq, gain, pan, dist, out_flags, &s_name, adpcm);
                             let _ = socket.send_to(&send_buf, listener.addr);
                         }
+                        if s_has_pos && s_room == DEFAULT_ROOM && !adpcm.is_empty() {
+                            npc_ai.try_feed_audio(&s_name, &s_room, s_pos, adpcm);
+                        }
                     }
                     PKT_POS => {
                         // Position feed from the local Minecraft server only.
                         if !src.ip().is_loopback() {
                             continue;
                         }
-                        apply_pos_payload(&mut clients, payload);
+                        if apply_pos_payload(&mut clients, payload) > 0 {
+                            sync_npc_listeners(&clients);
+                        }
                     }
                     PKT_SHOP_SYNC_REQ => {
                         // Shop packets are request-driven only and require an
@@ -1568,6 +1608,7 @@ fn main() {
                     }
                     if removed {
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
+                        sync_npc_listeners(&clients);
                     }
                     let now_inst = Instant::now();
                     pair_fails.retain(|_, (_, since)| now_inst.duration_since(*since) < PAIR_FAIL_WINDOW);
