@@ -3218,6 +3218,9 @@ impl Game<'_> {
                     horizon_client::lan::playerdata::uuid_ints(p.uuid),
                 );
                 self.spawn_entity(p.id, &kind, p.position, rotation);
+                if let Some(mob) = self.mobs.iter_mut().find(|m| m.id == p.id as u32) {
+                    mob.entity_uuid = Some(p.uuid);
+                }
                 // Entity.recreateFromPacket: setDeltaMovement(packet.getMovement()).
                 self.remote_motion(p.id, p.velocity);
                 if !self.spawn_remote_object(p.id, &kind, p.position, rotation[0], p.data) {

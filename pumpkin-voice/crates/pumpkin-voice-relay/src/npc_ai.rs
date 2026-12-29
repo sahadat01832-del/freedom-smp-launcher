@@ -282,12 +282,18 @@ fn build_swing_hand_hook_payload(tag: &str) -> Value {
     })
 }
 
-fn send_pumpkin_hook(hook_sock: Option<&UdpSocket>, addr: Option<SocketAddr>, payload: &Value) {
+fn send_pumpkin_hook(
+    hook_sock: Option<&tokio::net::UdpSocket>,
+    addr: Option<SocketAddr>,
+    payload: &Value,
+) {
     let (Some(sock), Some(dst)) = (hook_sock, addr) else {
         return;
     };
     if let Ok(bytes) = serde_json::to_vec(payload) {
-        let _ = sock.send_to(&bytes, dst);
+        if let Err(e) = sock.try_send_to(&bytes, dst) {
+            eprintln!("[NPC_AI] WARN udp send_to {dst} failed: {e}");
+        }
     }
 }
 
@@ -308,7 +314,7 @@ fn live_slots(cfg: &NpcAiConfig) -> Vec<(ProviderConfig, String)> {
         if provider.effective_vendor() != "gemini" {
             continue;
         }
-        for key in provider.resolve_keys() {
+        for key in cfg.resolve_provider_keys(&provider) {
             out.push((provider.clone(), key));
         }
     }
@@ -424,15 +430,15 @@ fn build_status_json(
             "mode": p.effective_mode(),
             "vendor": p.effective_vendor(),
             "model": p.effective_model(),
-            "key_source": p.key_source_label(),
-            "keys": p.resolve_keys().len(),
+            "key_source": cfg.provider_key_source_label(p),
+            "keys": cfg.resolve_provider_keys(p).len(),
             "enabled": p.enabled
         })).collect::<Vec<_>>()
     })
 }
 
 fn push_reply_payloads(
-    hook_sock: Option<&UdpSocket>,
+    hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     agent: &NpcEntry,
     reply: &BrainReply,
@@ -508,7 +514,7 @@ fn push_reply_payloads(
 }
 
 fn execute_live_action(
-    hook_sock: Option<&UdpSocket>,
+    hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     agent: &NpcEntry,
     args: &Value,
@@ -559,19 +565,46 @@ async fn process_event(
     ev: &Value,
     cfg: &NpcAiConfig,
     runtimes: &mut HashMap<String, NpcRuntime>,
-    hook_sock: Option<&UdpSocket>,
+    hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     reaction_tx: &mpsc::Sender<ReactionMsg>,
     cache_path: &Path,
 ) -> (String, bool) {
+    // Log server ACK replies when ok==false so hook failures are never silent.
+    if let Some(cmd) = ev.get("cmd").and_then(Value::as_str) {
+        if ev.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = ev.get("error").and_then(Value::as_str).unwrap_or("unknown");
+            return (format!("hook ACK cmd={cmd} failed: {err}"), false);
+        }
+        return (String::new(), false);
+    }
     let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    if ev_type.is_empty() {
+        return (String::new(), false);
+    }
+    let ev_tag = ev.get("tag").and_then(Value::as_str).unwrap_or("");
+    let ev_name = ev.get("name").and_then(Value::as_str).unwrap_or("");
     let agent = match find_agent_by_event(cfg, ev) {
         Some(a) if a.enabled => a.clone(),
-        _ => return (String::new(), false),
+        Some(a) => {
+            return (
+                format!("event {ev_type} ignored: agent '{}' disabled", a.id),
+                false,
+            );
+        }
+        None => {
+            return (
+                format!("event {ev_type} ignored: no matching agent (tag={ev_tag:?} name={ev_name:?})"),
+                false,
+            );
+        }
     };
     let npc_id = agent.id.clone();
     let Some(rt) = runtimes.get_mut(&npc_id) else {
-        return (String::new(), false);
+        return (
+            format!("event {ev_type} ignored: runtime '{npc_id}' not active (enabled={})", cfg.is_effectively_enabled()),
+            false,
+        );
     };
     match ev_type {
         "ON_DEATH" => {
@@ -594,7 +627,7 @@ async fn process_event(
                     "movable": agent.free_will_actions
                 }),
             );
-            (format!("[{npc_id}] respawn requested after death"), false)
+            (format!("[{npc_id}] event ON_DEATH -> respawn requested"), false)
         }
         "ON_HURT" => {
             rt.last_activity = Instant::now();
@@ -613,11 +646,17 @@ async fn process_event(
             if rt.session_ready {
                 if let Some(tx) = &rt.cmd_tx {
                     let _ = tx.try_send(SessionCmd::TextTurn(desc));
-                    return (format!("[{npc_id}] live hurt reaction sent"), false);
+                    return (
+                        format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) -> live turn sent"),
+                        false,
+                    );
                 }
             }
             if cfg.text_providers().is_empty() {
-                return (String::new(), false);
+                return (
+                    format!("[{npc_id}] event ON_HURT by {attacker} dropped: no text_only provider configured"),
+                    false,
+                );
             }
             let tx = reaction_tx.clone();
             let cfg_c = cfg.clone();
@@ -628,7 +667,10 @@ async fn process_event(
                 let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache).await;
                 let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
             });
-            (String::new(), true)
+            (
+                format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) -> text brain dispatched"),
+                true,
+            )
         }
         "ON_CHAT" => {
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
@@ -644,7 +686,10 @@ async fn process_event(
             let dz = pz - f64::from(agent.position.z);
             let radius = f64::from(agent.effective_radius());
             if dx * dx + dy * dy + dz * dz > radius * radius * 4.0 {
-                return (String::new(), false);
+                return (
+                    format!("[{npc_id}] event ON_CHAT from {player} ignored (out of range)"),
+                    false,
+                );
             }
             let lc = message.to_ascii_lowercase();
             let addressed = lc.contains(&agent.name.to_ascii_lowercase())
@@ -672,16 +717,25 @@ async fn process_event(
                     let res = plan_blueprint(&cfg_c, &agent_c, &msg_c).await;
                     let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
                 });
-                return (String::new(), true);
+                return (
+                    format!("[{npc_id}] event ON_CHAT from {player} -> blueprint planner dispatched"),
+                    true,
+                );
             }
             if live_ready {
                 if let Some(tx_cmd) = &rt.cmd_tx {
                     let _ = tx_cmd.try_send(SessionCmd::TextTurn(desc));
-                    return (String::new(), false);
+                    return (
+                        format!("[{npc_id}] event ON_CHAT from {player} -> live turn sent"),
+                        false,
+                    );
                 }
             }
             if cfg.text_providers().is_empty() {
-                return (String::new(), false);
+                return (
+                    format!("[{npc_id}] event ON_CHAT from {player} dropped: no text_only provider configured"),
+                    false,
+                );
             }
             let tx = reaction_tx.clone();
             let cfg_c = cfg.clone();
@@ -693,9 +747,12 @@ async fn process_event(
                 let res = brain_reply(&cfg_c, &agent_c, &desc, search_q.as_deref(), &cache).await;
                 let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
             });
-            (String::new(), true)
+            (
+                format!("[{npc_id}] event ON_CHAT from {player} -> text brain dispatched"),
+                true,
+            )
         }
-        _ => (String::new(), false),
+        other => (format!("[{npc_id}] event {other} ignored (unknown type)"), false),
     }
 }
 
@@ -707,8 +764,21 @@ async fn run_npc_manager(
     listeners: Arc<RwLock<Vec<ListenerSnapshot>>>,
     mut inbound_rx: mpsc::Receiver<InboundAudio>,
 ) {
-    let hook_sock = UdpSocket::bind("127.0.0.1:0").ok();
-    let event_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.ok();
+    // CRITICAL: use ONE shared loopback UDP socket for BOTH subscribe/commands
+    // and receiving ON_HURT/ON_DEATH/ON_CHAT events from pumpkin-server.
+    let event_sock = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+        Ok(s) => {
+            if let Ok(local) = s.local_addr() {
+                eprintln!("[NPC_AI] bound shared hook/event udp://{local}");
+            }
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("[NPC_AI] ERROR failed to bind shared hook/event UDP socket: {e}");
+            None
+        }
+    };
+    let hook_sock = event_sock.as_ref();
     let status_path = sibling_path(&config_path, "ai_status.json");
     let cache_path = sibling_path(&config_path, "ai_wiki_cache.json");
     let mut watcher = ConfigWatcher::new(config_path.clone());
@@ -749,6 +819,13 @@ async fn run_npc_manager(
                 cfg.pumpkin_hook_addr
             );
             write_status(&cfg, &runtimes, &last_error, &mut last_status_text);
+            if let Some(addr) = parse_hook_addr(&cfg.pumpkin_hook_addr) {
+                if !runtimes.is_empty() {
+                    send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false}));
+                    subscribed = true;
+                    eprintln!("[NPC_AI] subscribed to hook {addr} (agents={})", runtimes.len());
+                }
+            }
         }
         Ok(None) => {}
         Err(e) => {
@@ -779,6 +856,16 @@ async fn run_npc_manager(
                             cfg.api_key_source_label(),
                             cfg.provider_summary()
                         );
+                        if let Some(addr) = parse_hook_addr(&cfg.pumpkin_hook_addr) {
+                            if !runtimes.is_empty() {
+                                send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false}));
+                                subscribed = true;
+                                eprintln!("[NPC_AI] subscribed to hook {addr} (agents={})", runtimes.len());
+                            } else if subscribed {
+                                send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "unsubscribe", "ack": false}));
+                                subscribed = false;
+                            }
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -804,10 +891,10 @@ async fn run_npc_manager(
                 // Keep the server-side motor subscribed for body events.
                 if let Some(addr) = parse_hook_addr(&watcher.current().pumpkin_hook_addr) {
                     if !runtimes.is_empty() {
-                        send_pumpkin_hook(hook_sock.as_ref(), Some(addr), &json!({"cmd": "subscribe", "ack": false}));
+                        send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false}));
                         subscribed = true;
                     } else if subscribed {
-                        send_pumpkin_hook(hook_sock.as_ref(), Some(addr), &json!({"cmd": "unsubscribe", "ack": false}));
+                        send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "unsubscribe", "ack": false}));
                         subscribed = false;
                     }
                 }
@@ -854,7 +941,7 @@ async fn run_npc_manager(
                             &inbound.speaker_name,
                             inbound.speaker_pos,
                         );
-                        send_pumpkin_hook(hook_sock.as_ref(), hook_addr, &payload);
+                        send_pumpkin_hook(hook_sock, hook_addr, &payload);
                     }
                 }
 
@@ -939,7 +1026,7 @@ async fn run_npc_manager(
                     SessionEvent::Action { call_id, name, args } => {
                         let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
                         if name == "npc_action" {
-                            execute_live_action(hook_sock.as_ref(), hook_addr, &rt.cfg, &args);
+                            execute_live_action(hook_sock, hook_addr, &rt.cfg, &args);
                         }
                         if let Some(tx) = &rt.cmd_tx {
                             let resp = json!({
@@ -977,7 +1064,7 @@ async fn run_npc_manager(
                         last_error.clear();
                         if let Some(agent) = &agent {
                             let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
-                            push_reply_payloads(hook_sock.as_ref(), hook_addr, agent, &reply);
+                            push_reply_payloads(hook_sock, hook_addr, agent, &reply);
                             if let Some(rt) = runtimes.get_mut(&msg.npc_id) {
                                 if rt.active_provider.is_none() {
                                     rt.active_provider = Some(provider);
@@ -1004,7 +1091,7 @@ async fn run_npc_manager(
                         let cur = watcher.current().clone();
                         let hook_addr = parse_hook_addr(&cur.pumpkin_hook_addr);
                         let (err, _spawned) = process_event(
-                            &ev, &cur, &mut runtimes, hook_sock.as_ref(), hook_addr, &reaction_tx, &cache_path
+                            &ev, &cur, &mut runtimes, hook_sock, hook_addr, &reaction_tx, &cache_path
                         ).await;
                         if !err.is_empty() {
                             eprintln!("[NPC_AI] {err}");
@@ -1035,7 +1122,7 @@ async fn run_npc_manager(
                         if allow {
                             rt.last_anim_hook = Some(Instant::now());
                             let payload = build_swing_hand_hook_payload(rt.cfg.effective_tag());
-                            send_pumpkin_hook(hook_sock.as_ref(), hook_addr, &payload);
+                            send_pumpkin_hook(hook_sock, hook_addr, &payload);
                         }
                     }
                 }

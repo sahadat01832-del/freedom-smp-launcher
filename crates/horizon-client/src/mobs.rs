@@ -1188,6 +1188,9 @@ pub struct Mob {
     /// A mannequin's `DATA_PROFILE` (ResolvableProfile): the profile's
     /// `textures` property resolves to `skin` like a player's.
     pub profile: Option<horizon_protocol::entity_data::Profile>,
+    /// The server entity UUID (`AddEntityPacket.uuid`), used by Auto-LOD 3D
+    /// `.glb` NPC lookups (`models_npcs.json`) when `profile.uuid` is absent.
+    pub entity_uuid: Option<u128>,
 }
 /// A mannequin's `description` and `hide_description` (`Mannequin.updateDescription`):
 /// the default `entity.minecraft.mannequin.label`, none at all, or a component.
@@ -2460,6 +2463,7 @@ impl Mob {
             slim: false,
             cape: None,
             profile: None,
+            entity_uuid: None,
             attrs: Attrs {
                 speed: kind.speed,
                 attack_damage: kind.attack_damage,

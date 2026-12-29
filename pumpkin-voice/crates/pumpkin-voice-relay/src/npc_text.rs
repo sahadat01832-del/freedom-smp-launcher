@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::npc_config::{
-    NpcAiConfig, NpcEntry, ProviderConfig, now_epoch, sanitize_secret, write_secret_atomic,
+    DEFAULT_GEMINI_TEXT_MODEL, NpcAiConfig, NpcEntry, ProviderConfig, now_epoch, sanitize_secret,
+    write_secret_atomic,
 };
 use crate::npc_http::{request, url_encode};
 
@@ -78,23 +79,14 @@ fn redact_all(text: &str, keys: &[String]) -> String {
     out
 }
 
-async fn gemini_generate(
-    provider: &ProviderConfig,
+async fn gemini_generate_with_model(
+    base: &str,
+    model: &str,
     key: &str,
     system: &str,
     user: &str,
     use_web: bool,
-) -> Result<String, String> {
-    let base = if provider.base_url.trim().is_empty() {
-        "https://generativelanguage.googleapis.com/v1beta".to_string()
-    } else {
-        provider
-            .base_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string()
-    };
-    let model = provider.effective_model();
+) -> Result<String, (u16, String)> {
     let url = format!("{base}/models/{model}:generateContent");
     let mut body = json!({
         "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -112,13 +104,17 @@ async fn gemini_generate(
         &[("x-goog-api-key", key)],
         Some(&body.to_string()),
     )
-    .await?;
+    .await
+    .map_err(|e| (0u16, e))?;
     if status != 200 {
-        return Err(format!("HTTP {status}: {}", redact_all(&resp, &[key.to_string()])));
+        return Err((
+            status,
+            format!("HTTP {status}: {}", redact_all(&resp, &[key.to_string()])),
+        ));
     }
-    let val: Value = serde_json::from_str(&resp).map_err(|e| format!("json: {e}"))?;
+    let val: Value = serde_json::from_str(&resp).map_err(|e| (status, format!("json: {e}")))?;
     if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(Value::as_str) {
-        return Err(err.to_string());
+        return Err((status, redact_all(err, &[key.to_string()])));
     }
     let mut parts_text = String::new();
     if let Some(parts) = val
@@ -136,9 +132,57 @@ async fn gemini_generate(
     }
     let out = parts_text.trim().to_string();
     if out.is_empty() {
-        return Err("empty Gemini response".to_string());
+        return Err((status, "empty Gemini response".to_string()));
     }
     Ok(out)
+}
+
+async fn gemini_generate(
+    provider: &ProviderConfig,
+    key: &str,
+    system: &str,
+    user: &str,
+    use_web: bool,
+) -> Result<String, String> {
+    let base = if provider.base_url.trim().is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta".to_string()
+    } else {
+        provider
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let mut model = provider.effective_model();
+    let mut res = gemini_generate_with_model(&base, &model, key, system, user, use_web).await;
+
+    // Auto-fallback for deprecated Gemini 2.5 models returning 404 for newer keys.
+    if let Err((404, ref msg)) = res {
+        let is_legacy = matches!(
+            model.as_str(),
+            "gemini-2.5-flash" | "gemini-2.5-flash-lite" | "gemini-2.0-flash"
+        );
+        if is_legacy && model != DEFAULT_GEMINI_TEXT_MODEL {
+            eprintln!(
+                "[NPC_AI] WARN model={model} returned 404 ({}); retrying with {DEFAULT_GEMINI_TEXT_MODEL}",
+                redact_all(msg, &[key.to_string()])
+            );
+            model = DEFAULT_GEMINI_TEXT_MODEL.to_string();
+            res = gemini_generate_with_model(&base, &model, key, system, user, use_web).await;
+        }
+    }
+
+    // If google_search grounding tool hits quota/400/403, retry once without search tool.
+    if use_web {
+        if let Err((code, _)) = res {
+            if matches!(code, 400 | 403 | 429) {
+                eprintln!("[NPC_AI] WARN model={model} google_search HTTP {code}; retrying without search");
+                res = gemini_generate_with_model(&base, &model, key, system, user, false).await;
+            }
+        }
+    }
+
+    res.map_err(|(_, msg)| msg)
 }
 
 async fn openai_generate(
@@ -284,8 +328,8 @@ pub async fn generate_text(
     let mut errors: Vec<String> = Vec::new();
     let mut all_keys: Vec<String> = Vec::new();
 
-    for provider in providers {
-        let keys = provider.resolve_keys();
+    for provider in &providers {
+        let keys = cfg.resolve_provider_keys(provider);
         if keys.is_empty() {
             errors.push(format!("{}: missing API key", provider.label()));
             continue;
@@ -302,9 +346,9 @@ pub async fn generate_text(
         for key in keys {
             all_keys.push(key.clone());
             let res = if provider.effective_vendor() == "gemini" {
-                gemini_generate(&provider, &key, system, &effective_user, use_web_search).await
+                gemini_generate(provider, &key, system, &effective_user, use_web_search).await
             } else {
-                openai_generate(&provider, &key, system, &effective_user).await
+                openai_generate(provider, &key, system, &effective_user).await
             };
             match res {
                 Ok(text) => {

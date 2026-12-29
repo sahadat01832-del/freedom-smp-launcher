@@ -934,17 +934,26 @@ fn main() {
                         let key = name.to_ascii_lowercase();
                         pair_fails.remove(&(src.ip(), rate_key));
                         let is_admin = admins.contains(&key);
-                        let token = match generate_random_token() {
-                            Ok(t) => t,
-                            Err(err) => {
-                                eprintln!("[PAIR] RNG_ERR name={key:?}: {err}");
-                                send_error(&socket, src, &err, &mut send_buf);
-                                continue;
+                        // Reuse existing persistent token when re-pairing with a verified /voice code
+                        // so UDP retries over Playit.gg or dual-device pairing (Android + PC) never
+                        // invalidate an already-paired client's saved token.
+                        let (token, reused_token) = if let Some(existing) = issued_tokens.get(&key).copied() {
+                            (existing, true)
+                        } else {
+                            match generate_random_token() {
+                                Ok(t) => (t, false),
+                                Err(err) => {
+                                    eprintln!("[PAIR] RNG_ERR name={key:?}: {err}");
+                                    send_error(&socket, src, &err, &mut send_buf);
+                                    continue;
+                                }
                             }
                         };
-                        issued_tokens.insert(key.clone(), token);
-                        if let Err(err) = save_tokens(&token_store_path, &issued_tokens) {
-                            eprintln!("[PAIR] WARN failed to persist token store: {err}");
+                        if !reused_token {
+                            issued_tokens.insert(key.clone(), token);
+                            if let Err(err) = save_tokens(&token_store_path, &issued_tokens) {
+                                eprintln!("[PAIR] WARN failed to persist token store: {err}");
+                            }
                         }
                         let prev = clients.get(&key).cloned();
                         if let Some(p) = &prev {
@@ -970,7 +979,7 @@ fn main() {
                             },
                         );
                         addr_to_name.insert(src, key.clone());
-                        eprintln!("[PAIR] OK from {src} name={name:?} admin={is_admin}");
+                        eprintln!("[PAIR] OK from {src} name={name:?} admin={is_admin} reused={reused_token}");
                         write_header(&mut send_buf, PKT_PAIR_OK);
                         send_buf.extend_from_slice(&token);
                         send_buf.push(if is_admin { 1 } else { 0 });
@@ -1005,7 +1014,12 @@ fn main() {
                             .map(|expected| ct_eq(&tok, expected))
                             .unwrap_or(false);
                         if !valid {
-                            eprintln!("[AUTH] REJECT from {src} name={name:?} bad token");
+                            let reason = if issued_tokens.contains_key(&key) {
+                                "mismatch"
+                            } else {
+                                "unknown_player"
+                            };
+                            eprintln!("[AUTH] REJECT from {src} name={name:?} bad token ({reason})");
                             send_error(
                                 &socket,
                                 src,

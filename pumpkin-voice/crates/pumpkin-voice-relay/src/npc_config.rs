@@ -21,8 +21,8 @@ pub const LEGACY_NPC_CONFIG_PATH: &str =
     "/data/user/0/org.pumpkinpocket/files/pumpkin-server/data/npc_ai.json";
 pub const DEFAULT_WS_URL: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
-pub const DEFAULT_GEMINI_TEXT_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-2.5-flash-native-audio-latest";
+pub const DEFAULT_GEMINI_TEXT_MODEL: &str = "gemini-3.5-flash-lite";
 pub const DEFAULT_OPENAI_TEXT_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 pub const DEFAULT_PUMPKIN_HOOK_ADDR: &str = "127.0.0.1:19150";
@@ -435,6 +435,45 @@ impl NpcAiConfig {
         true
     }
 
+    /// Resolves API keys for `provider`. If a Gemini provider has no keys of its
+    /// own, inherits keys from another enabled Gemini provider so Priority 2
+    /// `text_only` fallback never silently dies when `api_keys: []`.
+    pub fn resolve_provider_keys(&self, provider: &ProviderConfig) -> Vec<String> {
+        let own = provider.resolve_keys();
+        if !own.is_empty() {
+            return own;
+        }
+        if provider.effective_vendor() == "gemini" {
+            let mut shared = Vec::new();
+            for other in self.effective_providers() {
+                if other.effective_vendor() != "gemini" {
+                    continue;
+                }
+                for k in other.resolve_keys() {
+                    if !shared.iter().any(|x| x == &k) {
+                        shared.push(k);
+                    }
+                }
+            }
+            if !shared.is_empty() {
+                return shared;
+            }
+        }
+        own
+    }
+
+    pub fn provider_key_source_label(&self, provider: &ProviderConfig) -> &'static str {
+        let own = provider.key_source_label();
+        if own != "missing" {
+            return own;
+        }
+        if !self.resolve_provider_keys(provider).is_empty() {
+            "shared"
+        } else {
+            "missing"
+        }
+    }
+
     pub fn resolve_api_key(&self) -> Option<String> {
         self.effective_providers()
             .into_iter()
@@ -777,6 +816,28 @@ mod tests {
         assert_eq!(cfg.active_npcs()[0].persona, "Be helpful.");
         assert!(cfg.live_providers().len() == 1);
         assert!(cfg.text_providers().len() >= 1);
+    }
+
+    #[test]
+    fn gemini_text_fallback_inherits_gemini_live_keys() {
+        let cfg = parse_config(
+            r#"{
+                "enabled": true,
+                "providers": [
+                    {"priority": 1, "mode": "live_audio", "vendor": "gemini", "model": "gemini-2.5-flash-native-audio-latest", "api_keys": ["k1", "k2"]},
+                    {"priority": 2, "mode": "text_only", "vendor": "gemini", "model": "gemini-3.5-flash-lite", "api_keys": []},
+                    {"priority": 3, "mode": "text_only", "vendor": "openai", "model": "gpt-4o-mini", "api_keys": []}
+                ],
+                "agents": [{"id": "chisa", "name": "Chisa"}]
+            }"#,
+        )
+        .unwrap();
+        let p2 = &cfg.text_providers()[0];
+        assert_eq!(cfg.resolve_provider_keys(p2), vec!["k1", "k2"]);
+        assert_eq!(cfg.provider_key_source_label(p2), "shared");
+        let p3 = &cfg.text_providers()[1];
+        assert!(cfg.resolve_provider_keys(p3).is_empty());
+        assert_eq!(cfg.provider_key_source_label(p3), "missing");
     }
 
     #[test]

@@ -75,8 +75,8 @@ fn dashed_uuid(u: u128) -> String {
 
 /// Resolves a mob's assigned 3D model id:
 /// 1. custom name prefix `glb_<model_id>` (stage waifus / NPC mannequins),
-/// 2. synced server player map by profile name,
-/// 3. synced server NPC uuid map.
+/// 2. synced server player map by profile name / profile uuid,
+/// 3. synced server NPC map by entity UUID (`mob.entity_uuid` from `AddEntity`).
 pub fn mob_model_id(mob: &Mob) -> Option<String> {
     if let Some(name) = mob.custom_name.as_deref()
         && let Some(id) = name.trim().strip_prefix("glb_")
@@ -92,6 +92,12 @@ pub fn mob_model_id(mob: &Mob) -> Option<String> {
                 return Some(id);
             }
         } else if let Some(id) = store.assignment_for("", uuid.as_deref()) {
+            return Some(id);
+        }
+    }
+    if let Some(entity_uuid) = mob.entity_uuid {
+        let uuid = dashed_uuid(entity_uuid);
+        if let Some(id) = store.assignment_for("", Some(&uuid)) {
             return Some(id);
         }
     }
