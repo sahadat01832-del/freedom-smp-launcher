@@ -355,6 +355,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
+            // Adaptive frame governor: steps resolution scale / OIT / particles down only
+            // when frame time exceeds ~22 ms, restores after calm. Never persists settings.
+            android.system.Os.setenv("FREEDOM_FRAME_GOVERNOR", "1", true);
             android.system.Os.setenv("FREEDOM_GITHUB_UPDATE_REPO", BuildConfig.GITHUB_UPDATE_REPO, true);
             // The in-game updater compares GitHub releases with this version.
             android.system.Os.setenv("FREEDOM_APP_VERSION", BuildConfig.VERSION_NAME, true);

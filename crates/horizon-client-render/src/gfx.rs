@@ -1812,7 +1812,27 @@ async fn open_backend(
     // atomics on images: their buffers and images.
     let mobile = cfg!(target_os = "android");
     let compatibility = crate::android_runtime::compatibility();
-    let allow_android_multi_draw = mobile && !compatibility && android_supports_multi_draw(&info);
+    // Native multi-draw (INDIRECT_FIRST_INSTANCE) is safe on the Android GPUs
+    // whitelisted by `android_supports_multi_draw`, including Vulkan Safe (Tier 2):
+    // it is the main CPU draw-call win on budget phones. The riskier shader-pack
+    // features stay gated behind full Vulkan Fast (Tier 1).
+    let allow_android_multi_draw = android_supports_multi_draw(&info);
+    let multi_draw_feature = if !mobile || allow_android_multi_draw {
+        wgpu::Features::INDIRECT_FIRST_INSTANCE
+    } else {
+        wgpu::Features::empty()
+    };
+    let shader_features = if compatibility {
+        wgpu::Features::empty()
+    } else {
+        wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+            | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+            | wgpu::Features::SUBGROUP
+            | wgpu::Features::VERTEX_WRITABLE_STORAGE
+            | wgpu::Features::CLEAR_TEXTURE
+            | wgpu::Features::TEXTURE_ATOMIC
+    };
     let features = timing::GpuTimer::features(&adapter)
         | if compatibility || mobile {
             wgpu::Features::empty()
@@ -1821,22 +1841,13 @@ async fn open_backend(
         }
         | oit::features(&adapter)
         | (adapter.features()
-            & (if compatibility || (mobile && !allow_android_multi_draw) {
-                wgpu::Features::empty()
-            } else {
-                wgpu::Features::INDIRECT_FIRST_INSTANCE
-                    | if mobile {
-                        wgpu::Features::empty()
-                    } else {
-                        wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
-                    }
-            } | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-                | wgpu::Features::RG11B10UFLOAT_RENDERABLE
-                | wgpu::Features::SUBGROUP
-                | wgpu::Features::VERTEX_WRITABLE_STORAGE
-                | wgpu::Features::CLEAR_TEXTURE
-                | wgpu::Features::TEXTURE_ATOMIC));
+            & (multi_draw_feature
+                | if mobile || compatibility {
+                    wgpu::Features::empty()
+                } else {
+                    wgpu::Features::MAPPABLE_PRIMARY_BUFFERS
+                }
+                | shader_features));
     let cache_feature = if crate::memory_governor::pipeline_cache_enabled()
         && info.backend == wgpu::Backend::Vulkan
         && adapter.features().contains(wgpu::Features::PIPELINE_CACHE)

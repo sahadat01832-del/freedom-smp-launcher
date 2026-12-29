@@ -179,6 +179,7 @@ enum HitAct {
     SetVoiceMode(u8),
     StepMicGain(i8),
     StepNoiseGate(i8),
+    ToggleNoiseCancel,
     StepSpeakerVol(i8),
     QuickCmd(String),
     AdminReload,
@@ -313,6 +314,7 @@ impl Default for FreedomPcState {
             cfg.voice_open_mic,
             cfg.voice_mic_gain,
             cfg.voice_noise_gate,
+            cfg.voice_noise_cancel,
             cfg.voice_speaker_vol,
             cfg.voice_range_mode,
         );
@@ -986,6 +988,7 @@ impl Game<'_> {
                     self.freedom_pc.cfg.voice_open_mic,
                     self.freedom_pc.cfg.voice_mic_gain,
                     self.freedom_pc.cfg.voice_noise_gate,
+                    self.freedom_pc.cfg.voice_noise_cancel,
                     self.freedom_pc.cfg.voice_speaker_vol,
                     self.freedom_pc.cfg.voice_range_mode,
                 );
@@ -1358,6 +1361,16 @@ impl Game<'_> {
                 self.freedom_pc.cfg.voice_noise_gate =
                     (self.freedom_pc.cfg.voice_noise_gate + d as f32 * 0.005).clamp(0.0, 0.25);
                 self.sync_voice_settings();
+            }
+            HitAct::ToggleNoiseCancel => {
+                self.freedom_pc.cfg.voice_noise_cancel = !self.freedom_pc.cfg.voice_noise_cancel;
+                self.sync_voice_settings();
+                let msg = if self.freedom_pc.cfg.voice_noise_cancel {
+                    "Noise Cancellation: ON"
+                } else {
+                    "Noise Cancellation: OFF"
+                };
+                self.freedom_pc.show_toast(msg, if self.freedom_pc.cfg.voice_noise_cancel { EMERALD } else { TEXT_SEC });
             }
             HitAct::StepSpeakerVol(d) => {
                 self.freedom_pc.cfg.voice_speaker_vol =
@@ -1774,6 +1787,7 @@ impl Game<'_> {
             self.freedom_pc.cfg.voice_open_mic,
             self.freedom_pc.cfg.voice_mic_gain,
             self.freedom_pc.cfg.voice_noise_gate,
+            self.freedom_pc.cfg.voice_noise_cancel,
             self.freedom_pc.cfg.voice_speaker_vol,
             self.freedom_pc.cfg.voice_range_mode,
         );
@@ -2379,6 +2393,7 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
                 let sel = st.cfg.voice_team_mode == i;
                 draw_btn(ui, st, [cx + i as f32 * 124.0, cy + 64.0, 116.0, 26.0], lbl, if sel { SKY } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetVoiceMode(i));
             }
+            draw_btn(ui, st, [cx + 390.0, cy + 64.0, 176.0, 26.0], if st.cfg.voice_noise_cancel { "Noise Cancel: ON" } else { "Noise Cancel: OFF" }, if st.cfg.voice_noise_cancel { EMERALD } else { BG_CARD }, if st.cfg.voice_noise_cancel { ON_ACCENT } else { TEXT }, HitAct::ToggleNoiseCancel);
             for (row, (lbl, act_m, act_p)) in [
                 (format!("Mic Gain: {:.0}%", st.cfg.voice_mic_gain * 100.0), HitAct::StepMicGain(-1), HitAct::StepMicGain(1)),
                 (format!("Noise Gate: {:.1}%", st.cfg.voice_noise_gate * 100.0), HitAct::StepNoiseGate(-1), HitAct::StepNoiseGate(1)),

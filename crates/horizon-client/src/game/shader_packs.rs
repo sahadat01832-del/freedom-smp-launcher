@@ -261,10 +261,14 @@ impl Game<'_> {
                     started_ids.elapsed().as_millis()
                 );
                 let mut active = false;
+                let mut gpu_error: Option<String> = None;
                 if let Some(renderer) = &mut self.renderer {
                     if let Some((programs, notes)) =
                         renderer.set_shader_pack(dimension, Some(prepared.post), &table)
                     {
+                        if !notes.is_empty() {
+                            gpu_error = Some(notes.join("; "));
+                        }
                         for note in notes {
                             log::warn!("shader pack {name}: {note}");
                         }
@@ -275,10 +279,14 @@ impl Game<'_> {
                             programs.join(" "),
                             started.elapsed().as_millis()
                         );
+                    } else {
+                        gpu_error = Some("shader program failed to compile on this GPU".to_owned());
                     }
                     active = renderer.has_active_shader_pack();
                 }
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
                 if active {
+                    let _ = std::fs::remove_file(&err_file);
                     self.pack_ids = Some(PackIds {
                         items: prepared.items,
                         missing_item: prepared.missing_item,
@@ -292,16 +300,31 @@ impl Game<'_> {
                     });
                 } else {
                     self.pack_ids = None;
+                    let msg = gpu_error.unwrap_or_else(|| "shader pack produced no active program".to_owned());
+                    let _ = std::fs::write(
+                        &err_file,
+                        format!("{name}: {}", msg.chars().take(700).collect::<String>()),
+                    );
                 }
             }
             Ok(Err(e)) => {
                 self.pack_ids = None;
                 log::warn!("shader pack {name}: {e}");
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
+                let _ = std::fs::write(
+                    &err_file,
+                    format!("{name}: {}", e.chars().take(700).collect::<String>()),
+                );
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_shader_pack(dimension, None, &[]);
                 }
             }
             Err(panic) => {
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
+                let _ = std::fs::write(
+                    &err_file,
+                    format!("{name}: shader pack crashed: {}", panic.chars().take(700).collect::<String>()),
+                );
                 self.shader_pack_failed(name, dimension, &panic);
             }
         }

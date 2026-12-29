@@ -59,7 +59,7 @@ public final class FreedomGraphicsProbe {
     /** Refresh-rate selector value meaning Auto/Uncapped (highest supported panel mode). */
     public static final int DISPLAY_HZ_AUTO = 0;
     private static final int[] DISPLAY_HZ_OPTIONS = {0, 40, 60, 70, 90, 120};
-    private static final int PRESET_MODEL = 3;
+    private static final int PRESET_MODEL = 4;
 
     public static final int VULKAN_1_1 = 0x401000;
 
@@ -258,15 +258,22 @@ public final class FreedomGraphicsProbe {
 
         // Default tier per device, used only until the player picks a preset:
         // safe mode -> Very Low, <=4.2GB RAM or PowerVR -> Very Low / Low,
-        // potato GPU -> Low, budget phone -> Medium, 6-8GB+ phones -> Normal (8 chunks, 100% scale, stock Horizon).
+        // potato GPU -> Low, budget phone -> Medium, 6-8GB+ phones -> Standard (8 chunks, 100% scale).
         boolean lowRam4Gb = (ramMb > 0L && ramMb <= 4200L);
         boolean powerVr = isPowerVrGpu(renderer, vendor);
+        boolean lowTierGpu = isLowTierGpu(renderer, vendor);
+        String gpuLower = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
+        boolean maliBudget = gpuLower.contains("mali-g52") || gpuLower.contains("mali-g57");
+        // Entry GPUs (Adreno 610/619, Mali-G31/T, Unisoc, Xclipse 5) ran at 9-16 FPS on
+        // Normal (100% scale + entity shadows + fancy clouds), even with 8 GB RAM.
+        // Start them on Low (6 chunks, 75%, fast leaves, no entity shadows) instead.
+        boolean entryGpu = lowTierGpu && !maliBudget && !powerVr;
         int defaultPreset;
         if (safeMode || (lowRam4Gb && powerVr) || (ramMb > 0L && ramMb <= 3800L)) {
             defaultPreset = PRESET_VERY_LOW;
-        } else if (lowRam4Gb || powerVr || chosenTier >= TIER_4_GLES_POTATO) {
+        } else if (lowRam4Gb || powerVr || entryGpu || chosenTier >= TIER_4_GLES_POTATO) {
             defaultPreset = PRESET_LOW;
-        } else if (budgetDev && ramMb > 0L && ramMb <= 5500L) {
+        } else if (lowTierGpu || (budgetDev && ramMb > 0L && ramMb <= 6500L)) {
             defaultPreset = PRESET_MEDIUM;
         } else {
             defaultPreset = PRESET_STANDARD;

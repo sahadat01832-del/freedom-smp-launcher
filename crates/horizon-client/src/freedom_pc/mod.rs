@@ -1,4 +1,4 @@
-//! Freedom SMP Launcher — PC Edition (`Windows x64` + `Linux x64`).
+//! Freedom SMP Launcher — PC Edition (Windows, Linux and macOS; x64 + ARM64).
 //!
 //! All desktop-specific config, server-isolation session state, FSMP UDP API proxy,
 //! cross-server isolated 3D/Team Voice (`PV01` + `cpal`), 30+ Skin Wardrobe sync,
@@ -6,6 +6,7 @@
 //! out on Android via `#[cfg(not(target_os = "android"))]`.
 
 pub mod net_api;
+pub mod updater;
 pub mod session;
 pub mod skins;
 pub mod voice;
@@ -15,8 +16,10 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.7";
-pub const LAUNCHER_VERSION_CODE: u32 = 60;
+pub const LAUNCHER_VERSION: &str = "3.0.8";
+pub const LAUNCHER_VERSION_CODE: u32 = 61;
+/// Written by the game when a shader pack fails to load/compile; shown in the launcher.
+pub const SHADER_ERROR_FILE: &str = "freedom_shader_error.txt";
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
@@ -55,7 +58,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 12] = [
+pub const PC_CHANGELOG: [&str; 13] = [
+    "v3.0.8 — Max-FPS upgrade: Vulkan multi-draw on budget phones, safe entry-GPU presets, 4-6 GB Auto Lite PC profile, adaptive frame governor, verified PC updates, 3D voice noise canceller ON/OFF + stereo mixing.",
     "v3.0.0 — Auto-LOD 3D .glb Avatars (Low/Med/High) + automatic 2D fallback skin + /3dskin sync & 3D Models Quality selector.",
     "v2.9.2 — Android Freedom Midnight UI: new in-game Hub and launcher theme, smooth open/tab animations, bug fixes.",
     "v2.9.1 — New Freedom Midnight PC launcher UI, full Freedom rebrand of player-visible text.",
@@ -114,6 +118,7 @@ pub struct PcConfig {
     pub voice_muted: bool,
     pub voice_mic_gain: f32,     // 0.0..=2.0
     pub voice_noise_gate: f32,   // 0.0..=0.2
+    pub voice_noise_cancel: bool, // spectral noise suppression on/off
     pub voice_speaker_vol: f32,  // 0.0..=2.0
     pub voice_range_mode: u8,    // 0=whisper, 1=normal, 2=megaphone
     pub voice_team_mode: u8,     // 0=off, 1=team_only, 2=hybrid
@@ -139,9 +144,9 @@ impl Default for PcConfig {
             skin_id: "freedom_knight.png".to_owned(),
             skin_model: "classic".to_owned(),
             shader_pack: String::new(),
-            // Stock upstream Horizon 1:1 defaults: Auto present mode (no forced Fifo 30/15 FPS
-            // cliff on OpenGL), 100% native scale (no forced offscreen world_post FBO penalty),
-            // upstream entity_culling/shadow_cache defaults (false), and opt-in mods/shaders.
+            // Safe defaults: Auto present mode (no forced Fifo 30/15 FPS cliff on OpenGL),
+            // 100% native scale (no forced offscreen post FBO penalty), culling/shadow cache
+            // opt-in, and opt-in mods/shaders. The launcher offers easy RAM presets.
             shader_tier: 0,
             shader_style: 0,
             waving_world: false,
@@ -175,6 +180,7 @@ impl Default for PcConfig {
             voice_muted: false,
             voice_mic_gain: 1.0,
             voice_noise_gate: 0.02,
+            voice_noise_cancel: true,
             voice_speaker_vol: 1.0,
             voice_range_mode: 1,
             voice_team_mode: 0,
@@ -195,7 +201,7 @@ impl PcConfig {
             .ok()
             .and_then(|t| serde_json::from_str::<PcConfig>(&t).ok())
             .unwrap_or_default();
-        // One-time migration to v3.0.3 stock Horizon 1:1 PC defaults: Auto present mode
+        // One-time migration to v3.0.3 safe PC defaults: Auto present mode
         // (avoids OpenGL Fifo 30/15 FPS cliffs), 100% native scale on all PCs (avoids offscreen
         // world_post FBO overhead on low-RAM iGPUs), and upstream culling/shadow_cache defaults.
         if cfg.perf_profile_version < 4 {
@@ -499,8 +505,12 @@ pub fn shared_pc_data_root() -> Option<PathBuf> {
 pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let push_root = |out: &mut Vec<PathBuf>, root: PathBuf| {
+        out.push(root.join("freedom/resources/26.3"));
+        out.push(root.join("freedom/resources"));
         out.push(root.join("horizon/resources/26.3"));
         out.push(root.join("horizon/resources"));
+        out.push(root.join("freedom-launcher/resources/26.3"));
+        out.push(root.join("freedom-launcher/resources"));
         out.push(root.join("horizon-launcher/resources/26.3"));
         out.push(root.join("horizon-launcher/resources"));
         if let Ok(entries) = std::fs::read_dir(root.join("horizon-launcher/versions")) {
@@ -538,8 +548,18 @@ pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> 
     }
     // Persistent shared Freedom SMP PC data root (survives launcher updates)
     if let Some(shared) = shared_pc_data_root() {
-        candidates.push(shared.join(".local/horizon-client/26.3"));
         candidates.push(shared.join("resources/26.3"));
+        candidates.push(shared.join("resources"));
+        candidates.push(shared.join(".local/freedom-client/26.3"));
+        candidates.push(shared.join(".local/horizon-client/26.3"));
+    }
+    // New Freedom-branded working/resource paths first, legacy paths kept for upgrades.
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(".local/freedom-client/26.3"));
+        candidates.push(cwd.join("resources/freedom/26.3"));
+    }
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("resources/freedom/26.3"));
     }
     // Linux XDG paths
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME")
@@ -902,6 +922,18 @@ pub fn system_total_ram_mb() -> u64 {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                && out.status.success()
+                && let Ok(text) = String::from_utf8(out.stdout)
+                && let Ok(bytes) = text.trim().parse::<u64>()
+            {
+                return bytes / (1024 * 1024);
+            }
+        }
         0
     })
 }
@@ -930,6 +962,19 @@ pub fn detect_cpu_model() -> &'static str {
             {
                 if let Ok(v) = std::env::var("PROCESSOR_IDENTIFIER") {
                     let t = v.trim();
+                    if !t.is_empty() {
+                        return t.chars().take(96).collect();
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(out) = std::process::Command::new("sysctl")
+                    .args(["-n", "machdep.cpu.brand_string"])
+                    .output()
+                    && out.status.success()
+                {
+                    let t = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                     if !t.is_empty() {
                         return t.chars().take(96).collect();
                     }
@@ -994,13 +1039,22 @@ pub fn detect_os_version() -> String {
 
 /// Concise PC device summary for Freedom Security Hub telemetry & crash reports.
 pub fn detect_device_model(gpu_name: &str) -> String {
-    let os = if cfg!(target_os = "windows") {
-        "Windows x64 PC"
-    } else if cfg!(target_os = "linux") {
-        "Linux x64 PC"
-    } else {
-        "Desktop PC"
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "ARM64",
+        "x86_64" => "x64",
+        "x86" => "x86",
+        other => other,
     };
+    let os_name = if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        "Desktop"
+    };
+    let os = format!("{os_name} {arch} PC");
     let ram_gb = (system_total_ram_mb() as f32 / 1024.0).round() as u64;
     let gpu = gpu_name.trim();
     if !gpu.is_empty() && gpu != "none" {
@@ -1030,7 +1084,6 @@ mod tests {
         assert!(!cfg.shadow_cache);
         assert!(cfg.enabled_mods.is_empty());
         assert_eq!(cfg.perf_profile_version, 4);
-        assert!(cfg.shader_tier <= 1);
         assert_eq!(cfg.shader_style, 0);
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;

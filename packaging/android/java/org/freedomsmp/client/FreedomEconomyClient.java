@@ -1,7 +1,16 @@
 package org.freedomsmp.client;
 
 import android.content.Context;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONArray;
@@ -198,28 +207,131 @@ public final class FreedomEconomyClient {
         return fallback;
     }
 
-    /** Calls GET /api/features/status via the active UDP OP_API_PROXY or HTTP LAN transport. */
+    private static void writeVarInt(ByteArrayOutputStream out, int value) {
+        int v = value;
+        while (true) {
+            int b = v & 0x7F;
+            v >>>= 7;
+            if (v != 0) b |= 0x80;
+            out.write(b);
+            if (v == 0) break;
+        }
+    }
+
+    private static int readVarInt(InputStream in) throws IOException {
+        int result = 0;
+        for (int i = 0; i < 5; i++) {
+            int b = in.read();
+            if (b < 0) return -1;
+            result |= (b & 0x7F) << (7 * i);
+            if ((b & 0x80) == 0) return result;
+        }
+        return -1;
+    }
+
+    private static InetAddress resolveIpv4First(String host) throws Exception {
+        InetAddress[] all = InetAddress.getAllByName(host.trim());
+        for (InetAddress a : all) {
+            if (a instanceof Inet4Address) return a;
+        }
+        if (all.length == 0) throw new java.net.UnknownHostException(host);
+        return all[0];
+    }
+
+    /** True Minecraft Server List Ping (protocol 777). Returns RTT in ms, or -1 if offline. */
+    public static int minecraftPing(String host, int port) {
+        if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) return -1;
+        long overallDeadline = System.currentTimeMillis() + 2800L;
+        try {
+            InetAddress[] all = InetAddress.getAllByName(host.trim());
+            List<InetAddress> ordered = new ArrayList<>();
+            for (InetAddress a : all) if (a instanceof Inet4Address) ordered.add(a);
+            for (InetAddress a : all) if (!(a instanceof Inet4Address)) ordered.add(a);
+            for (InetAddress addr : ordered) {
+                long left = overallDeadline - System.currentTimeMillis();
+                if (left <= 150L) break;
+                Socket s = new Socket();
+                try {
+                    s.connect(new InetSocketAddress(addr, port), (int) Math.min(1400L, left));
+                    s.setSoTimeout((int) Math.min(1500L, Math.max(300L, overallDeadline - System.currentTimeMillis())));
+                    ByteArrayOutputStream hs = new ByteArrayOutputStream();
+                    writeVarInt(hs, 0x00);
+                    writeVarInt(hs, 777);
+                    byte[] hb = host.trim().getBytes(StandardCharsets.UTF_8);
+                    writeVarInt(hs, hb.length);
+                    hs.write(hb);
+                    hs.write((port >>> 8) & 0xFF);
+                    hs.write(port & 0xFF);
+                    writeVarInt(hs, 1);
+                    ByteArrayOutputStream pkt = new ByteArrayOutputStream();
+                    writeVarInt(pkt, hs.size());
+                    pkt.write(hs.toByteArray());
+                    pkt.write(0x01);
+                    pkt.write(0x00);
+                    OutputStream out = s.getOutputStream();
+                    InputStream in = s.getInputStream();
+                    long t0 = System.nanoTime();
+                    out.write(pkt.toByteArray());
+                    out.flush();
+                    int len = readVarInt(in);
+                    if (len <= 0 || len > 1_048_576) continue;
+                    int pid = readVarInt(in);
+                    if (pid != 0) continue;
+                    int slen = readVarInt(in);
+                    if (slen <= 0 || slen > 65536) continue;
+                    byte[] buf = new byte[slen];
+                    int got = 0;
+                    while (got < slen) {
+                        int n = in.read(buf, got, slen - got);
+                        if (n <= 0) break;
+                        got += n;
+                    }
+                    if (got != slen) continue;
+                    long ms = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+                    return (int) Math.min(9999L, ms);
+                } catch (Throwable ignored) {
+                } finally {
+                    try { s.close(); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+        return -1;
+    }
+
+    /** Calls GET /api/features/status via the UDP OP_API_PROXY or HTTP LAN transport.
+     *  Ping is measured with a real Minecraft TCP Server List Ping, never API latency. */
     public static ServerLiveStatus fetchServerStatus(Context ctx) {
-        long t0 = android.os.SystemClock.elapsedRealtime();
+        int pingMs = -1;
+        try {
+            org.pumpkinvoice.app.VoicePrefs vp = new org.pumpkinvoice.app.VoicePrefs(ctx.getApplicationContext());
+            pingMs = minecraftPing(vp.getMcHost(), vp.getMcPort());
+        } catch (Throwable ignored) {}
+        boolean tcpOnline = pingMs >= 0;
         try {
             String raw = FreedomSecurityManager.apiGet(ctx, "/api/features/status", 4000);
-            int rtt = (int) Math.max(1L, android.os.SystemClock.elapsedRealtime() - t0);
-            if (raw == null || raw.isEmpty()) return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
+            if (raw == null || raw.isEmpty()) {
+                return tcpOnline
+                        ? new ServerLiveStatus(true, pingMs, 0, 50, 0L, 20f)
+                        : new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
+            }
             JSONObject obj = new JSONObject(raw);
             boolean homeOn = optWarpFlag(obj, "smp_home_enabled", "home", true);
             boolean sethomeOn = optWarpFlag(obj, "smp_sethome_enabled", "sethome", homeOn);
             boolean spawnOn = optWarpFlag(obj, "smp_spawn_enabled", "spawn", true);
             boolean backOn = optWarpFlag(obj, "smp_back_enabled", "back", true);
+            boolean online = obj.optBoolean("online", false) || tcpOnline;
             return new ServerLiveStatus(
-                    obj.optBoolean("online", false),
-                    rtt,
+                    online,
+                    tcpOnline ? pingMs : -1,
                     Math.max(0, obj.optInt("players_online", 0)),
                     Math.max(1, obj.optInt("max_players", 50)),
                     Math.max(0L, obj.optLong("uptime_secs", 0L)),
                     (float) obj.optDouble("tps", 20.0),
                     homeOn, sethomeOn, spawnOn, backOn);
         } catch (Throwable ignored) {
-            return new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
+            return tcpOnline
+                    ? new ServerLiveStatus(true, pingMs, 0, 50, 0L, 20f)
+                    : new ServerLiveStatus(false, -1, 0, 50, 0L, 0f);
         }
     }
 

@@ -353,6 +353,12 @@ impl VoiceEngine {
         }
     }
 
+    pub fn set_noise_suppression(&self, enabled: bool) {
+        if let Ok(mut dsp) = self.dsp.lock() {
+            dsp.set_noise_suppression(enabled);
+        }
+    }
+
     pub fn set_deafen(&self, deafened: bool) {
         let mut st = self.state.lock().unwrap();
         st.deafened = deafened;
@@ -586,8 +592,8 @@ impl VoiceEngine {
         }
         let voice_active = {
             let mut dsp = self.dsp.lock().unwrap();
-            let passed = dsp.process_frame(pcm);
-            passed || bypass_gate
+            // bypass_gate (PTT / already-gated Android frame) must not be attenuated to silence.
+            dsp.process_frame_with_bypass(pcm, bypass_gate)
         };
         if !voice_active {
             return 0;

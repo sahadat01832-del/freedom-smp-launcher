@@ -188,6 +188,7 @@ public final class FreedomFloatingMenu {
     private static final String KEY_NAMEPLATE_HUD = "nameplate_hud_enabled";
     private static final String KEY_MIC_VOLUME_PCT = "voice_mic_volume_pct";
     private static final String KEY_NOISE_GATE_PCT = "voice_noise_gate_pct";
+    private static final String KEY_NOISE_CANCEL = "voice_noise_cancel";
     private static final String KEY_LIVE_PERF_PROFILER = "live_perf_profiler_enabled";
     private static final int POLISH_HORIZON_FOG = 1;
     private static final int POLISH_WATER_SHIMMER = 2;
@@ -208,7 +209,8 @@ public final class FreedomFloatingMenu {
     private final FreedomExternalVoiceClient extVoice = new FreedomExternalVoiceClient();
     private FreedomBridgeClient bridgeClient;
     private final long[] extPosSnapBuf = new long[4];
-    private final short[] extMonoBuf = new short[FRAME_SAMPLES];
+    private final short[] extStereoBuf = new short[FRAME_SAMPLES * 2];
+    private final SpectralNoiseCanceller extNoiseCanceller = new SpectralNoiseCanceller();
     private final FreedomMapOverlay mapOverlay;
     private final ExecutorService hubExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override public Thread newThread(Runnable r) {
@@ -299,6 +301,8 @@ public final class FreedomFloatingMenu {
     private StarkHudKit.SegmentedMeterView micSegmentedMeter = null;
     private TextView micMeterLabel = null;
     private volatile int noiseGatePct = 15;
+    private volatile boolean noiseCancel = true;
+    private volatile NoiseSuppressor activeNoiseSuppressor = null;
     private volatile int micVolumePct = 100;
     private volatile long noiseGateHangoverUntilMs = 0L;
     private volatile float remotePlaybackRms = 0f;
@@ -574,6 +578,7 @@ public final class FreedomFloatingMenu {
         this.visualPolishFlags = uiSp.getInt(KEY_VISUAL_POLISH, 0) & POLISH_ALL;
         this.nameplateHudEnabled = uiSp.getBoolean(KEY_NAMEPLATE_HUD, true);
         this.noiseGatePct = Math.max(0, Math.min(60, uiSp.getInt(KEY_NOISE_GATE_PCT, 15)));
+        this.noiseCancel = uiSp.getBoolean(KEY_NOISE_CANCEL, true);
         this.micVolumePct = Math.max(0, Math.min(150, uiSp.getInt(KEY_MIC_VOLUME_PCT, 100)));
         this.livePerfEnabled = uiSp.getBoolean(KEY_LIVE_PERF_PROFILER, false);
         try { callbacks.onSetVisualPolish(this.visualPolishFlags); } catch (Throwable ignored) {}
@@ -1569,11 +1574,27 @@ public final class FreedomFloatingMenu {
             NativeVoiceEngine eng = new NativeVoiceEngine();
             eng.setRange(prefs.getRange());
             eng.setNoiseGate(prefs.getNoiseGate());
+            eng.setNoiseCancel(noiseCancel);
             eng.setTeam(prefs.getTeamMode(), prefs.getTeamName());
             voice = eng;
         } catch (Throwable t) {
             voice = null;
         }
+    }
+
+    private void applyNoiseCancelLive() {
+        if (!noiseCancel) extNoiseCanceller.reset();
+        NoiseSuppressor ns = activeNoiseSuppressor;
+        if (ns != null) {
+            try { ns.setEnabled(noiseCancel); } catch (Throwable ignored) {}
+        }
+        final boolean on = noiseCancel;
+        runVoiceTask(new Runnable() {
+            @Override public void run() {
+                NativeVoiceEngine eng = voice;
+                if (eng != null) eng.setNoiseCancel(on);
+            }
+        });
     }
 
     private boolean hasMicPermission() {
@@ -1623,7 +1644,9 @@ public final class FreedomFloatingMenu {
                 @Override public void run() {
                     if (destroyed || paused || audioGeneration.get() != gen) return;
                     if (voice == null) initVoiceEngineOffUi();
-                    if (voice == null || !hasMicPermission() || audioGeneration.get() != gen) return;
+                    // External-relay voice is pure Java, so it still works if the native
+                    // voice engine failed to load; only block when neither path is usable.
+                    if ((voice == null && !extVoice.isConnected()) || !hasMicPermission() || audioGeneration.get() != gen) return;
                     // Guarantee previous AudioRecord/AudioTrack are fully stopped and released
                     // BEFORE opening new ones (prevents MediaTek double-open HAL crash).
                     stopAndReleaseActiveAudioSync();
@@ -1744,7 +1767,8 @@ public final class FreedomFloatingMenu {
                     try {
                         if (NoiseSuppressor.isAvailable()) {
                             ns = NoiseSuppressor.create(sessionId);
-                            if (ns != null) ns.setEnabled(true);
+                            if (ns != null) ns.setEnabled(noiseCancel);
+                            activeNoiseSuppressor = ns;
                         }
                     } catch (Throwable ignored) {}
                     try {
@@ -1772,11 +1796,16 @@ public final class FreedomFloatingMenu {
                         }
                         consecutiveErrors = 0;
                         NativeVoiceEngine eng = voice;
-                        if (n == FRAME_SAMPLES && eng != null) {
+                        if (n == FRAME_SAMPLES && (eng != null || extVoice.isConnected())) {
                             boolean rawTx = !micMuted && !deafened && (!pttMode || pttHeld);
                             float gain = Math.max(0f, Math.min(1.5f, micVolumePct / 100.0f));
                             double sumSq = 0.0;
                             if (rawTx) {
+                                // External-server voice is pure Java, so apply the same spectral noise
+                                // canceller here when enabled; native voice denoises in Rust.
+                                if (extVoice.isConnected() && noiseCancel) {
+                                    extNoiseCanceller.processFrame(buf);
+                                }
                                 for (int i = 0; i < n; i++) {
                                     short g = softClipPcm(Math.round(buf[i] * gain));
                                     buf[i] = g;
@@ -1811,8 +1840,10 @@ public final class FreedomFloatingMenu {
                             try {
                                 if (extVoice.isConnected()) {
                                     if (tx) extVoice.sendPcmFrame(buf, currentRange);
-                                } else {
-                                    eng.pushMicPcm(buf, tx, pttMode && pttHeld);
+                                } else if (eng != null) {
+                                    // Java already applies the open-mic/PTT gate; pass bypass=true so the
+                                    // native denoiser does not re-gate and mute quiet/PTT speech.
+                                    eng.pushMicPcm(buf, tx, tx);
                                 }
                             } catch (Throwable ignored) {}
                             if (panelOpen && activeTab == 2 && "voice".equals(hubState.voiceSubTab) && (nowMs - lastUiMeterMs) >= 110L) {
@@ -1827,6 +1858,7 @@ public final class FreedomFloatingMenu {
                 } finally {
                     selfSpeaking = false;
                     micRmsPercent = 0;
+                    if (activeNoiseSuppressor == ns) activeNoiseSuppressor = null;
                     if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
                     if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
                     if (agc != null) { try { agc.release(); } catch (Throwable ignored) {} }
@@ -1884,18 +1916,17 @@ public final class FreedomFloatingMenu {
                     while (audioRunning && audioGeneration.get() == gen && !Thread.currentThread().isInterrupted()) {
                         NativeVoiceEngine eng = voice;
                         if (extVoice.isConnected() && !deafened) {
-                            if (extVoice.pollDecodedAudio(extMonoBuf)) {
+                            if (extVoice.pollMixedStereo(extStereoBuf)) {
                                 double sumSq = 0.0;
-                                for (int i = 0; i < FRAME_SAMPLES; i++) {
-                                    short s = softClipPcm(extMonoBuf[i]);
-                                    stereo[i * 2] = s;
-                                    stereo[i * 2 + 1] = s;
-                                    if ((i & 3) == 0) sumSq += (double) s * s;
+                                for (int i = 0; i < extStereoBuf.length; i++) {
+                                    short s = softClipPcm(extStereoBuf[i]);
+                                    extStereoBuf[i] = s;
+                                    if ((i & 7) == 0) sumSq += (double) s * s;
                                 }
-                                float frameRms = (float) Math.sqrt(sumSq / (FRAME_SAMPLES / 4.0));
+                                float frameRms = (float) Math.sqrt(sumSq / (extStereoBuf.length / 8.0));
                                 float prevRms = remotePlaybackRms;
                                 remotePlaybackRms = frameRms > prevRms ? frameRms : (prevRms * 0.87f);
-                                int wrote = track.write(stereo, 0, stereo.length);
+                                int wrote = track.write(extStereoBuf, 0, extStereoBuf.length);
                                 if (wrote <= 0) Thread.sleep(20L);
                             } else {
                                 remotePlaybackRms = remotePlaybackRms * 0.87f;
@@ -3171,6 +3202,17 @@ public final class FreedomFloatingMenu {
                         refreshActiveTab(lastState);
                     }
                 }), weightLp(1f));
+        pttTop.addView(makePillBtn(noiseCancel ? "Noise Cancel: ON" : "Noise Cancel: OFF",
+                noiseCancel ? COL_EMERALD : COL_CARD, new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        noiseCancel = !noiseCancel;
+                        activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
+                                .edit().putBoolean(KEY_NOISE_CANCEL, noiseCancel).apply();
+                        applyNoiseCancelLive();
+                        Toast.makeText(activity, noiseCancel ? "Noise Cancellation ON" : "Noise Cancellation OFF", Toast.LENGTH_SHORT).show();
+                        refreshActiveTab(lastState);
+                    }
+                }), weightLp(1f));
         pttAndSliders.addView(pttTop);
 
         LinearLayout vSliders = makeRow();
@@ -3537,16 +3579,19 @@ public final class FreedomFloatingMenu {
                     }
                 });
         contentContainer.addView(seg, fullLp(0));
+        TextView ramHint = makeInfoText("Low-RAM phones: choose 2 GB Lite / Low, then Shaders > Freedom Native > Fast for real WGSL shaders with shadows off.", COL_MUTED);
+        ramHint.setTextSize(9.2f);
+        contentContainer.addView(ramHint, fullLp(3));
 
         if (gfxSubTab == 0) {
-        contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE)"));
+        contentContainer.addView(makeSectionLabel("QUALITY PRESETS (LIVE) — 2 GB TO 12 GB+"));
 
         final String[][] presetCards = {
-            {"0", "Very Low", "4 Chunks • 65% Scale • Fast"},
+            {"0", "2 GB Lite", "4 Chunks • 65% Scale • Fast"},
             {"1", "Low", "6 Chunks • 75% Scale • Fast"},
             {"2", "Medium", "8 Chunks • 85% Scale • Fancy Leaves"},
-            {"3", "Normal", "8 Chunks • 100% Scale • Stock Horizon"},
-            {"4", "High", "12 Chunks • 100% Scale • Stock Fancy"}
+            {"3", "Standard", "8 Chunks • 100% Scale • Freedom Default"},
+            {"4", "High / 12 GB+", "12 Chunks • 100% Scale • Fancy"}
         };
 
         // Clean 2-column grid of compact quality preset tiles.

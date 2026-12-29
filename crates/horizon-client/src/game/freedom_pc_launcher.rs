@@ -1,4 +1,4 @@
-//! Freedom SMP Launcher — Native Rust Pre-Game Desktop UI (`Windows x64` + `Linux x64`).
+//! Freedom SMP Launcher — Native Rust Pre-Game Desktop UI (Windows, Linux, macOS; x64 + ARM64).
 //!
 //! Renders a flagship Obsidian-Navy desktop launcher using `horizon_client::ui_theme::Ui`
 //! (bundled fonts + GPU-accelerated `wgpu`). On first run with no game files, clicking
@@ -9,7 +9,7 @@
 use super::*;
 use horizon_client::freedom_pc::{
     self, FREEDOM_BRIDGE_URL, LAUNCHER_VERSION, OFFICIAL_MODS, PC_CHANGELOG, PcConfig,
-    SHADER_STYLES, SHADER_TIERS,
+    RELEASES_PAGE_URL, SHADER_STYLES, SHADER_TIERS,
     net_api::{self, RemotePcConfig, ServerLiveStatus},
     skins::{self, FaceCache, SKIN_GROUPS},
     voice,
@@ -163,12 +163,19 @@ enum ClickAct {
     ApplyMaxFpsPreset,
     ApplyIgpuPreset,
     ApplyLowRamPreset,
+    ApplyAutoPreset,
+    ApplyPotatoPreset,
+    ApplyBalancedPreset,
+    ApplyUltraPreset,
+    InstallUpdate,
+    SendDiagnostics,
     CopyLastCrash,
     CycleMicDevice,
     ToggleOpenMic,
     ToggleMute,
     StepMicGain(i8),
     StepNoiseGate(i8),
+    ToggleNoiseCancel,
     StepSpeakerVol(i8),
     SetTeamMode(u8),
     CheckUpdates,
@@ -330,6 +337,10 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         feedback_cat: 0,
         feedback_comment: String::new(),
         last_perf_hb: Instant::now() - Duration::from_secs(10),
+        update_busy: false,
+        update_msg: None,
+        update_rx: None,
+        pending_update_restart: None,
         error: None,
     };
 
@@ -337,7 +348,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         app.auto_join_at = Some(Instant::now() + Duration::from_secs(3));
     }
 
-    horizon_client::hud::GUI_SCALE.store(1, Ordering::Relaxed);
+    horizon_client::hud::GUI_SCALE.store(0, Ordering::Relaxed);
     EventLoop::new()?.run_app(&mut app)?;
     if let Some(err) = app.error.take() {
         return Err(err);
@@ -549,6 +560,10 @@ struct PcLauncherApp {
     feedback_cat: u8,
     feedback_comment: String,
     last_perf_hb: Instant,
+    update_busy: bool,
+    update_msg: Option<String>,
+    update_rx: Option<Receiver<std::result::Result<freedom_pc::updater::PreparedUpdate, String>>>,
+    pending_update_restart: Option<freedom_pc::updater::PreparedUpdate>,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -562,6 +577,151 @@ impl PcLauncherApp {
         self.renderer
             .as_ref()
             .map_or([1160, 720], |r| [r.config.width, r.config.height])
+    }
+
+    /// Launcher layout canvas: fixed 1160x720 design units scaled uniformly to the
+    /// real window in physical pixels. Drawing and hit-testing use this same scale.
+    fn ui_batch(size: [u32; 2]) -> HudBatch {
+        let mut batch = HudBatch::new(size);
+        let sw = size[0].max(1) as f32;
+        let sh = size[1].max(1) as f32;
+        let scale = (sw / 1160.0).min(sh / 720.0).clamp(0.4, 4.0);
+        batch.scale = scale;
+        batch.width = sw / scale;
+        batch.height = sh / scale;
+        batch
+    }
+
+    fn fit_window_size(monitor: Option<(u32, u32, f64)>) -> winit::dpi::LogicalSize<f64> {
+        let (mut w, mut h) = (1160.0_f64, 720.0_f64);
+        if let Some((mw, mh, factor)) = monitor {
+            let logical_w = mw as f64 / factor.max(0.5);
+            let logical_h = mh as f64 / factor.max(0.5);
+            w = (logical_w - 60.0).clamp(760.0, 1160.0);
+            h = (logical_h - 110.0).clamp(520.0, 720.0);
+        }
+        winit::dpi::LogicalSize::new(w, h)
+    }
+
+    fn hardware_ram_gb() -> u64 {
+        (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64
+    }
+
+    /// Applies a complete graphics profile tuned for 2 GB, 8 GB or 12 GB+ PCs.
+    fn apply_preset_profile(&mut self, requested: &str) {
+        let ram_gb = Self::hardware_ram_gb();
+        let mode = if requested == "auto" {
+            if ram_gb > 0 && ram_gb <= 3 {
+                "potato"
+            } else if ram_gb > 0 && ram_gb <= 6 {
+                "lite"
+            } else if ram_gb >= 11 {
+                "ultra"
+            } else {
+                "balanced"
+            }
+        } else {
+            requested
+        };
+        self.cfg.graphics_api = "auto".to_owned();
+        self.cfg.present_mode = "auto".to_owned();
+        self.cfg.pipeline_cache = true;
+        self.cfg.cave_culling = true;
+        match mode {
+            "potato" => {
+                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_tier = 0; // Fast: shadowless real WGSL shader
+                self.cfg.shader_style = 0;
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.visual_polish = false;
+                self.cfg.render_scale = 75;
+                self.cfg.max_fps = 60;
+                self.cfg.render_distance = 4;
+                self.cfg.simulation_distance = 4;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = false;
+                self.cfg.show_corner_minimap = false;
+                self.cfg.models_quality = 1;
+                self.cfg.show_perf_profiler = false;
+            }
+            "lite" => {
+                // 4-6 GB PCs (incl. 4 GB Intel HD 4000 iGPU): Fast real shader without
+                // shadows, full 100% native scale, shorter RD and entity culling.
+                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_tier = 0;
+                self.cfg.shader_style = 0;
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.visual_polish = false;
+                self.cfg.render_scale = 100;
+                self.cfg.max_fps = 60;
+                self.cfg.render_distance = 6;
+                self.cfg.simulation_distance = 5;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = false;
+                self.cfg.show_corner_minimap = false;
+                self.cfg.models_quality = 1;
+                self.cfg.show_perf_profiler = false;
+            }
+            "ultra" => {
+                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_tier = 2;
+                self.cfg.shader_style = 1;
+                self.cfg.waving_world = true;
+                self.cfg.bloom = true;
+                self.cfg.visual_polish = true;
+                self.cfg.render_scale = 100;
+                self.cfg.max_fps = 0;
+                self.cfg.render_distance = 12;
+                self.cfg.simulation_distance = 10;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
+                self.cfg.show_corner_minimap = true;
+                self.cfg.models_quality = 3;
+            }
+            _ => {
+                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_tier = 1; // Balanced: 512px shadows
+                self.cfg.shader_style = 0;
+                self.cfg.waving_world = false;
+                self.cfg.bloom = false;
+                self.cfg.visual_polish = false;
+                self.cfg.render_scale = 100;
+                self.cfg.max_fps = 0;
+                self.cfg.render_distance = 8;
+                self.cfg.simulation_distance = 8;
+                self.cfg.entity_culling = false;
+                self.cfg.shadow_cache = false;
+                self.cfg.show_corner_minimap = true;
+                self.cfg.models_quality = 0;
+            }
+        }
+        self.cfg.perf_profile_version = 4;
+        self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
+        self.cfg.save(&self.home);
+        let note = match mode {
+            "potato" => "2 GB Lite applied: Fast real shader, 75% scale, RD 4, 60 FPS cap, entity culling",
+            "lite" => "4-6 GB Auto Lite applied: Fast shader (no shadows), 100% scale, RD 6, entity culling",
+            "ultra" => "12 GB+ Ultra applied: Native Ultra shader, shadows + mirror, RD 12",
+            _ => "Balanced applied: Native Balanced shader, 100% scale, RD 8",
+        };
+        self.show_toast(note, EMERALD);
+    }
+
+    fn shader_error(&self) -> Option<String> {
+        let text = std::fs::read_to_string(
+            self.home
+                .join("shaderpacks")
+                .join(freedom_pc::SHADER_ERROR_FILE),
+        )
+        .ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(700).collect())
+        }
     }
 
     fn refresh_shader_packs(&mut self) {
@@ -757,6 +917,34 @@ impl PcLauncherApp {
         }
         while let Ok(msg) = self.skin_rx.try_recv() {
             self.show_toast(msg, EMERALD);
+        }
+        if let Some(rx) = self.update_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(update)) => {
+                    self.update_busy = false;
+                    self.update_rx = None;
+                    self.update_msg = Some(format!("Verified PC v{} — restarting into the new version...", update.version));
+                    self.pending_update_restart = Some(update);
+                    self.dirty = true;
+                }
+                Ok(Err(e)) => {
+                    self.update_busy = false;
+                    self.update_rx = None;
+                    self.update_msg = Some(e.clone());
+                    self.show_toast(format!("Update failed: {e}"), CORAL);
+                    self.dirty = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.update_rx = Some(rx);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.update_busy = false;
+                    self.update_rx = None;
+                    self.update_msg = Some("Update download stopped unexpectedly".to_owned());
+                    self.show_toast("Update download stopped unexpectedly", CORAL);
+                    self.dirty = true;
+                }
+            }
         }
         if self.last_status_poll.elapsed() >= Duration::from_secs(20) {
             self.last_status_poll = Instant::now();
@@ -1051,8 +1239,14 @@ impl PcLauncherApp {
             }
         });
         ui.set_stagger_transition(1.0, 0.0, 0.0);
-        // Drop any clickable hit regions that scrolled up behind the header bar
-        self.hits.retain(|(r, _)| r[0] < cx || r[1] >= 58.0);
+        // Drop clickable hit regions outside the visible content viewport or sidebar.
+        self.hits.retain(|(r, _)| {
+            if r[0] + r[2] <= cx + 0.5 {
+                r[1] >= 0.0 && r[1] < h
+            } else {
+                r[0] >= cx && r[1] >= 58.0 && r[1] < h - 4.0
+            }
+        });
 
         // Crisp top header bar with page icon tile
         ui.fill(cx, 0.0, cw, 58.0, BG_HEADER);
@@ -1067,7 +1261,11 @@ impl PcLauncherApp {
         let (st_col, st_txt) = match &self.status {
             Some(s) if s.online => (
                 EMERALD,
-                format!("{} / {} online • {} ms", s.players_online, s.max_players, s.ping_ms),
+                if s.ping_ms >= 0 {
+                    format!("{} / {} online • {} ms", s.players_online, s.max_players, s.ping_ms)
+                } else {
+                    format!("{} / {} online • -- ms", s.players_online, s.max_players)
+                },
             ),
             Some(_) => (CORAL, "Server offline".to_owned()),
             None => (TEXT_MUTED, "Checking server...".to_owned()),
@@ -1606,6 +1804,16 @@ impl PcLauncherApp {
         self.btn(ui, x + w - 62.0, ry + 8.0, 48.0, 30.0, "+", false, None, ClickAct::StepFog(1));
         ry += 62.0;
 
+        if let Some(err) = self.shader_error() {
+            ui.rounded(x, ry, w, 58.0, 10.0, CORAL_BG);
+            ui.border(x, ry, w, 58.0, 10.0, CORAL);
+            ui.text(Face::SemiBold, 11.0, x + 14.0, ry + 8.0, CORAL, "Last shader error (pack fell back to vanilla)");
+            let l1 = ui.fit_text(Face::Mono, 10.0, &err, w - 28.0);
+            ui.text(Face::Mono, 10.0, x + 14.0, ry + 27.0, TEXT_SEC, &l1);
+            ui.text(Face::Regular, 9.0, x + 14.0, ry + 42.0, TEXT_MUTED, "Fix or replace the pack, or switch to Freedom Native / OFF. Full details are in logs/latest.log.");
+            ry += 68.0;
+        }
+
         // Java (.zip / Iris / OptiFine) & Native shader packs browser
         ui.text(Face::SemiBold, 14.5, x, ry + 2.0, TEXT, "Installed Shader Packs");
         if w >= 680.0 {
@@ -1615,7 +1823,7 @@ impl PcLauncherApp {
         self.btn(ui, x + w - 186.0, ry, 112.0, 32.0, "Open Folder", false, Some(Icon::Folder), ClickAct::OpenShaderDir);
         self.btn(ui, x + w - 64.0, ry, 64.0, 32.0, "Refresh", false, None, ClickAct::RefreshShaders);
         ry += 38.0;
-        ui.text(
+    ui.text(
             Face::Regular,
             10.5,
             x,
@@ -1680,7 +1888,7 @@ impl PcLauncherApp {
         self.btn(ui, x + 366.0, ry, 130.0, 34.0, "Modrinth", false, None, ClickAct::OpenUrl("https://modrinth.com/".to_owned()));
         ry += 46.0;
 
-        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Installed Mods (horizon-mods/)");
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Installed Mods");
         ry += 22.0;
         let mut mods: Vec<String> = std::fs::read_dir(self.home.join("horizon-mods"))
             .map(|rd| {
@@ -1785,20 +1993,48 @@ impl PcLauncherApp {
 
     fn draw_graphics(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let mut ry = y;
-        self.btn(ui, x, ry, 186.0, 32.0, "Smooth (Auto Fast)", true, None, ClickAct::ApplyIgpuPreset);
-        self.btn(ui, x + 196.0, ry, 198.0, 32.0, "MAX FPS (Vanilla Uncap)", false, None, ClickAct::ApplyMaxFpsPreset);
-        self.btn(ui, x + 404.0, ry, 174.0, 32.0, "4 GB Safe Preset", false, None, ClickAct::ApplyLowRamPreset);
-        let total_gb = (freedom_pc::system_total_ram_mb() as f32 / 1024.0).round() as u64;
-        if total_gb > 0 && w >= 720.0 {
-            ui.text(Face::Mono, 10.0, x + 590.0, ry + 9.0, TEXT_MUTED, &format!("~{total_gb} GB RAM"));
+        let total_gb = Self::hardware_ram_gb();
+        let profile = if total_gb == 0 {
+            "Auto".to_owned()
+        } else if total_gb <= 3 {
+            format!("~{total_gb} GB RAM: 2 GB Lite recommended")
+        } else if total_gb <= 6 {
+            format!("~{total_gb} GB RAM: Balanced recommended")
+        } else if total_gb < 11 {
+            format!("~{total_gb} GB RAM: Balanced / Ultra")
+        } else {
+            format!("~{total_gb} GB RAM: Ultra recommended")
+        };
+        ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, &profile);
+        ry += 20.0;
+        let preset_gap = 8.0;
+        let pw = ((w - preset_gap * 3.0) / 4.0).clamp(112.0, 188.0);
+        let presets = [
+            ("Auto (Best for PC)", ClickAct::ApplyAutoPreset),
+            ("2 GB Lite + Shader", ClickAct::ApplyPotatoPreset),
+            ("Balanced 8 GB", ClickAct::ApplyBalancedPreset),
+            ("12 GB+ Ultra", ClickAct::ApplyUltraPreset),
+        ];
+        for (i, (label, act)) in presets.into_iter().enumerate() {
+            self.btn(ui, x + i as f32 * (pw + preset_gap), ry, pw, 32.0, label, i == 0, None, act);
         }
         ry += 44.0;
 
         ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Graphics Backend");
         let mut bx = x;
-        for (id, label) in [("auto", "Auto"), ("vulkan", "Vulkan"), ("dx12", "DX12"), ("opengl", "OpenGL")] {
+        let mut api_choices: Vec<(&str, &str)> = vec![("auto", "Auto"), ("vulkan", "Vulkan"), ("opengl", "OpenGL")];
+        if cfg!(windows) {
+            api_choices.insert(2, ("dx12", "DX12"));
+        }
+        if cfg!(target_os = "macos") {
+            api_choices = vec![("auto", "Metal (Auto)")];
+        }
+        for (id, label) in api_choices {
             self.chip(ui, bx, ry + 20.0, 100.0, 30.0, label, self.cfg.graphics_api == id, ClickAct::SetApi(id.to_owned()));
             bx += 110.0;
+        }
+        if cfg!(target_os = "macos") {
+            ui.text(Face::Regular, 10.0, bx + 4.0, ry + 28.0, TEXT_MUTED, "macOS uses Metal");
         }
         ry += 58.0;
 
@@ -1896,6 +2132,8 @@ impl PcLauncherApp {
         self.toggle_row(ui, x, ry, w, "Open-Mic Mode (Off = Push-to-Talk 'V')", "Toggle between hold-to-talk (V) and always-listening voice", self.cfg.voice_open_mic, ClickAct::ToggleOpenMic);
         ry += 54.0;
         self.toggle_row(ui, x, ry, w, "Start Muted (Hotkey 'M')", "Mute outgoing microphone audio across all servers", self.cfg.voice_muted, ClickAct::ToggleMute);
+        ry += 54.0;
+        self.toggle_row(ui, x, ry, w, "Noise Cancellation", "Spectral noise suppression: removes fans, AC, keyboard and wind", self.cfg.voice_noise_cancel, ClickAct::ToggleNoiseCancel);
         ry += 58.0;
 
         for (label, val_txt, act_m, act_p) in [
@@ -1930,9 +2168,24 @@ impl PcLauncherApp {
     }
 
     fn draw_updates(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
-        ui.rounded(x, y, w, 148.0, 12.0, BG_CARD);
-        ui.border(x, y, w, 148.0, 12.0, BORDER_SUBTLE);
-        ui.text(Face::SemiBold, 16.0, x + 18.0, y + 16.0, TEXT, &format!("Installed: Freedom SMP PC v{LAUNCHER_VERSION}"));
+        let asset = self.remote_cfg.as_ref().and_then(|rc| rc.platform_update_asset());
+        let update_ready = self
+            .remote_cfg
+            .as_ref()
+            .is_some_and(|rc| rc.update_available);
+        ui.rounded(x, y, w, 182.0, 12.0, BG_CARD);
+        ui.border(x, y, w, 182.0, 12.0, BORDER_SUBTLE);
+        ui.text(
+            Face::SemiBold,
+            16.0,
+            x + 18.0,
+            y + 16.0,
+            TEXT,
+            &format!(
+                "Installed: Freedom SMP PC v{LAUNCHER_VERSION}  •  {}",
+                RemotePcConfig::platform_tag()
+            ),
+        );
         let (col, msg) = match &self.remote_cfg {
             Some(rc) if rc.update_available => (EMERALD, format!("New version available: PC v{} — {}", rc.pc_version, rc.pc_changelog)),
             Some(rc) if !rc.pc_version.is_empty() => (EMERALD, format!("Up to date (latest remote: v{})", rc.pc_version)),
@@ -1940,20 +2193,40 @@ impl PcLauncherApp {
             None => (TEXT_MUTED, "Checking freedom-smp-config config.json...".to_owned()),
         };
         let fit = ui.fit_text(Face::Regular, 11.5, &msg, w - 36.0);
-        ui.text(Face::Regular, 11.5, x + 18.0, y + 48.0, col, &fit);
-        self.btn(ui, x + 18.0, y + 88.0, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
-        if let Some(rc) = &self.remote_cfg {
-            let url = if cfg!(target_os = "windows") {
-                rc.pc_windows_url.clone()
+        ui.text(Face::Regular, 11.5, x + 18.0, y + 46.0, col, &fit);
+        if let Some(status) = &self.update_msg {
+            let sfit = ui.fit_text(Face::Mono, 10.0, status, w - 36.0);
+            ui.text(Face::Mono, 10.0, x + 18.0, y + 68.0, if self.update_busy { SKY } else { TEXT_SEC }, &sfit);
+        } else {
+            ui.text(
+                Face::Regular,
+                10.5,
+                x + 18.0,
+                y + 68.0,
+                TEXT_MUTED,
+                "One-click update downloads the official archive, requires a matching SHA-256, then restarts automatically.",
+            );
+        }
+        self.btn(ui, x + 18.0, y + 94.0, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
+        if let Some((url, _)) = &asset {
+            if update_ready {
+                let label = if self.update_busy { "Downloading Update..." } else { "Install Update" };
+                self.btn(ui, x + 170.0, y + 94.0, 170.0, 34.0, label, true, None, ClickAct::InstallUpdate);
+                self.btn(ui, x + 350.0, y + 94.0, 138.0, 34.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
             } else {
-                rc.pc_linux_url.clone()
-            };
-            if !url.is_empty() {
-                self.btn(ui, x + 170.0, y + 88.0, 180.0, 34.0, "Download Release", true, None, ClickAct::OpenUrl(url));
+                self.btn(ui, x + 170.0, y + 94.0, 170.0, 34.0, "Download Release", false, None, ClickAct::OpenUrl(url.clone()));
             }
         }
+        ui.text(
+            Face::Regular,
+            10.0,
+            x + 18.0,
+            y + 142.0,
+            TEXT_MUTED,
+            "Remote upgrades: update checks, server endpoints, announcements and maintenance flags are pushed from config.json.",
+        );
 
-        let r2 = y + 166.0;
+        let r2 = y + 198.0;
         ui.rounded(x, r2, w, 108.0, 11.0, BG_CARD);
         ui.border(x, r2, w, 108.0, 11.0, BORDER_SUBTLE);
         ui.text(Face::SemiBold, 13.5, x + 18.0, r2 + 14.0, TEXT, "FreedomBridge.jar Plugin (for External Server Owners)");
@@ -2000,6 +2273,8 @@ impl PcLauncherApp {
         ui.text(Face::Regular, 11.0, fbox[0] + 10.0, fbox[1] + 9.0, f_col, &f_fit);
         self.hits.push((fbox, ClickAct::FocusField(EditField::FeedbackComment)));
         self.btn(ui, x + 18.0, r3 + 136.0, 150.0, 30.0, "Send Report", true, None, ClickAct::SendFeedback);
+        self.btn(ui, x + 178.0, r3 + 136.0, 190.0, 30.0, "Send Game Diagnostics", false, None, ClickAct::SendDiagnostics);
+        self.btn(ui, x + 378.0, r3 + 136.0, 130.0, 30.0, "Open Logs", false, None, ClickAct::OpenGameDir);
     }
 
     fn apply_action(&mut self, act: ClickAct, event_loop: &ActiveEventLoop) {
@@ -2047,6 +2322,11 @@ impl PcLauncherApp {
             }
             ClickAct::SetShaderPack(name) => {
                 self.cfg.shader_pack = name.clone();
+                let _ = std::fs::remove_file(
+                    self.home
+                        .join("shaderpacks")
+                        .join(freedom_pc::SHADER_ERROR_FILE),
+                );
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
                 if name.is_empty() {
@@ -2265,6 +2545,17 @@ impl PcLauncherApp {
                 self.cfg.save(&self.home);
                 self.show_toast("Applied 4 GB Safe Preset (Vanilla, 100% Native, Auto, RD 5)", EMERALD);
             }
+            ClickAct::ApplyAutoPreset => {
+                let ram_gb = Self::hardware_ram_gb();
+                self.apply_preset_profile("auto");
+                self.show_toast(
+                    format!("Auto preset applied for {ram_gb} GB RAM PC (you can retune below)"),
+                    EMERALD,
+                );
+            }
+            ClickAct::ApplyPotatoPreset => self.apply_preset_profile("potato"),
+            ClickAct::ApplyBalancedPreset => self.apply_preset_profile("balanced"),
+            ClickAct::ApplyUltraPreset => self.apply_preset_profile("ultra"),
             ClickAct::CopyLastCrash => {
                 if let Some((_, body)) = &self.last_crash {
                     if freedom_pc::copy_to_clipboard(body) {
@@ -2327,6 +2618,14 @@ impl PcLauncherApp {
                 self.cfg.voice_noise_gate = (self.cfg.voice_noise_gate + d as f32 * 0.005).clamp(0.0, 0.25);
                 self.cfg.save(&self.home);
             }
+            ClickAct::ToggleNoiseCancel => {
+                self.cfg.voice_noise_cancel = !self.cfg.voice_noise_cancel;
+                self.cfg.save(&self.home);
+                self.show_toast(
+                    if self.cfg.voice_noise_cancel { "Noise Cancellation ON" } else { "Noise Cancellation OFF" },
+                    if self.cfg.voice_noise_cancel { EMERALD } else { TEXT_SEC },
+                );
+            }
             ClickAct::StepSpeakerVol(d) => {
                 self.cfg.voice_speaker_vol = (self.cfg.voice_speaker_vol + d as f32 * 0.1).clamp(0.0, 2.0);
                 self.cfg.save(&self.home);
@@ -2337,7 +2636,79 @@ impl PcLauncherApp {
             }
             ClickAct::CheckUpdates => {
                 spawn_remote_cfg_fetch(self.cfg_tx.clone());
+                self.update_msg = None;
                 self.show_toast("Checking freedom-smp-config...", SKY);
+            }
+            ClickAct::InstallUpdate => {
+                if self.update_busy {
+                    self.show_toast("Update download is already running...", SKY);
+                    return;
+                }
+                let Some(rc) = self.remote_cfg.clone() else {
+                    self.show_toast("No remote update info yet — click Check Again", CORAL);
+                    return;
+                };
+                let Some((url, sha)) = rc.platform_update_asset() else {
+                    self.show_toast("No update archive listed for this platform", CORAL);
+                    return;
+                };
+                self.update_busy = true;
+                self.update_msg = Some(format!("Downloading & verifying PC v{}...", rc.pc_version));
+                let (tx, rx) = mpsc::channel();
+                self.update_rx = Some(rx);
+                let version = rc.pc_version.clone();
+                self.show_toast("Downloading update...", SKY);
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-update".into())
+                    .spawn(move || {
+                        let res = freedom_pc::updater::prepare_update(&url, &sha, &version);
+                        let _ = tx.send(res);
+                    });
+            }
+            ClickAct::SendDiagnostics => {
+                let home = self.home.clone();
+                let host = self.cfg.security_udp_host.clone();
+                let port = self.cfg.security_udp_port;
+                let user = self.cfg.username.clone();
+                let gpu = self.renderer.as_ref().map_or_else(String::new, |r| r.info.name.clone());
+                let backend = self.renderer.as_ref().map_or_else(String::new, |r| format!("{:?}", r.info.backend));
+                let shader = self.cfg.shader_pack.clone();
+                let rd = self.cfg.render_distance;
+                let scale = self.cfg.render_scale;
+                let pm = self.cfg.present_mode.clone();
+                let ram_gb = Self::hardware_ram_gb();
+                let profile = if ram_gb > 0 && ram_gb <= 3 {
+                    "2GB-Lite"
+                } else if ram_gb > 0 && ram_gb <= 6 {
+                    "Balanced"
+                } else if ram_gb >= 12 {
+                    "12GB-Ultra"
+                } else {
+                    "Auto"
+                };
+                let shader_err = self
+                    .shader_error()
+                    .unwrap_or_default()
+                    .replace('\\', " ")
+                    .replace('"', " ")
+                    .replace(['\n', '\r'], " ");
+                let cpu = freedom_pc::detect_cpu_model().replace('"', "'");
+                let perf = format!(
+                    "{{\"source\":\"launcher-diagnostics\",\"ram_profile\":\"{profile}\",\"ram_total_gb\":{ram_gb},\"cpu\":\"{cpu}\",\"cores\":{},\"shader_error\":\"{}\",\"packs\":{},\"last_crash\":{}}}",
+                    freedom_pc::detect_cpu_cores(),
+                    shader_err.chars().take(300).collect::<String>(),
+                    self.shader_packs.len(),
+                    self.last_crash.is_some(),
+                );
+                self.show_toast("Sending game diagnostics (specs + logs + settings)...", EMERALD);
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-diagnostics".into())
+                    .spawn(move || {
+                        let _ = net_api::send_user_feedback(
+                            &home, &host, port, &user, &gpu, &backend, &shader,
+                            rd, scale, &pm, "Other", "Automatic game diagnostics report", &perf,
+                        );
+                    });
             }
             ClickAct::OpenUrl(url) => freedom_pc::open_uri(&url),
             ClickAct::CopyText(txt, note) => {
@@ -2430,7 +2801,7 @@ impl PcLauncherApp {
     }
 
     fn draw(&mut self) {
-        let mut batch = HudBatch::new(self.size());
+        let mut batch = Self::ui_batch(self.size());
         let cursor = (
             self.pointer.0 as f32 / batch.scale,
             self.pointer.1 as f32 / batch.scale,
@@ -2514,11 +2885,15 @@ impl ApplicationHandler for PcLauncherApp {
         if self.window.is_some() {
             return;
         }
+        let monitor = event_loop.primary_monitor().map(|m| {
+            let s = m.size();
+            (s.width, s.height, m.scale_factor())
+        });
         let attrs = Window::default_attributes()
             .with_title("Freedom SMP Launcher — PC Edition")
             .with_window_icon(horizon_client::window::icon())
-            .with_inner_size(winit::dpi::LogicalSize::new(1160.0, 720.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(880.0, 560.0));
+            .with_inner_size(Self::fit_window_size(monitor))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 480.0));
         let made = event_loop.create_window(attrs).map_err(Into::into).and_then(|w| {
             let w = Arc::new(w);
             let r = loading_renderer(
@@ -2588,11 +2963,11 @@ impl ApplicationHandler for PcLauncherApp {
                 button: MouseButton::Left,
                 ..
             } => {
-                let batch = HudBatch::new(self.size());
-                let density = (batch.width * batch.scale / 1040.0)
-                    .min(batch.height * batch.scale / 700.0)
-                    .clamp(1.0, 4.0);
-                let cursor = (self.pointer.0 as f32 / density, self.pointer.1 as f32 / density);
+                let batch = Self::ui_batch(self.size());
+                let cursor = (
+                    self.pointer.0 as f32 / batch.scale,
+                    self.pointer.1 as f32 / batch.scale,
+                );
                 let hit = self
                     .hits
                     .iter()
@@ -2752,6 +3127,20 @@ impl ApplicationHandler for PcLauncherApp {
                             &gpu, &backend, fps, rd, scale, &pm, &shader,
                         );
                     });
+            }
+        }
+        // Apply a downloaded update: spawn the swap helper, then exit this process.
+        if let Some(update) = self.pending_update_restart.take() {
+            match freedom_pc::updater::launch_swap_and_restart(&update) {
+                Ok(()) => {
+                    log::info!("[FreedomPC] Update v{} staged; restarting via swap helper", update.version);
+                    event_loop.exit();
+                    return;
+                }
+                Err(e) => {
+                    self.update_msg = Some(format!("Update staged, but restart failed: {e}"));
+                    self.show_toast(format!("Update restart failed: {e}"), CORAL);
+                }
             }
         }
         // Only redraw when state changed (or installing / smoke test) — zero idle burn on 4 GB PCs!

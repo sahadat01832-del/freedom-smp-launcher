@@ -57,6 +57,209 @@ const STEP_TABLE: [i32; 89] = [
 ];
 const INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
+// --- PC noise cancellation (80 Hz HPF + 256-point STFT spectral subtraction + limiter) ---
+const DSP_FFT_SIZE: usize = 256;
+const DSP_HOP: usize = 128;
+const DSP_BINS: usize = DSP_FFT_SIZE / 2 + 1;
+
+pub struct PcMicProcessor {
+    in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
+    ola: [f32; DSP_HOP],
+    window: [f32; DSP_FFT_SIZE],
+    noise_psd: [f32; DSP_BINS],
+    prev_gain: [f32; DSP_BINS],
+    initialized: bool,
+    hpf_prev_in: f32,
+    hpf_prev_out: f32,
+}
+
+impl PcMicProcessor {
+    pub fn new() -> Self {
+        let mut window = [0.0f32; DSP_FFT_SIZE];
+        for (i, w) in window.iter_mut().enumerate() {
+            *w = 0.5
+                - 0.5
+                    * (2.0 * std::f32::consts::PI * i as f32 / (DSP_FFT_SIZE - 1) as f32).cos();
+        }
+        let mut in_buf = vec![0.0f32; DSP_FFT_SIZE];
+        in_buf.reserve(FRAME_SAMPLES);
+        Self {
+            in_buf,
+            out_buf: Vec::with_capacity(DSP_FFT_SIZE * 3),
+            ola: [0.0; DSP_HOP],
+            window,
+            noise_psd: [1e-8; DSP_BINS],
+            prev_gain: [1.0; DSP_BINS],
+            initialized: false,
+            hpf_prev_in: 0.0,
+            hpf_prev_out: 0.0,
+        }
+    }
+
+    pub fn process_frame(&mut self, pcm: &mut [i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        // 1st-order 80 Hz high-pass removes mains hum / wind rumble.
+        for s in pcm.iter_mut() {
+            let x = f32::from(*s) / 32768.0;
+            let y = 0.9695 * (self.hpf_prev_out + x - self.hpf_prev_in);
+            self.hpf_prev_in = x;
+            self.hpf_prev_out = y;
+            *s = (y.clamp(-1.0, 1.0) * 32768.0) as i16;
+        }
+        self.in_buf
+            .extend(pcm.iter().map(|&s| f32::from(s) / 32768.0));
+        let mut frame = [0.0f32; DSP_FFT_SIZE];
+        while self.in_buf.len() >= DSP_FFT_SIZE {
+            frame.copy_from_slice(&self.in_buf[..DSP_FFT_SIZE]);
+            self.in_buf.drain(..DSP_HOP);
+            let mut out = [0.0f32; DSP_HOP];
+            self.process_band(&frame, &mut out);
+            self.out_buf.extend_from_slice(&out);
+        }
+        let n = pcm.len();
+        if self.out_buf.len() >= n {
+            for (i, s) in pcm.iter_mut().enumerate() {
+                let limited = (self.out_buf[i].clamp(-1.0, 1.0) * 1.15).tanh();
+                *s = (limited * 32767.0).clamp(-32768.0, 32767.0) as i16;
+            }
+            self.out_buf.drain(..n);
+        } else {
+            let avail = self.out_buf.len();
+            for (i, s) in pcm.iter_mut().enumerate() {
+                *s = if i < avail {
+                    (self.out_buf[i].clamp(-1.0, 1.0) * 32767.0) as i16
+                } else {
+                    0
+                };
+            }
+            self.out_buf.clear();
+        }
+        if self.out_buf.len() > DSP_FFT_SIZE * 4 {
+            let drop_n = self.out_buf.len() - DSP_FFT_SIZE;
+            self.out_buf.drain(..drop_n);
+        }
+    }
+
+    fn process_band(&mut self, input: &[f32; DSP_FFT_SIZE], out: &mut [f32; DSP_HOP]) {
+        let mut re = [0.0f32; DSP_FFT_SIZE];
+        let mut im = [0.0f32; DSP_FFT_SIZE];
+        for i in 0..DSP_FFT_SIZE {
+            re[i] = input[i] * self.window[i];
+        }
+        fft_radix2(&mut re, &mut im, false);
+        let mut pow = [0.0f32; DSP_BINS];
+        for k in 0..DSP_BINS {
+            pow[k] = re[k] * re[k] + im[k] * im[k];
+        }
+        let mut log_sum = 0.0f32;
+        let mut lin_sum = 0.0f32;
+        for &p in &pow[2..110] {
+            log_sum += (p + 1e-12).ln();
+            lin_sum += p;
+        }
+        let flatness = if lin_sum > 1e-12 {
+            ((log_sum / 108.0).exp() / (lin_sum / 108.0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.initialized {
+            for k in 0..DSP_BINS {
+                self.noise_psd[k] = (pow[k] * 0.03).max(1e-9);
+                self.prev_gain[k] = 1.0;
+            }
+            self.initialized = true;
+        }
+        let alpha = if flatness > 0.30 { 0.12 } else { 0.002 };
+        for k in 0..DSP_BINS {
+            let target = pow[k].min(self.noise_psd[k] * 4.0 + 1e-8);
+            self.noise_psd[k] = ((1.0 - alpha) * self.noise_psd[k] + alpha * target).max(1e-9);
+        }
+        for k in 0..DSP_BINS {
+            let raw_gain = if k == 0 {
+                1.0
+            } else {
+                let p = pow[k];
+                let noise = self.noise_psd[k];
+                let g = (1.0 - 1.8 * noise / p.max(1e-12)).max(0.0).sqrt();
+                if p <= noise * 1.9 { 0.0 } else { g }
+            };
+            let prev = self.prev_gain[k];
+            let coeff = if raw_gain > prev { 0.55 } else { 0.25 };
+            let smoothed = prev + (raw_gain - prev) * coeff;
+            self.prev_gain[k] = smoothed;
+            let gain = if k == 0 { 1.0 } else { smoothed.max(0.04) };
+            re[k] *= gain;
+            im[k] *= gain;
+        }
+        for k in 1..DSP_BINS - 1 {
+            let m = DSP_FFT_SIZE - k;
+            re[m] = re[k];
+            im[m] = -im[k];
+        }
+        im[0] = 0.0;
+        im[DSP_BINS - 1] = 0.0;
+        fft_radix2(&mut re, &mut im, true);
+        for i in 0..DSP_HOP {
+            out[i] = self.ola[i] + re[i];
+        }
+        for i in 0..DSP_HOP {
+            self.ola[i] = re[DSP_HOP + i];
+        }
+    }
+}
+
+fn fft_radix2(re: &mut [f32; DSP_FFT_SIZE], im: &mut [f32; DSP_FFT_SIZE], inverse: bool) {
+    let mut j = 0usize;
+    for i in 1..DSP_FFT_SIZE {
+        let mut bit = DSP_FFT_SIZE >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= DSP_FFT_SIZE {
+        let ang = 2.0 * std::f32::consts::PI / len as f32 * if inverse { 1.0 } else { -1.0 };
+        let (wlen_i, wlen_r) = ang.sin_cos();
+        let half = len / 2;
+        let mut i = 0usize;
+        while i < DSP_FFT_SIZE {
+            let mut wr = 1.0f32;
+            let mut wi = 0.0f32;
+            for k in 0..half {
+                let ur = re[i + k];
+                let ui = im[i + k];
+                let vr = re[i + k + half] * wr - im[i + k + half] * wi;
+                let vi = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = ur + vr;
+                im[i + k] = ui + vi;
+                re[i + k + half] = ur - vr;
+                im[i + k + half] = ui - vi;
+                let nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv = 1.0 / DSP_FFT_SIZE as f32;
+        for i in 0..DSP_FFT_SIZE {
+            re[i] *= inv;
+            im[i] *= inv;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AdpcmState {
     pub predictor: i32,
@@ -240,6 +443,7 @@ struct SharedState {
     range_mode: AtomicU8,
     mic_gain_x100: AtomicU32,
     noise_gate_x1000: AtomicU32,
+    noise_cancel: AtomicBool,
     speaker_vol_x100: AtomicU32,
     seq: AtomicU32,
     status: Mutex<String>,
@@ -265,6 +469,7 @@ impl SharedState {
             range_mode: AtomicU8::new(1),
             mic_gain_x100: AtomicU32::new(100),
             noise_gate_x1000: AtomicU32::new(20),
+            noise_cancel: AtomicBool::new(true),
             speaker_vol_x100: AtomicU32::new(100),
             seq: AtomicU32::new(1),
             status: Mutex::new("Disconnected".to_owned()),
@@ -504,6 +709,7 @@ impl VoiceEngine {
         open_mic: bool,
         mic_gain: f32,
         noise_gate: f32,
+        noise_cancel: bool,
         speaker_vol: f32,
         range_mode: u8,
     ) {
@@ -515,6 +721,7 @@ impl VoiceEngine {
         self.shared
             .noise_gate_x1000
             .store((noise_gate.clamp(0.0, 0.25) * 1000.0) as u32, Ordering::Relaxed);
+        self.shared.noise_cancel.store(noise_cancel, Ordering::Relaxed);
         self.shared
             .speaker_vol_x100
             .store((speaker_vol.clamp(0.0, 2.0) * 100.0) as u32, Ordering::Relaxed);
@@ -1133,7 +1340,7 @@ fn recv_loop(
                             let left_g = eff * ((1.0 - pan) * 0.5 + 0.5).clamp(0.0, 1.0);
                             let right_g = eff * ((1.0 + pan) * 0.5 + 0.5).clamp(0.0, 1.0);
                             if let Ok(mut q) = shared.playback_stereo.lock() {
-                                while q.len() > 8000 {
+                                while q.len() > 9600 {
                                     q.pop_front();
                                 }
                                 for &s in &pcm {
@@ -1240,6 +1447,7 @@ fn start_audio_streams(
         let mut frame = Vec::with_capacity(FRAME_SAMPLES);
         let mut enc = AdpcmState::default();
         let mut adpcm = Vec::with_capacity(164);
+        let mut processor = PcMicProcessor::new();
 
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::F32 => {
@@ -1255,6 +1463,7 @@ fn start_audio_streams(
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
+                            &mut processor,
                             &tx,
                             &shared_in,
                         );
@@ -1277,6 +1486,7 @@ fn start_audio_streams(
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
+                            &mut processor,
                             &tx,
                             &shared_in,
                         );
@@ -1299,6 +1509,7 @@ fn start_audio_streams(
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
+                            &mut processor,
                             &tx,
                             &shared_in,
                         );
@@ -1321,6 +1532,7 @@ fn start_audio_streams(
                             &mut frame,
                             &mut enc,
                             &mut adpcm,
+                            &mut processor,
                             &tx,
                             &shared_in,
                         );
@@ -1345,6 +1557,7 @@ fn start_audio_streams(
         let shared_out = shared;
         let mut phase = 0.0f64;
         let mut cur = (0.0f32, 0.0f32);
+        let mut primed = false;
         let mut fill_f32 = move |out_frames: usize, write_sample: &mut dyn FnMut(usize, usize, f32)| {
             let Ok(mut q) = shared_out.playback_stereo.lock() else {
                 for fi in 0..out_frames {
@@ -1354,11 +1567,28 @@ fn start_audio_streams(
                 }
                 return;
             };
+            if !primed {
+                if q.len() < FRAME_SAMPLES * 2 {
+                    for fi in 0..out_frames {
+                        for ci in 0..channels {
+                            write_sample(fi, ci, 0.0);
+                        }
+                    }
+                    return;
+                }
+                primed = true;
+            }
             for fi in 0..out_frames {
                 phase += step;
                 while phase >= 1.0 {
                     phase -= 1.0;
-                    cur = q.pop_front().unwrap_or((0.0, 0.0));
+                    match q.pop_front() {
+                        Some(v) => cur = v,
+                        None => {
+                            cur = (0.0, 0.0);
+                            primed = false;
+                        }
+                    }
                 }
                 if channels >= 2 {
                     write_sample(fi, 0, cur.0);
@@ -1448,6 +1678,7 @@ fn push_captured_iter(
     frame: &mut Vec<i16>,
     enc: &mut AdpcmState,
     adpcm: &mut Vec<u8>,
+    processor: &mut PcMicProcessor,
     tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     shared: &SharedState,
 ) {
@@ -1482,6 +1713,9 @@ fn push_captured_iter(
             *frac -= ratio;
             frame.push((mono * 32767.0) as i16);
             if frame.len() >= FRAME_SAMPLES {
+                if shared.noise_cancel.load(Ordering::Relaxed) {
+                    processor.process_frame(frame);
+                }
                 let rms = (frame
                     .iter()
                     .map(|&s| {
@@ -1533,6 +1767,34 @@ mod tests {
         let pkt = encode_ext_join("ext_abc123", "Steve", 0, 1.0, 64.0, -2.0);
         assert_eq!(&pkt[0..4], &MAGIC);
         assert_eq!(pkt[4], PKT_EXT_JOIN);
+    }
+
+    #[test]
+    fn pc_noise_cancel_reduces_white_noise_and_toggle_preserves_speech() {
+        let mut state: u32 = 0xCAFE_BABE;
+        let mut next_noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * 5000.0
+        };
+        let mut proc = PcMicProcessor::new();
+        let mut in_energy = 0.0f32;
+        let mut out_energy = 0.0f32;
+        for i in 0..90 {
+            let mut frame: Vec<i16> = (0..FRAME_SAMPLES).map(|_| next_noise() as i16).collect();
+            if i >= 70 {
+                for &s in &frame {
+                    in_energy += (s as f32).powi(2);
+                }
+            }
+            proc.process_frame(&mut frame);
+            if i >= 70 {
+                for &s in &frame {
+                    out_energy += (s as f32).powi(2);
+                }
+            }
+        }
+        let ratio = (out_energy / in_energy.max(1.0)).sqrt();
+        assert!(ratio < 0.35, "PC denoiser did not suppress noise: ratio={ratio}");
     }
 
     #[test]

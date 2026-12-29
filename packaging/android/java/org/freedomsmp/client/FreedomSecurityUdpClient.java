@@ -99,6 +99,16 @@ public final class FreedomSecurityUdpClient {
 
     private FreedomSecurityUdpClient() {}
 
+    /** Resolves a host and prefers IPv4 (Playit UDP tunnels are IPv4-only on some networks). */
+    private static InetAddress resolveIpv4First(String host) throws IOException {
+        InetAddress[] all = InetAddress.getAllByName(host.trim());
+        for (InetAddress a : all) {
+            if (a instanceof java.net.Inet4Address) return a;
+        }
+        if (all.length == 0) throw new java.net.UnknownHostException(host);
+        return all[0];
+    }
+
     /**
      * Parses a "udp://host:port" URL into host and port, or returns null if invalid.
      */
@@ -243,7 +253,7 @@ public final class FreedomSecurityUdpClient {
 
         InetAddress address;
         try {
-            address = InetAddress.getByName(host.trim());
+            address = resolveIpv4First(host);
         } catch (Throwable err) {
             return null;
         }
@@ -358,7 +368,7 @@ public final class FreedomSecurityUdpClient {
 
         InetAddress address;
         try {
-            address = InetAddress.getByName(host.trim());
+            address = resolveIpv4First(host);
         } catch (Throwable err) {
             return null;
         }

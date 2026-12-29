@@ -165,6 +165,12 @@ impl Game<'_> {
                     now.elapsed().as_millis()
                 );
                 horizon_client::freedom_bridge::set_shader_runtime_status("Active (Native WGSL)");
+                let err_file = path
+                    .parent()
+                    .map(|d| d.join(horizon_client::freedom_pc::SHADER_ERROR_FILE));
+                if let Some(err_file) = err_file {
+                    let _ = std::fs::remove_file(err_file);
+                }
                 if reload {
                     self.system_message(Text::literal(format!(
                         "Shader {} active (Native WGSL)",
@@ -197,6 +203,15 @@ impl Game<'_> {
                 self.native_shaders.picked.clear();
                 let status = format!("Shader Error: {first_err}");
                 horizon_client::freedom_bridge::set_shader_runtime_status(&status);
+                let err_file = path
+                    .parent()
+                    .map(|d| d.join(horizon_client::freedom_pc::SHADER_ERROR_FILE));
+                if let Some(err_file) = err_file {
+                    let _ = std::fs::write(
+                        &err_file,
+                        format!("{name}: {}", err_summary.chars().take(700).collect::<String>()),
+                    );
+                }
                 self.system_message(Text::literal(format!(
                     "Shader pack {name} failed: {first_err}"
                 )));

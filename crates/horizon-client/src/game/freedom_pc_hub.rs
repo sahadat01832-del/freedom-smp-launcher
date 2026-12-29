@@ -790,6 +790,7 @@ fn draw_voice_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
         draw_btn(ui, st, [cx + 190.0, ry, 40.0, 24.0], "-", BG_BTN, TEXT, act_m);
         draw_btn(ui, st, [cx + 238.0, ry, 40.0, 24.0], "+", BG_BTN, TEXT, act_p);
     }
+    draw_btn(ui, st, [cx + 320.0, cy + 82.0, 190.0, 24.0], if st.cfg.voice_noise_cancel { "Noise Cancel: ON" } else { "Noise Cancel: OFF" }, if st.cfg.voice_noise_cancel { EMERALD } else { BG_CARD }, if st.cfg.voice_noise_cancel { ON_ACCENT } else { TEXT }, HitAct::ToggleNoiseCancel);
     let hint = format!("Range: {}  |  Team: {}", if st.cfg.voice_range_mode == 2 { "Megaphone" } else if st.cfg.voice_range_mode == 0 { "Whisper" } else { "Normal" }, if st.cfg.voice_team_name.is_empty() { "None" } else { &st.cfg.voice_team_name });
     let hint_line = ui.fit_text(Face::Mono, 9.0, &hint, cw);
     ui.text(Face::Mono, 9.0, cx, cy + 196.0, TEXT_SEC, &hint_line);

@@ -3,13 +3,19 @@ package org.freedomsmp.client;
 import android.util.Log;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.Inet6Address;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -59,6 +65,7 @@ public final class FreedomExternalVoiceClient {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicInteger seq = new AtomicInteger(1);
+    private final AtomicInteger generation = new AtomicInteger(0);
     private volatile DatagramSocket socket;
     private volatile InetSocketAddress relayAddr;
     private volatile String activeRoom = "";
@@ -67,8 +74,17 @@ public final class FreedomExternalVoiceClient {
     private volatile long lastPosSentMs = 0L;
     private volatile long lastPingSentMs = 0L;
     private volatile String statusText = "Idle";
-    private volatile short[] pendingPlay = new short[320];
-    private volatile boolean hasPendingPlay = false;
+    private final Object playLock = new Object();
+    private final Object sendLock = new Object();
+    private static final class PeerTrack {
+        final ArrayDeque<short[]> queue = new ArrayDeque<>();
+        float pan = 0f;
+        boolean primed = false;
+        long lastRxMs = 0L;
+    }
+    private final HashMap<String, PeerTrack> peers = new HashMap<>();
+    private final float[] mixL = new float[320];
+    private final float[] mixR = new float[320];
     private final java.util.concurrent.ConcurrentHashMap<String, Boolean> peerMuted = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.concurrent.ConcurrentHashMap<String, Float> peerVolume = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -91,8 +107,10 @@ public final class FreedomExternalVoiceClient {
             return;
         }
         try {
-            InetSocketAddress addr = new InetSocketAddress(host, port);
-            DatagramSocket sock = new DatagramSocket();
+            InetAddress resolved = resolveIpv4First(host);
+            DatagramSocket sock = new DatagramSocket(0, InetAddress.getByName(
+                    resolved instanceof Inet6Address ? "::" : "0.0.0.0"));
+            InetSocketAddress addr = new InetSocketAddress(resolved, port);
             sock.setSoTimeout(500);
             this.socket = sock;
             this.relayAddr = addr;
@@ -103,9 +121,9 @@ public final class FreedomExternalVoiceClient {
             this.statusText = "Joining room " + roomId + "...";
 
             sendExtJoin(roomId, username, dim, x, y, z);
-
+            final int myGen = generation.incrementAndGet();
             recvThread = new Thread(new Runnable() {
-                @Override public void run() { recvLoop(); }
+                @Override public void run() { recvLoop(myGen); }
             }, "freedom-ext-voice-rx");
             recvThread.setDaemon(true);
             recvThread.start();
@@ -117,6 +135,7 @@ public final class FreedomExternalVoiceClient {
     }
 
     public synchronized void disconnect() {
+        generation.incrementAndGet();
         running.set(false);
         connected.set(false);
         DatagramSocket s = socket;
@@ -127,7 +146,18 @@ public final class FreedomExternalVoiceClient {
         activeRoom = "";
         roster = new ArrayList<>();
         statusText = "Disconnected";
-        hasPendingPlay = false;
+        synchronized (playLock) {
+            peers.clear();
+        }
+    }
+
+    private static InetAddress resolveIpv4First(String host) throws Exception {
+        InetAddress[] all = InetAddress.getAllByName(host.trim());
+        for (InetAddress a : all) {
+            if (a instanceof java.net.Inet4Address) return a;
+        }
+        if (all.length == 0) throw new java.net.UnknownHostException(host);
+        return all[0];
     }
 
     public boolean isRunning() { return running.get(); }
@@ -175,11 +205,54 @@ public final class FreedomExternalVoiceClient {
         sendPacket(bb.array());
     }
 
-    public boolean pollDecodedAudio(short[] outStereoOrMono320) {
-        if (!hasPendingPlay) return false;
-        short[] tmp = pendingPlay;
-        hasPendingPlay = false;
-        System.arraycopy(tmp, 0, outStereoOrMono320, 0, Math.min(tmp.length, outStereoOrMono320.length));
+    /** Mixes every active speaker into interleaved stereo 16 kHz PCM (640 shorts). */
+    public boolean pollMixedStereo(short[] outStereo) {
+        if (outStereo == null || outStereo.length < 2) return false;
+        int frames = Math.min(outStereo.length / 2, mixL.length);
+        boolean any = false;
+        long now = System.currentTimeMillis();
+        synchronized (playLock) {
+            if (peers.isEmpty()) return false;
+            for (int i = 0; i < frames; i++) {
+                mixL[i] = 0f;
+                mixR[i] = 0f;
+            }
+            Iterator<Map.Entry<String, PeerTrack>> it = peers.entrySet().iterator();
+            while (it.hasNext()) {
+                PeerTrack tr = it.next().getValue();
+                if (tr.queue.isEmpty()) {
+                    if (now - tr.lastRxMs > 400L) tr.primed = false;
+                    if (now - tr.lastRxMs > 8000L) it.remove();
+                    continue;
+                }
+                // Prime a 40 ms jitter cushion once, then play queued frames without gaps.
+                // Keep playing immediately when the queue briefly dips to one frame;
+                // only reset the prime after a real pause in speech (> 400 ms).
+                if (!tr.primed) {
+                    if (tr.queue.size() < 2 && (now - tr.lastRxMs) < 45L) continue;
+                    tr.primed = true;
+                }
+                short[] pcm = tr.queue.removeFirst();
+                float p = Math.max(-1f, Math.min(1f, tr.pan));
+                float gl = (float) Math.sqrt((1.0 - p) * 0.5);
+                float gr = (float) Math.sqrt((1.0 + p) * 0.5);
+                int n = Math.min(frames, pcm.length);
+                for (int i = 0; i < n; i++) {
+                    float s = pcm[i] / 32768f;
+                    mixL[i] += s * gl;
+                    mixR[i] += s * gr;
+                }
+                any = true;
+            }
+        }
+        if (!any) return false;
+        for (int i = 0; i < frames; i++) {
+            float l = Math.max(-1f, Math.min(1f, mixL[i]));
+            float r = Math.max(-1f, Math.min(1f, mixR[i]));
+            outStereo[i * 2] = (short) (l * 32767f);
+            outStereo[i * 2 + 1] = (short) (r * 32767f);
+        }
+        for (int i = frames * 2; i < outStereo.length; i++) outStereo[i] = 0;
         return true;
     }
 
@@ -201,18 +274,21 @@ public final class FreedomExternalVoiceClient {
         InetSocketAddress a = relayAddr;
         if (s == null || a == null || s.isClosed()) return;
         try {
-            s.send(new DatagramPacket(data, data.length, a));
+            synchronized (sendLock) {
+                s.send(new DatagramPacket(data, data.length, a));
+            }
         } catch (Throwable ignored) {}
     }
 
-    private void recvLoop() {
+    private void recvLoop(int myGen) {
         byte[] buf = new byte[1200];
-        while (running.get()) {
+        while (running.get() && generation.get() == myGen) {
             DatagramSocket s = socket;
             if (s == null || s.isClosed()) break;
             try {
                 DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                 s.receive(pkt);
+                if (generation.get() != myGen) break;
                 int len = pkt.getLength();
                 if (len < 5 || buf[0] != 'P' || buf[1] != 'V' || buf[2] != '0' || buf[3] != '1') continue;
                 byte type = buf[4];
@@ -226,11 +302,13 @@ public final class FreedomExternalVoiceClient {
                     handleAudioDown(buf, 5, len);
                 }
             } catch (java.net.SocketTimeoutException ignored) {
-                if (!connected.get() && running.get()) {
+                if (!connected.get() && running.get() && generation.get() == myGen) {
                     sendExtJoin(activeRoom, activeUser, 0, 0f, 64f, 0f);
                 }
             } catch (Throwable t) {
-                if (running.get()) Log.w(TAG, "rx error: " + t.getMessage());
+                if (running.get() && generation.get() == myGen) {
+                    Log.w(TAG, "rx error: " + t.getMessage());
+                }
                 break;
             }
         }
@@ -258,6 +336,7 @@ public final class FreedomExternalVoiceClient {
         // [u32 seq][u8 gain][i8 pan][u8 dist][u8 flags][u8 name_len][name][u16 adpcm_len][adpcm]
         if (off + 9 > len) return;
         float gain = (buf[off + 4] & 0xFF) / 255.0f;
+        float pan = Math.max(-1f, Math.min(1f, ((byte) buf[off + 5]) / 127f));
         int nlen = buf[off + 8] & 0xFF;
         if (off + 9 + nlen > len) return;
         String senderName = nlen > 0
@@ -276,8 +355,19 @@ public final class FreedomExternalVoiceClient {
         if (adpcmLen < 4 || pOff + adpcmLen > len) return;
         short[] decoded = decodeAdpcm(buf, pOff, adpcmLen, gain);
         if (decoded != null) {
-            pendingPlay = decoded;
-            hasPendingPlay = true;
+            String peerKey = senderName.isEmpty() ? "_" : senderName;
+            synchronized (playLock) {
+                PeerTrack tr = peers.get(peerKey);
+                if (tr == null) {
+                    tr = new PeerTrack();
+                    peers.put(peerKey, tr);
+                }
+                tr.pan = pan;
+                // ~160 ms max per peer; drop oldest frames on network bursts.
+                while (tr.queue.size() >= 8) tr.queue.removeFirst();
+                tr.queue.addLast(decoded);
+                tr.lastRxMs = System.currentTimeMillis();
+            }
         }
     }
 

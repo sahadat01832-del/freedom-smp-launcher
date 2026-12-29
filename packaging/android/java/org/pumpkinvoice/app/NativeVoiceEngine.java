@@ -190,6 +190,21 @@ public final class NativeVoiceEngine {
         }
     }
 
+    public void setNoiseCancel(boolean enabled) {
+        rwLock.readLock().lock();
+        try {
+            long h = handle;
+            if (h == 0) return;
+            try {
+                nativeSetNoiseCancel(h, enabled);
+            } catch (UnsatisfiedLinkError ignored) {
+                // Older prebuilt .so without the denoiser symbol: keep app running.
+            }
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
     public void setDeafen(boolean deafened) {
         rwLock.readLock().lock();
         try {
@@ -418,6 +433,7 @@ public final class NativeVoiceEngine {
     private static native void nativeDisconnect(long handle);
     private static native void nativeSetRange(long handle, int range);
     private static native void nativeSetNoiseGate(long handle, float threshold);
+    private static native void nativeSetNoiseCancel(long handle, boolean enabled);
     private static native void nativeSetDeafen(long handle, boolean deafened);
     private static native void nativeSetMegaphone(long handle, boolean enabled);
     private static native void nativeSetTeam(long handle, int mode, String teamName);

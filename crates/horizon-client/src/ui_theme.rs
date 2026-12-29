@@ -2870,11 +2870,10 @@ impl<'a> Ui<'a> {
         );
     }
 
-    // ---- the launcher's components & animated Horizon intro ----
+    // ---- the launcher's components & animated Freedom intro ----
 
-    /// Draws the procedural crisp vector Horizon `H` mark centered at `(cx, cy)` in `size x size` dp:
-    /// left pillar sliding up, right pillar sliding down, and tilted horizon bridge sweeping across
-    /// with a subtle accent glow ring.
+    /// Draws the procedural crisp Freedom shield + F mark centered at `(cx, cy)` in
+    /// `size x size` dp with a subtle accent glow ring.
     pub fn draw_animated_horizon_mark(
         &mut self,
         cx: f32,
@@ -2956,8 +2955,8 @@ impl<'a> Ui<'a> {
         let _ = (bar_w, bar_h, bar_r, offset_x);
     }
 
-    /// Renders a clean, modern, minimal animated Horizon intro screen centered on the
-    /// procedural Horizon `H` logo with real initialization progress and smooth cross-dissolve.
+    /// Renders a clean, modern, minimal animated Freedom intro screen centered on the
+    /// procedural Freedom shield logo with real initialization progress and smooth cross-dissolve.
     pub fn draw_horizon_intro(&mut self, elapsed: f32, loading_progress: f32, status_text: &str) {
         let real_prog = loading_progress.clamp(0.0, 1.0);
         let dissolve = if real_prog >= 0.999 && elapsed > 1.15 {

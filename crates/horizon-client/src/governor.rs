@@ -213,6 +213,18 @@ pub fn enabled() -> bool {
     crate::freedom_bridge::frame_governor_enabled()
 }
 
+/// Current live governor level (0 when disabled). Cheap check for callers that
+/// only need to re-apply UI overrides when the level actually changed.
+pub fn current_level() -> u8 {
+    if !enabled() {
+        return 0;
+    }
+    GLOBAL
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|g| g.level))
+        .unwrap_or(0)
+}
+
 fn global() -> &'static Mutex<Governor> {
     GLOBAL.get_or_init(|| Mutex::new(Governor::new()))
 }

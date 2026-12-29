@@ -18469,7 +18469,7 @@ impl Game<'_> {
                                         )
                                         .to_owned();
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.7".to_owned());
+                                            .unwrap_or_else(|_| "3.0.8".to_owned());
                                         let state_lbl = if is_title {
                                             "TITLE_MENU".to_owned()
                                         } else {
@@ -18719,7 +18719,13 @@ impl Game<'_> {
             && self.screen == Screen::Playing
             && self.player.is_some()
             && !self.singleplayer_paused();
+        let gov_level_before = horizon_client::governor::current_level();
         horizon_client::governor::observe_frame(in_3d_gameplay);
+        if horizon_client::governor::current_level() != gov_level_before {
+            // Non-persistent live overrides (resolution scale / OIT / particles) only
+            // take effect when the renderer settings are re-applied.
+            self.apply_ui_settings();
+        }
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         #[cfg(target_os = "android")]
         self.android_apply_display_scale();

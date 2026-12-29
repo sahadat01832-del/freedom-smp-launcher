@@ -1,4 +1,4 @@
-name: Freedom SMP Release (PC x64)
+name: "Freedom SMP Release (PC: Windows / Linux / macOS, x64 + ARM64)"
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
       version:
         description: 'PC release version (without pc-v prefix)'
         required: false
-        default: '3.0.7'
+        default: '3.0.8'
       publish_release:
         description: 'Create/update GitHub Release on this repository'
         type: boolean
@@ -139,7 +139,7 @@ jobs:
       - name: Package Linux portable archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.7' }}"
+          ver="${{ inputs.version || '3.0.8' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-x64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/x86_64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
@@ -215,7 +215,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.7" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.8" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-x64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
@@ -245,9 +245,247 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-linux-arm64:
+    name: Build Linux ARM64 release
+    needs: validate-shaders
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev pkg-config libwayland-dev libxkbcommon-dev \
+            libx11-dev libxcb1-dev libxi-dev libgl1-mesa-dev libfontconfig1-dev
+
+      - name: Cache Rust dependencies and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-pc-linux-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-pc-linux-arm64-
+
+      - name: Set up Rust toolchain
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1 || true)"
+          channel="${channel:-1.95.0}"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default "$channel"
+          rustc --version && cargo --version
+
+      - name: Build Freedom-SMP-Launcher (aarch64-unknown-linux-gnu release)
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          FREEDOM_HANDSHAKE_SECRET: ${{ secrets.FREEDOM_HANDSHAKE_SECRET }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-unknown-linux-gnu \
+            -p horizon-client --bin horizon-client \
+            --no-default-features --features audio,controllers,desktop-voice,mods
+
+      - name: Package Linux ARM64 archive & checksum
+        run: |
+          set -euo pipefail
+          ver="${{ inputs.version || '3.0.8' }}"
+          pkg="Freedom-SMP-Launcher-v${ver}-linux-arm64"
+          rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
+          cp -f target/aarch64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
+          chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
+          cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
+          cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
+          cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
+          cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
+          cp -f packaging/linux/freedom-smp-launcher.desktop "dist/$pkg/"
+          cp -f packaging/linux/README.txt "dist/$pkg/"
+          cp -f packaging/icons/hicolor/512x512/apps/horizon.png "dist/$pkg/freedom-smp.png"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+          (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.sha256")
+          cat "dist/${pkg}.sha256"
+          ls -lh "dist/${pkg}.tar.gz"
+
+      - name: Upload Linux ARM64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freedom-smp-launcher-pc-linux-arm64
+          path: |
+            dist/Freedom-SMP-Launcher-v*-linux-arm64.tar.gz
+            dist/Freedom-SMP-Launcher-v*-linux-arm64.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  build-macos:
+    name: Build macOS ARM64 + x64 release
+    needs: validate-shaders
+    runs-on: macos-14
+    timeout-minutes: 150
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust dependencies and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-pc-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-pc-macos-
+
+      - name: Set up Rust toolchain
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1 || true)"
+          channel="${channel:-1.95.0}"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$channel"
+          rustc --version && cargo --version
+
+      - name: Build macOS release binaries
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          FREEDOM_HANDSHAKE_SECRET: ${{ secrets.FREEDOM_HANDSHAKE_SECRET }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin \
+            -p horizon-client --bin horizon-client \
+            --no-default-features --features audio,controllers,desktop-voice,mods
+          cargo build --release --target x86_64-apple-darwin \
+            -p horizon-client --bin horizon-client \
+            --no-default-features --features audio,controllers,desktop-voice,mods
+
+      - name: Package macOS archives & checksums
+        run: |
+          set -euo pipefail
+          ver="${{ inputs.version || '3.0.8' }}"
+          for spec in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x64"; do
+            target="${spec%%:*}"
+            tag="${spec##*:}"
+            pkg="Freedom-SMP-Launcher-v${ver}-${tag}"
+            rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
+            cp -f "target/${target}/release/horizon-client" "dist/$pkg/Freedom-SMP-Launcher"
+            chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
+            cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
+            cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
+            cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
+            cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
+            cp -f packaging/icons/hicolor/512x512/apps/horizon.png "dist/$pkg/freedom-smp.png"
+            tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+            (cd dist && shasum -a 256 "${pkg}.tar.gz" > "${pkg}.sha256")
+            cat "dist/${pkg}.sha256"
+          done
+          ls -lh dist/Freedom-SMP-Launcher-v*-macos-*.tar.gz
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: freedom-smp-launcher-pc-macos
+          path: |
+            dist/Freedom-SMP-Launcher-v*-macos-arm64.tar.gz
+            dist/Freedom-SMP-Launcher-v*-macos-arm64.sha256
+            dist/Freedom-SMP-Launcher-v*-macos-x64.tar.gz
+            dist/Freedom-SMP-Launcher-v*-macos-x64.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  build-windows-arm64:
+    name: Build Windows ARM64 release
+    needs: validate-shaders
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Rust dependencies and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-pc-windows-arm64-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-pc-windows-arm64-
+
+      - name: Set up Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1 || true)"
+          channel="${channel:-1.95.0}"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-pc-windows-msvc
+          rustup default "$channel"
+          rustc --version && cargo --version
+
+      - name: Build Freedom-SMP-Launcher.exe (aarch64-pc-windows-msvc release)
+        shell: bash
+        env:
+          CARGO_BUILD_JOBS: '4'
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          FREEDOM_HANDSHAKE_SECRET: ${{ secrets.FREEDOM_HANDSHAKE_SECRET }}
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-pc-windows-msvc \
+            -p horizon-client --bin horizon-client \
+            --no-default-features --features audio,controllers,desktop-voice,mods
+
+      - name: Package Windows ARM64 portable archive & checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.8" }
+          $pkg = "Freedom-SMP-Launcher-v$ver-windows-arm64"
+          $dst = "dist\$pkg"
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path "$dst\assets\shaderpacks", "$dst\assets\starter_skins" | Out-Null
+          Copy-Item "target\aarch64-pc-windows-msvc\release\horizon-client.exe" "$dst\Freedom-SMP-Launcher.exe"
+          Copy-Item ".local\android\gradle-assets\engine-data.zip" "$dst\assets\engine-data.zip"
+          Copy-Item ".local\android\gradle-assets\shaderpacks\freedom_native.hshader" "$dst\assets\shaderpacks\"
+          Copy-Item ".local\android\gradle-assets\shaderpacks\catalog.json" "$dst\assets\shaderpacks\"
+          Copy-Item ".local\android\gradle-assets\starter_skins\*.png" "$dst\assets\starter_skins\"
+          Copy-Item "packaging\windows\README.txt" "$dst\"
+          $zipPath = "dist\$pkg.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $dst -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkg.zip" | Out-File -Encoding ascii -NoNewline "dist\$pkg.sha256"
+          Add-Content -Path "dist\$pkg.sha256" -Value ""
+          Get-Content "dist\$pkg.sha256"
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload Windows ARM64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freedom-smp-launcher-pc-windows-arm64
+          path: |
+            dist/Freedom-SMP-Launcher-v*-windows-arm64.zip
+            dist/Freedom-SMP-Launcher-v*-windows-arm64.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: Assemble checksums & publish PC release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-linux-arm64, build-macos, build-windows-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -279,12 +517,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.7' }}"
+          ver="${{ inputs.version || '3.0.8' }}"
           tag="pc-v${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist-out/* --clobber -R "$GITHUB_REPOSITORY"
           else
             gh release create "$tag" dist-out/* -R "$GITHUB_REPOSITORY" \
               --title "Freedom SMP Launcher — PC Edition v${ver}" \
-              --notes "Official native Rust Freedom SMP Launcher for Windows x64 and Linux x64."
+              --notes "Official native Rust Freedom SMP Launcher for Windows (x64 + ARM64), Linux (x64 + ARM64) and macOS (Intel + Apple Silicon)."
           fi

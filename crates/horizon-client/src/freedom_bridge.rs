@@ -1321,7 +1321,7 @@ pub const QUALITY_PRESETS: [QualityPreset; 9] = [
     QualityPreset {
         id: PRESET_STANDARD,
         name: "Normal",
-        detail: "8 chunks • 100% scale • Stock Horizon",
+        detail: "8 chunks • 100% scale • Freedom Default",
         render_distance: 8,
         simulation_distance: 6,
         resolution_scale: 100,

@@ -1,5 +1,5 @@
 //! Background network clients for Freedom SMP PC Edition:
-//! 1. Remote `config.json` auto-updater (`pc_version`, `pc_windows_url`, `pc_linux_url`, SHA-256).
+//! 1. Remote `config.json` updater (`pc_version`, Windows/Linux/macOS x64+ARM64 URLs, SHA-256).
 //! 2. Signed chunked `FSMP` v1 UDP `OP_API_PROXY (0x07)` client matching
 //!    `FreedomSecurityUdpClient.java` (zero extra server ports over Playit.gg UDP).
 //! 3. Freedom SMP Economy, Shop, Pay, Trade, TPA, Status & Skin sync calls.
@@ -62,6 +62,14 @@ pub struct RemotePcConfig {
     pub pc_linux_url: String,
     pub pc_windows_sha256: String,
     pub pc_linux_sha256: String,
+    pub pc_macos_arm64_url: String,
+    pub pc_macos_arm64_sha256: String,
+    pub pc_macos_x64_url: String,
+    pub pc_macos_x64_sha256: String,
+    pub pc_linux_arm64_url: String,
+    pub pc_linux_arm64_sha256: String,
+    pub pc_windows_arm64_url: String,
+    pub pc_windows_arm64_sha256: String,
     pub pc_changelog: String,
     pub maintenance: bool,
     pub maintenance_message: String,
@@ -73,6 +81,122 @@ pub struct RemotePcConfig {
     pub server_host: String,
     pub server_port: u16,
     pub update_available: bool,
+}
+
+impl RemotePcConfig {
+    /// The update archive (URL, SHA-256) for the running OS and CPU architecture.
+    /// Existing x64 fields are used when present; new platform URLs can be set in
+    /// `config.json`, or are derived from the official release naming pattern.
+    pub fn platform_update_asset(&self) -> Option<(String, String)> {
+        let ver = self
+            .pc_version
+            .trim()
+            .trim_start_matches("pc-v")
+            .trim_start_matches('v');
+        if ver.is_empty() {
+            return None;
+        }
+        let derived = |tag: &str, ext: &str| {
+            format!(
+                "https://github.com/sahadat01832-del/freedom-smp-config/releases/download/v{ver}/Freedom-SMP-Launcher-v{ver}-{tag}.{ext}"
+            )
+        };
+        let pick = |configured_url: &str, configured_sha: &str, tag: &str, ext: &str| {
+            let url = if configured_url.trim().is_empty() {
+                derived(tag, ext)
+            } else {
+                configured_url.trim().to_owned()
+            };
+            Some((url, configured_sha.trim().to_owned()))
+        };
+        #[cfg(target_os = "windows")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                pick(
+                    &self.pc_windows_arm64_url,
+                    &self.pc_windows_arm64_sha256,
+                    "windows-arm64",
+                    "zip",
+                )
+            } else {
+                pick(
+                    &self.pc_windows_url,
+                    &self.pc_windows_sha256,
+                    "windows-x64",
+                    "zip",
+                )
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                pick(
+                    &self.pc_macos_arm64_url,
+                    &self.pc_macos_arm64_sha256,
+                    "macos-arm64",
+                    "tar.gz",
+                )
+            } else {
+                pick(
+                    &self.pc_macos_x64_url,
+                    &self.pc_macos_x64_sha256,
+                    "macos-x64",
+                    "tar.gz",
+                )
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                pick(
+                    &self.pc_linux_arm64_url,
+                    &self.pc_linux_arm64_sha256,
+                    "linux-arm64",
+                    "tar.gz",
+                )
+            } else {
+                pick(
+                    &self.pc_linux_url,
+                    &self.pc_linux_sha256,
+                    "linux-x64",
+                    "tar.gz",
+                )
+            }
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
+    /// Human-readable platform tag used by release archives.
+    pub fn platform_tag() -> &'static str {
+        #[cfg(target_os = "windows")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                return "windows-arm64";
+            }
+            return "windows-x64";
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                return "macos-arm64";
+            }
+            return "macos-x64";
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if cfg!(target_arch = "aarch64") {
+                return "linux-arm64";
+            }
+            return "linux-x64";
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            "unknown"
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -191,6 +315,48 @@ pub fn fetch_remote_config() -> Option<RemotePcConfig> {
             .to_owned(),
         pc_linux_sha256: val
             .get("pc_linux_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_macos_arm64_url: val
+            .get("pc_macos_arm64_url")
+            .or_else(|| val.get("pc_macos_url"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_macos_arm64_sha256: val
+            .get("pc_macos_arm64_sha256")
+            .or_else(|| val.get("pc_macos_sha256"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_macos_x64_url: val
+            .get("pc_macos_x64_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_macos_x64_sha256: val
+            .get("pc_macos_x64_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_linux_arm64_url: val
+            .get("pc_linux_arm64_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_linux_arm64_sha256: val
+            .get("pc_linux_arm64_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_windows_arm64_url: val
+            .get("pc_windows_arm64_url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        pc_windows_arm64_sha256: val
+            .get("pc_windows_arm64_sha256")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
@@ -322,8 +488,21 @@ fn gunzip_bounded(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Resolves a host and returns all addresses with IPv4 first.
+/// Playit.gg publishes both A and AAAA records while its UDP/TCP tunnels are IPv4;
+/// using the first system address picked IPv6 on some Windows PCs and broke connections.
+fn preferred_addrs(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    let mut addrs: Vec<std::net::SocketAddr> = (host.trim(), port)
+        .to_socket_addrs()
+        .map(|it| it.collect())
+        .unwrap_or_default();
+    addrs.sort_by_key(|a| u8::from(a.is_ipv6()));
+    addrs.dedup();
+    addrs
+}
+
 pub(crate) fn bind_udp_for_target(host: &str, port: u16) -> Option<(UdpSocket, std::net::SocketAddr)> {
-    let addr = (host.trim(), port).to_socket_addrs().ok()?.next()?;
+    let addr = preferred_addrs(host, port).into_iter().next()?;
     let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(bind_addr).ok()?;
     Some((sock, addr))
@@ -646,14 +825,18 @@ fn read_varint<R: Read>(r: &mut R) -> Option<i32> {
     Some(result)
 }
 
-/// Standard Minecraft TCP Server List Ping (protocol 777) fallback for live online players + RTT.
+/// Standard Minecraft TCP Server List Ping (protocol 777) for live online players + true RTT.
 pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
-    let addr = (host.trim(), port).to_socket_addrs().ok()?.next()?;
-    let t0 = Instant::now();
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    let mut stream = None;
+    for addr in preferred_addrs(host, port) {
+        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_millis(1800)) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let rtt = t0.elapsed().as_millis().max(1) as i32;
 
     let mut hs_body = Vec::new();
     write_varint(&mut hs_body, 0x00); // Handshake packet ID
@@ -668,6 +851,7 @@ pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
     write_varint(&mut pkt, hs_body.len() as i32);
     pkt.extend_from_slice(&hs_body);
     pkt.extend_from_slice(&[0x01, 0x00]); // Status request
+    let ping_start = Instant::now();
     stream.write_all(&pkt).ok()?;
 
     let _len = read_varint(&mut stream)?;
@@ -678,6 +862,7 @@ pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
     let str_len = read_varint(&mut stream)?.clamp(0, 65536) as usize;
     let mut buf = vec![0u8; str_len];
     stream.read_exact(&mut buf).ok()?;
+    let rtt = ping_start.elapsed().as_millis().max(1) as i32;
     let val: Value = serde_json::from_slice(&buf).ok()?;
     let players = val.get("players");
     Some(ServerLiveStatus {
@@ -696,36 +881,55 @@ pub fn minecraft_tcp_ping(host: &str, port: u16) -> Option<ServerLiveStatus> {
     })
 }
 
-/// Fetches live Freedom SMP status via `FSMP` UDP API proxy first, then TCP SLP ping fallback.
+/// Fetches live Freedom SMP status. Minecraft TCP Server List Ping supplies the real
+/// network ping (the old code reported the slow HTTP-over-UDP API latency as "ping").
+/// The UDP API enriches TPS/player counts when reachable, and is a fallback when SLP fails.
 pub fn fetch_server_status(
     udp_host: &str,
     udp_port: u16,
     mc_host: &str,
     mc_port: u16,
 ) -> ServerLiveStatus {
-    let t0 = Instant::now();
+    if let Some(mut st) = minecraft_tcp_ping(mc_host, mc_port) {
+        if let Some((status, body)) =
+            udp_api_proxy(udp_host, udp_port, "GET", "/api/features/status", "", "", Duration::from_millis(1600))
+            && status == 200
+            && let Ok(obj) = serde_json::from_str::<Value>(&body)
+        {
+            if let Some(v) = obj.get("players_online").and_then(Value::as_i64) {
+                st.players_online = v.max(0) as i32;
+            }
+            if let Some(v) = obj.get("max_players").and_then(Value::as_i64) {
+                st.max_players = v.max(1) as i32;
+            }
+            st.tps = obj.get("tps").and_then(Value::as_f64).unwrap_or(20.0) as f32;
+            st.source = "mc-ping+api";
+        }
+        return st;
+    }
     if let Some((status, body)) =
-        udp_api_proxy(udp_host, udp_port, "GET", "/api/features/status", "", "", Duration::from_millis(2800))
+        udp_api_proxy(udp_host, udp_port, "GET", "/api/features/status", "", "", Duration::from_millis(2400))
         && status == 200
         && let Ok(obj) = serde_json::from_str::<Value>(&body)
     {
         return ServerLiveStatus {
             online: obj.get("online").and_then(Value::as_bool).unwrap_or(false),
-            ping_ms: t0.elapsed().as_millis().max(1) as i32,
+            // API proxy latency includes server/DB work, so it is not a real Minecraft ping.
+            ping_ms: -1,
             players_online: obj.get("players_online").and_then(Value::as_i64).unwrap_or(0) as i32,
             max_players: obj.get("max_players").and_then(Value::as_i64).unwrap_or(50).max(1) as i32,
             tps: obj.get("tps").and_then(Value::as_f64).unwrap_or(20.0) as f32,
             source: "udp-api",
         };
     }
-    minecraft_tcp_ping(mc_host, mc_port).unwrap_or(ServerLiveStatus {
+    ServerLiveStatus {
         online: false,
         ping_ms: -1,
         players_online: 0,
         max_players: 50,
         tps: 0.0,
         source: "offline",
-    })
+    }
 }
 
 pub fn fetch_shop_catalog(udp_host: &str, udp_port: u16) -> Vec<ShopCatalogItem> {

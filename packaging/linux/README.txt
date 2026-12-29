@@ -1,5 +1,12 @@
-Freedom SMP Launcher — PC Edition v2.9.2 (Linux x64)
-======================================================
+Freedom SMP Launcher — PC Edition v3.0.8 (Linux x64 / ARM64)
+=================================================================
+
+Remote upgrades & diagnostics (v3.0.8):
+  - Updates tab checks config.json and installs updates in one click
+    (HTTPS download + SHA-256 verification + automatic restart).
+  - Graphics tab has Auto / 2 GB Lite + Shader / Balanced 8 GB / 12 GB+ Ultra
+    presets; 2 GB Lite uses the real Freedom Native Fast shader at 75% scale.
+  - Send Game Diagnostics attaches CPU/GPU/RAM, settings and latest.log tail.
 
 How to run (1-Click Play — NO Java or extra launcher needed!):
   1. ./Freedom-SMP-Launcher
