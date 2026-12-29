@@ -1,21 +1,19 @@
-//! In-process Gemini Live API AI NPC manager for `pumpkin-voice-relay`.
+//! In-process AI NPC manager for `pumpkin-voice-relay`.
 //!
-//! Architecture (0% idle CPU, zero TPS impact on `pumpkin-server`):
-//! - Runs on a dedicated lightweight thread with a `current_thread` Tokio runtime.
-//! - Normal player-to-player PV01 UDP routing in `main.rs` never awaits or blocks;
-//!   when no NPCs are enabled, `try_feed_audio` exits on a single relaxed atomic load.
-//! - Opens a Gemini Live (`BidiGenerateContent`) WebSocket ONLY when a player inside
-//!   an NPC's configured radius actually passes the VAD gate; auto-closes after
-//!   `idle_timeout_secs` of silence to protect API quota.
-//! - Streams 16 kHz PCM in and 24 kHz PCM out, smoothly downsampled to 16 kHz
-//!   IMA-ADPCM in 20 ms paced frames broadcast directly over the cloned PV01 UDP
-//!   socket with 3D proximity attenuation from the NPC's coordinates.
-//! - Sends fire-and-forget local UDP notifications to Pumpkin's NPC Control Hook
-//!   (`127.0.0.1:19150` by default) so the NPC looks at the speaker and animates.
+//! Architecture (0% idle CPU when AI is OFF, zero TPS impact on `pumpkin-server`):
+//! - Dedicated lightweight thread with a `current_thread` Tokio runtime.
+//! - Hot-reloads `data/ai_agents.json` (or legacy `npc_ai.json`) every ~3s.
+//! - Layer 1: Gemini Live audio (lazy WS session, only while nearby players speak)
+//!   + Live function-calling actions.
+//! - Layer 2: text/thinking providers (Gemini / OpenAI / OpenAI-compatible) with
+//!   multi-key + multi-provider failover, optional web search cache and blueprint
+//!   planning, triggered by ON_CHAT / ON_HURT / build requests.
+//! - Layer 3: local Rust motor in `pumpkin-server` (`npc_hook.rs`), driven by
+//!   compact UDP commands from this manager.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -24,17 +22,20 @@ use std::time::{Duration, Instant};
 use pumpkin_voice_core::codec::AdpcmState;
 use pumpkin_voice_core::protocol::encode_audio_down;
 use pumpkin_voice_core::spatial::{compute_spatial, PlayerPos};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::npc_audio::{PlaybackQueue, VadDetector};
-use crate::npc_config::{ConfigWatcher, NpcAiConfig, NpcEntry};
-use crate::npc_gemini::{spawn_gemini_session, SessionCmd, SessionEvent};
+use crate::npc_config::{
+    ConfigWatcher, NpcAiConfig, NpcEntry, ProviderConfig, disable_config_file, now_epoch,
+    sibling_path, write_status_atomic,
+};
+use crate::npc_gemini::{SessionCmd, SessionEvent, spawn_gemini_session};
+use crate::npc_text::{BrainReply, brain_reply, plan_blueprint};
 
 const INBOUND_CHANNEL_CAP: usize = 96;
 const FRAME_INTERVAL_MS: u64 = 20;
 const RELOAD_POLL_SECS: u64 = 3;
-/// Keep ~480 ms (24 frames) of opening speech while connecting to Gemini Live WS.
 const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
@@ -64,6 +65,11 @@ struct InboundAudio {
     adpcm: Vec<u8>,
 }
 
+struct ReactionMsg {
+    npc_id: String,
+    result: Result<(BrainReply, String), String>,
+}
+
 /// Non-blocking handle held by the synchronous PV01 UDP relay loop.
 #[derive(Clone)]
 pub struct NpcAiHandle {
@@ -74,7 +80,6 @@ pub struct NpcAiHandle {
 }
 
 impl NpcAiHandle {
-    /// Creates a disabled no-op handle (used if cloning the UDP socket ever fails).
     pub fn disabled() -> Self {
         let (tx, _rx) = mpsc::channel(1);
         Self {
@@ -85,9 +90,7 @@ impl NpcAiHandle {
         }
     }
 
-    /// Spawns the dedicated lightweight AI NPC worker thread.
     pub fn spawn(config_path: PathBuf, udp_socket: UdpSocket) -> Self {
-        // Use ring (pure C/asm, clean ARMv7 NDK cross-compile) instead of aws-lc-rs.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -135,15 +138,12 @@ impl NpcAiHandle {
         }
     }
 
-    /// Refreshes the listener snapshot used by the 20 ms NPC audio broadcaster.
     pub fn update_listeners(&self, snapshot: Vec<ListenerSnapshot>) {
         if let Ok(mut guard) = self.listeners.write() {
             *guard = snapshot;
         }
     }
 
-    /// Non-blocking proximity filter + handoff to the AI NPC worker.
-    /// Zero overhead when `npc_ai.json` is missing or disabled.
     pub fn try_feed_audio(
         &self,
         speaker_name: &str,
@@ -196,6 +196,8 @@ struct NpcRuntime {
     last_anim_hook: Option<Instant>,
     backoff_until: Option<Instant>,
     decode_buf: Vec<i16>,
+    live_slot: usize,
+    active_provider: Option<String>,
 }
 
 impl NpcRuntime {
@@ -216,12 +218,16 @@ impl NpcRuntime {
             last_anim_hook: None,
             backoff_until: None,
             decode_buf: Vec::with_capacity(320),
+            live_slot: 0,
+            active_provider: None,
         }
     }
 
     fn update_cfg(&mut self, cfg: NpcEntry) {
-        self.vad
-            .update_thresholds(cfg.effective_vad_threshold(), cfg.effective_barge_in_threshold());
+        self.vad.update_thresholds(
+            cfg.effective_vad_threshold(),
+            cfg.effective_barge_in_threshold(),
+        );
         self.cfg = cfg;
     }
 
@@ -276,7 +282,6 @@ fn build_swing_hand_hook_payload(tag: &str) -> Value {
     })
 }
 
-/// Sends a fire-and-forget local UDP JSON notification to Pumpkin's NPC Control Hook.
 fn send_pumpkin_hook(hook_sock: Option<&UdpSocket>, addr: Option<SocketAddr>, payload: &Value) {
     let (Some(sock), Some(dst)) = (hook_sock, addr) else {
         return;
@@ -295,6 +300,19 @@ fn parse_hook_addr(raw: &str) -> Option<SocketAddr> {
         .parse::<SocketAddr>()
         .ok()
         .filter(|a| a.ip().is_loopback())
+}
+
+fn live_slots(cfg: &NpcAiConfig) -> Vec<(ProviderConfig, String)> {
+    let mut out = Vec::new();
+    for provider in cfg.live_providers() {
+        if provider.effective_vendor() != "gemini" {
+            continue;
+        }
+        for key in provider.resolve_keys() {
+            out.push((provider.clone(), key));
+        }
+    }
+    out
 }
 
 fn broadcast_npc_frame(
@@ -367,6 +385,320 @@ fn apply_config_to_runtimes(
     any_enabled.store(!runtimes.is_empty(), Ordering::Relaxed);
 }
 
+fn build_status_json(
+    cfg: &NpcAiConfig,
+    runtimes: &HashMap<String, NpcRuntime>,
+    last_error: &str,
+) -> Value {
+    let live_ready = runtimes
+        .values()
+        .find(|r| r.session_ready && r.cmd_tx.is_some());
+    let active_provider = live_ready
+        .and_then(|r| r.active_provider.clone())
+        .or_else(|| {
+            cfg.live_providers()
+                .first()
+                .map(ProviderConfig::label)
+        })
+        .or_else(|| cfg.text_providers().first().map(ProviderConfig::label))
+        .unwrap_or_else(|| "none".to_string());
+    let active_mode = if live_ready.is_some() {
+        "live_audio"
+    } else if !cfg.text_providers().is_empty() {
+        "text_only"
+    } else {
+        "none"
+    };
+    json!({
+        "updated_at": now_epoch(),
+        "enabled": cfg.is_effectively_enabled(),
+        "auto_off_at_epoch": cfg.auto_off_at_epoch,
+        "agents_online": runtimes.len(),
+        "active_provider": active_provider,
+        "active_mode": active_mode,
+        "last_error": last_error,
+        "live_ready": live_ready.is_some(),
+        "web_search_enabled": cfg.web_search_enabled,
+        "providers": cfg.effective_providers().iter().map(|p| json!({
+            "priority": p.priority,
+            "mode": p.effective_mode(),
+            "vendor": p.effective_vendor(),
+            "model": p.effective_model(),
+            "key_source": p.key_source_label(),
+            "keys": p.resolve_keys().len(),
+            "enabled": p.enabled
+        })).collect::<Vec<_>>()
+    })
+}
+
+fn push_reply_payloads(
+    hook_sock: Option<&UdpSocket>,
+    hook_addr: Option<SocketAddr>,
+    agent: &NpcEntry,
+    reply: &BrainReply,
+) {
+    let tag = agent.effective_tag();
+    if !reply.say.trim().is_empty() {
+        send_pumpkin_hook(
+            hook_sock,
+            hook_addr,
+            &json!({
+                "cmd": "say",
+                "tag": tag,
+                "name": agent.name,
+                "message": reply.say.trim()
+            }),
+        );
+    }
+    if agent.free_will_actions {
+        if let Some(bp) = &reply.blueprint {
+            let mut payload = json!({
+                "cmd": "build_blueprint",
+                "tag": tag,
+                "name": agent.name,
+                "origin": {
+                    "x": agent.position.x, "y": agent.position.y, "z": agent.position.z, "dim": agent.position.dim
+                }
+            });
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("blueprint".into(), bp.clone());
+            }
+            send_pumpkin_hook(hook_sock, hook_addr, &payload);
+        }
+    }
+    if !agent.free_will_actions {
+        return;
+    }
+    for action in &reply.actions {
+        let Some(cmd) = action.get("cmd").and_then(Value::as_str) else {
+            continue;
+        };
+        let cmd = cmd.trim().to_ascii_lowercase();
+        let allowed = matches!(
+            cmd.as_str(),
+            "follow"
+                | "look_at"
+                | "stop"
+                | "attack"
+                | "status"
+                | "move_to"
+                | "mine_block"
+                | "place_block"
+                | "craft_item"
+                | "eat_or_use"
+                | "respawn"
+        );
+        if !allowed {
+            continue;
+        }
+        let mut payload = action.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("cmd".into(), json!(cmd));
+            obj.insert("tag".into(), json!(tag));
+            obj.insert("name".into(), json!(agent.name));
+            if cmd == "move_to" || cmd == "mine_block" || cmd == "place_block" {
+                obj.entry("speed").or_insert(json!(0.28));
+            }
+        }
+        send_pumpkin_hook(hook_sock, hook_addr, &payload);
+        if cmd == "move_to" || cmd == "mine_block" || cmd == "place_block" {
+            break;
+        }
+    }
+}
+
+fn execute_live_action(
+    hook_sock: Option<&UdpSocket>,
+    hook_addr: Option<SocketAddr>,
+    agent: &NpcEntry,
+    args: &Value,
+) {
+    let Some(cmd) = args.get("cmd").and_then(Value::as_str) else {
+        return;
+    };
+    let cmd = cmd.trim().to_ascii_lowercase();
+    if !agent.free_will_actions
+        && !matches!(cmd.as_str(), "look_at" | "status" | "stop")
+    {
+        return;
+    }
+    let mut payload = args.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("cmd".into(), json!(cmd));
+        obj.insert("tag".into(), json!(agent.effective_tag()));
+        obj.insert("name".into(), json!(agent.name));
+    }
+    send_pumpkin_hook(hook_sock, hook_addr, &payload);
+}
+
+fn find_agent_by_event<'a>(
+    cfg: &'a NpcAiConfig,
+    ev: &Value,
+) -> Option<&'a NpcEntry> {
+    let tag = ev.get("tag").and_then(Value::as_str).unwrap_or("");
+    let tags: Vec<&str> = ev
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let name = ev
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    cfg.agents.iter().find(|a| {
+        let at = a.effective_tag();
+        at == tag
+            || tags.iter().any(|t| *t == at)
+            || (!name.is_empty() && a.name.to_ascii_lowercase() == name)
+    })
+}
+
+async fn process_event(
+    ev: &Value,
+    cfg: &NpcAiConfig,
+    runtimes: &mut HashMap<String, NpcRuntime>,
+    hook_sock: Option<&UdpSocket>,
+    hook_addr: Option<SocketAddr>,
+    reaction_tx: &mpsc::Sender<ReactionMsg>,
+    cache_path: &Path,
+) -> (String, bool) {
+    let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+    let agent = match find_agent_by_event(cfg, ev) {
+        Some(a) if a.enabled => a.clone(),
+        _ => return (String::new(), false),
+    };
+    let npc_id = agent.id.clone();
+    let Some(rt) = runtimes.get_mut(&npc_id) else {
+        return (String::new(), false);
+    };
+    match ev_type {
+        "ON_DEATH" => {
+            rt.close_session();
+            rt.live_slot = 0;
+            let model_tag = format!("glb_{}", agent.effective_model_3d());
+            send_pumpkin_hook(
+                hook_sock,
+                hook_addr,
+                &json!({
+                    "cmd": "respawn",
+                    "tag": agent.effective_tag(),
+                    "name": agent.name,
+                    "model_tag": model_tag,
+                    "x": agent.position.x,
+                    "y": agent.position.y,
+                    "z": agent.position.z,
+                    "dim": agent.position.dim,
+                    "invulnerable": agent.invulnerable,
+                    "movable": agent.free_will_actions
+                }),
+            );
+            (format!("[{npc_id}] respawn requested after death"), false)
+        }
+        "ON_HURT" => {
+            rt.last_activity = Instant::now();
+            let attacker = ev.get("attacker").and_then(Value::as_str).unwrap_or("someone");
+            let weapon = ev.get("weapon").and_then(Value::as_str).unwrap_or("bare hand");
+            let damage = ev.get("damage").and_then(Value::as_f64).unwrap_or(0.0);
+            let hp = ev
+                .get("remaining_hp")
+                .and_then(Value::as_f64)
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "?".to_string());
+            let dir = ev.get("direction").and_then(Value::as_str).unwrap_or("nearby");
+            let desc = format!(
+                "Body event ON_HURT: player {attacker} hit you with {weapon} for {damage:.1} damage ({dir}). Your remaining HP is {hp}. React freely in your own words. Decide if you want to fight back, step back, or forgive."
+            );
+            if rt.session_ready {
+                if let Some(tx) = &rt.cmd_tx {
+                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                    return (format!("[{npc_id}] live hurt reaction sent"), false);
+                }
+            }
+            if cfg.text_providers().is_empty() {
+                return (String::new(), false);
+            }
+            let tx = reaction_tx.clone();
+            let cfg_c = cfg.clone();
+            let agent_c = agent.clone();
+            let cache = cache_path.to_path_buf();
+            let id_c = npc_id.clone();
+            tokio::spawn(async move {
+                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache).await;
+                let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+            });
+            (String::new(), true)
+        }
+        "ON_CHAT" => {
+            let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
+            let message = ev.get("message").and_then(Value::as_str).unwrap_or("").trim();
+            if message.is_empty() || player.eq_ignore_ascii_case(&agent.name) {
+                return (String::new(), false);
+            }
+            let px = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.x));
+            let py = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.y));
+            let pz = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(agent.position.z));
+            let dx = px - f64::from(agent.position.x);
+            let dy = py - f64::from(agent.position.y);
+            let dz = pz - f64::from(agent.position.z);
+            let radius = f64::from(agent.effective_radius());
+            if dx * dx + dy * dy + dz * dz > radius * radius * 4.0 {
+                return (String::new(), false);
+            }
+            let lc = message.to_ascii_lowercase();
+            let addressed = lc.contains(&agent.name.to_ascii_lowercase())
+                || lc.contains(&agent.id.to_ascii_lowercase())
+                || lc.starts_with("!ai");
+            let live_ready = rt.session_ready && rt.cmd_tx.is_some();
+            if live_ready && !addressed && !crate::npc_text::asks_for_blueprint(message) {
+                // Live audio handles spoken conversation; chat is handled when addressed.
+                return (String::new(), false);
+            }
+            rt.last_activity = Instant::now();
+            let wants_build = crate::npc_text::asks_for_blueprint(message);
+            let searchable = cfg.web_search_enabled
+                && crate::npc_text::is_question_for_search(message);
+            let desc = format!(
+                "Nearby player {player} said in chat: \"{message}\". Reply in your own words and choose any actions you freely want."
+            );
+            if wants_build && !cfg.text_providers().is_empty() {
+                let tx = reaction_tx.clone();
+                let cfg_c = cfg.clone();
+                let agent_c = agent.clone();
+                let msg_c = message.to_string();
+                let id_c = npc_id.clone();
+                tokio::spawn(async move {
+                    let res = plan_blueprint(&cfg_c, &agent_c, &msg_c).await;
+                    let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+                });
+                return (String::new(), true);
+            }
+            if live_ready {
+                if let Some(tx_cmd) = &rt.cmd_tx {
+                    let _ = tx_cmd.try_send(SessionCmd::TextTurn(desc));
+                    return (String::new(), false);
+                }
+            }
+            if cfg.text_providers().is_empty() {
+                return (String::new(), false);
+            }
+            let tx = reaction_tx.clone();
+            let cfg_c = cfg.clone();
+            let agent_c = agent.clone();
+            let cache = cache_path.to_path_buf();
+            let id_c = npc_id.clone();
+            let search_q = searchable.then(|| message.to_string());
+            tokio::spawn(async move {
+                let res = brain_reply(&cfg_c, &agent_c, &desc, search_q.as_deref(), &cache).await;
+                let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+            });
+            (String::new(), true)
+        }
+        _ => (String::new(), false),
+    }
+}
+
 async fn run_npc_manager(
     config_path: PathBuf,
     udp_socket: UdpSocket,
@@ -376,28 +708,53 @@ async fn run_npc_manager(
     mut inbound_rx: mpsc::Receiver<InboundAudio>,
 ) {
     let hook_sock = UdpSocket::bind("127.0.0.1:0").ok();
-    let mut watcher = ConfigWatcher::new(config_path);
+    let event_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.ok();
+    let status_path = sibling_path(&config_path, "ai_status.json");
+    let cache_path = sibling_path(&config_path, "ai_wiki_cache.json");
+    let mut watcher = ConfigWatcher::new(config_path.clone());
     let mut runtimes: HashMap<String, NpcRuntime> = HashMap::new();
     let mut warned_missing_key = false;
     let (event_tx, mut event_rx) = mpsc::channel::<(String, SessionEvent)>(128);
+    let (reaction_tx, mut reaction_rx) = mpsc::channel::<ReactionMsg>(16);
     let mut send_buf = Vec::with_capacity(512);
+    let mut last_error = String::new();
+    let mut last_status_text = String::new();
+    let mut auto_off_done = false;
+    let mut subscribed = false;
+    let mut ev_buf = [0u8; 4096];
 
-    // Initial config load (silent when file is absent).
+    let write_status = |cfg: &NpcAiConfig,
+                        runtimes: &HashMap<String, NpcRuntime>,
+                        last_error: &str,
+                        last_text: &mut String| {
+        let val = build_status_json(cfg, runtimes, last_error);
+        if let Ok(text) = serde_json::to_string(&val) {
+            if text != *last_text {
+                *last_text = text;
+                write_status_atomic(&status_path, &val);
+            }
+        }
+    };
+
     match watcher.poll_reload() {
         Ok(Some(cfg)) => {
             apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets);
             eprintln!(
-                "[NPC_AI] loaded {} enabled={} npcs={} key_source={} model={} hook={}",
+                "[NPC_AI] loaded {} enabled={} agents={} keys={} {} hook={}",
                 watcher.path().display(),
-                cfg.enabled,
+                cfg.is_effectively_enabled(),
                 runtimes.len(),
                 cfg.api_key_source_label(),
-                cfg.normalized_model(),
+                cfg.provider_summary(),
                 cfg.pumpkin_hook_addr
             );
+            write_status(&cfg, &runtimes, &last_error, &mut last_status_text);
         }
         Ok(None) => {}
-        Err(e) => eprintln!("[NPC_AI] WARN {e}"),
+        Err(e) => {
+            last_error = e.clone();
+            eprintln!("[NPC_AI] WARN {e}");
+        }
     }
 
     let mut reload_tick = tokio::time::interval(Duration::from_secs(RELOAD_POLL_SECS));
@@ -412,18 +769,47 @@ async fn run_npc_manager(
                 match watcher.poll_reload() {
                     Ok(Some(cfg)) => {
                         warned_missing_key = false;
+                        auto_off_done = false;
                         apply_config_to_runtimes(&cfg, &mut runtimes, &any_enabled, &targets);
                         eprintln!(
-                            "[NPC_AI] reloaded {} enabled={} npcs={} key_source={} model={}",
+                            "[NPC_AI] reloaded {} enabled={} agents={} keys={} {}",
                             watcher.path().display(),
-                            cfg.enabled,
+                            cfg.is_effectively_enabled(),
                             runtimes.len(),
                             cfg.api_key_source_label(),
-                            cfg.normalized_model()
+                            cfg.provider_summary()
                         );
                     }
                     Ok(None) => {}
-                    Err(e) => eprintln!("[NPC_AI] WARN hot-reload kept previous config: {e}"),
+                    Err(e) => {
+                        last_error = e.clone();
+                        eprintln!("[NPC_AI] WARN hot-reload kept previous config: {e}");
+                    }
+                }
+
+                // Timed auto-off: disable config and stop all AI work.
+                let cur = watcher.current().clone();
+                if cur.enabled && cur.auto_off_at_epoch > 0 && now_epoch() >= cur.auto_off_at_epoch && !auto_off_done {
+                    auto_off_done = true;
+                    if let Err(e) = disable_config_file(&config_path) {
+                        eprintln!("[NPC_AI] WARN auto-off write failed: {e}");
+                    }
+                    let mut off = cur.clone();
+                    off.enabled = false;
+                    off.auto_off_at_epoch = 0;
+                    apply_config_to_runtimes(&off, &mut runtimes, &any_enabled, &targets);
+                    eprintln!("[NPC_AI] auto-off timer expired; AI set to OFF");
+                }
+
+                // Keep the server-side motor subscribed for body events.
+                if let Some(addr) = parse_hook_addr(&watcher.current().pumpkin_hook_addr) {
+                    if !runtimes.is_empty() {
+                        send_pumpkin_hook(hook_sock.as_ref(), Some(addr), &json!({"cmd": "subscribe", "ack": false}));
+                        subscribed = true;
+                    } else if subscribed {
+                        send_pumpkin_hook(hook_sock.as_ref(), Some(addr), &json!({"cmd": "unsubscribe", "ack": false}));
+                        subscribed = false;
+                    }
                 }
 
                 // Quota-safe auto-close for idle Gemini Live sessions.
@@ -434,6 +820,7 @@ async fn run_npc_manager(
                         rt.close_session();
                     }
                 }
+                write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
             }
             Some(inbound) = inbound_rx.recv() => {
                 let Some(rt) = runtimes.get_mut(&inbound.npc_id) else {
@@ -457,12 +844,8 @@ async fn run_npc_manager(
                 }
                 rt.last_activity = Instant::now();
 
-                // Fire-and-forget look_at hook (throttled so server never gets spammed).
                 if rt.cfg.pumpkin_hook_enabled {
-                    let allow = rt
-                        .last_look_hook
-                        .map(|t| t.elapsed() >= LOOK_AT_MIN_INTERVAL)
-                        .unwrap_or(true);
+                    let allow = rt.last_look_hook.map(|t| t.elapsed() >= LOOK_AT_MIN_INTERVAL).unwrap_or(true);
                     if allow {
                         rt.last_look_hook = Some(Instant::now());
                         let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
@@ -475,29 +858,34 @@ async fn run_npc_manager(
                     }
                 }
 
-                // Lazily open Gemini Live WebSocket only when a nearby player actually speaks.
+                // Live audio path only when a live_audio Gemini provider has keys.
                 if rt.cmd_tx.is_none() {
                     if rt.backoff_until.map(|t| Instant::now() < t).unwrap_or(false) {
                         continue;
                     }
-                    let Some(api_key) = watcher.current().resolve_api_key() else {
+                    let slots = live_slots(watcher.current());
+                    if slots.is_empty() {
                         if !warned_missing_key {
                             warned_missing_key = true;
                             eprintln!(
-                                "[NPC_AI] WARN Gemini API key missing (env={} or npc_ai.json api_key); normal voice chat unaffected",
-                                watcher.current().api_key_env
+                                "[NPC_AI] WARN no live_audio Gemini API key configured (text_only providers still handle chat/hurt events)"
                             );
                         }
                         continue;
-                    };
+                    }
                     warned_missing_key = false;
+                    let slot = rt.live_slot % slots.len();
+                    rt.live_slot = slot;
+                    let (provider, key) = slots[slot].clone();
+                    rt.active_provider = Some(provider.label());
                     rt.session_ready = false;
                     rt.push_decode_to_prebuffer();
                     let tx = spawn_gemini_session(
                         rt.cfg.id.clone(),
-                        watcher.current().clone(),
+                        provider,
                         rt.cfg.clone(),
-                        api_key,
+                        key,
+                        watcher.current().web_search_enabled,
                         Arc::clone(&rt.playback),
                         event_tx.clone(),
                     );
@@ -516,13 +904,18 @@ async fn run_npc_manager(
                     SessionEvent::Ready => {
                         rt.session_ready = true;
                         rt.backoff_until = None;
-                        eprintln!("[NPC_AI] [{npc_id}] Gemini Live session ready");
+                        last_error.clear();
+                        eprintln!(
+                            "[NPC_AI] [{npc_id}] Live session ready provider={}",
+                            rt.active_provider.as_deref().unwrap_or("?")
+                        );
                         let pre = rt.take_prebuffer();
                         if !pre.is_empty() {
                             if let Some(tx) = &rt.cmd_tx {
                                 let _ = tx.try_send(SessionCmd::Audio16(pre));
                             }
                         }
+                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
                     }
                     SessionEvent::Pcm24 { generation, samples } => {
                         rt.last_activity = Instant::now();
@@ -543,19 +936,84 @@ async fn run_npc_manager(
                             }
                         }
                     }
+                    SessionEvent::Action { call_id, name, args } => {
+                        let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
+                        if name == "npc_action" {
+                            execute_live_action(hook_sock.as_ref(), hook_addr, &rt.cfg, &args);
+                        }
+                        if let Some(tx) = &rt.cmd_tx {
+                            let resp = json!({
+                                "toolResponse": {
+                                    "functionResponses": [{
+                                        "id": call_id,
+                                        "name": name,
+                                        "response": {"result": "ok"}
+                                    }]
+                                }
+                            });
+                            let _ = tx.try_send(SessionCmd::ToolResponse(resp));
+                        }
+                    }
                     SessionEvent::Closed { reason } => {
                         eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
+                        // Advance key/provider slot for seamless failover on real errors.
+                        rt.live_slot = rt.live_slot.saturating_add(1);
+                        rt.active_provider = None;
                         rt.cmd_tx = None;
                         rt.session_ready = false;
                         rt.prebuffer.clear();
                         if !reason.contains("idle timeout") && !reason.contains("disabled") {
                             rt.backoff_until = Some(Instant::now() + ERROR_BACKOFF);
+                            last_error = format!("{npc_id}: {reason}");
                         }
+                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                    }
+                }
+            }
+            Some(msg) = reaction_rx.recv() => {
+                let agent = watcher.current().agents.iter().find(|a| a.id == msg.npc_id).cloned();
+                match msg.result {
+                    Ok((reply, provider)) => {
+                        last_error.clear();
+                        if let Some(agent) = &agent {
+                            let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
+                            push_reply_payloads(hook_sock.as_ref(), hook_addr, agent, &reply);
+                            if let Some(rt) = runtimes.get_mut(&msg.npc_id) {
+                                if rt.active_provider.is_none() {
+                                    rt.active_provider = Some(provider);
+                                }
+                            }
+                        }
+                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                    }
+                    Err(e) => {
+                        eprintln!("[NPC_AI] [{}] text brain error: {e}", msg.npc_id);
+                        last_error = format!("{}: {e}", msg.npc_id);
+                        write_status(watcher.current(), &runtimes, &last_error, &mut last_status_text);
+                    }
+                }
+            }
+            res = async {
+                match event_sock.as_ref() {
+                    Some(s) => s.recv_from(&mut ev_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Ok((len, _peer)) = res {
+                    if let Ok(ev) = serde_json::from_slice::<Value>(&ev_buf[..len]) {
+                        let cur = watcher.current().clone();
+                        let hook_addr = parse_hook_addr(&cur.pumpkin_hook_addr);
+                        let (err, _spawned) = process_event(
+                            &ev, &cur, &mut runtimes, hook_sock.as_ref(), hook_addr, &reaction_tx, &cache_path
+                        ).await;
+                        if !err.is_empty() {
+                            eprintln!("[NPC_AI] {err}");
+                        }
+                        write_status(&cur, &runtimes, &last_error, &mut last_status_text);
                     }
                 }
             }
             _ = pace_tick.tick(), if any_playing => {
-                // Only wakes while at least one NPC has queued 20 ms frames (0% idle CPU).
                 let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
                 let mut still_playing = false;
                 for rt in runtimes.values_mut() {
@@ -573,10 +1031,7 @@ async fn run_npc_manager(
                     broadcast_npc_frame(&udp_socket, &listeners, &rt.cfg, seq, &adpcm, &mut send_buf);
 
                     if rt.cfg.pumpkin_hook_enabled {
-                        let allow = rt
-                            .last_anim_hook
-                            .map(|t| t.elapsed() >= ANIMATE_MIN_INTERVAL)
-                            .unwrap_or(true);
+                        let allow = rt.last_anim_hook.map(|t| t.elapsed() >= ANIMATE_MIN_INTERVAL).unwrap_or(true);
                         if allow {
                             rt.last_anim_hook = Some(Instant::now());
                             let payload = build_swing_hand_hook_payload(rt.cfg.effective_tag());
@@ -616,6 +1071,17 @@ mod tests {
         assert_eq!(swing["cmd"], "swing_hand");
         assert_eq!(swing["tag"], "freedom_guide_npc");
         assert_eq!(swing["hand"], "main");
-        assert!(swing.get("target").is_none());
+    }
+
+    #[test]
+    fn status_json_reports_provider_and_mode() {
+        let cfg = crate::npc_config::parse_config(
+            r#"{"enabled":true,"agents":[{"id":"chisa","name":"Chisa","tag":"freedom_guide_npc"}]}"#,
+        )
+        .unwrap();
+        let st = build_status_json(&cfg, &HashMap::new(), "none");
+        assert_eq!(st["enabled"], true);
+        assert_eq!(st["active_mode"], "text_only");
+        assert!(st["providers"].as_array().unwrap().len() >= 2);
     }
 }

@@ -15,6 +15,8 @@ mod npc_ai;
 mod npc_audio;
 mod npc_config;
 mod npc_gemini;
+mod npc_http;
+mod npc_text;
 mod shop;
 
 use std::collections::{HashMap, HashSet};
@@ -824,7 +826,7 @@ fn main() {
     };
 
     eprintln!(
-        "[PumpkinVoiceRelay v1.5.5] Listening on udp://{} | admins={:?} | kv={} | tokens={} | shop={} | npc_cfg={}",
+        "[PumpkinVoiceRelay v1.6.0] Listening on udp://{} | admins={:?} | kv={} | tokens={} | shop={} | npc_cfg={}",
         bind_addr,
         admins,
         kv_path,

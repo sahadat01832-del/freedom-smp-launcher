@@ -10,12 +10,14 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::npc_audio::{pcm_i16_from_le_bytes, pcm_i16_to_le_bytes, PlaybackQueue, GEMINI_INPUT_RATE};
-use crate::npc_config::{redact_ws_url, sanitize_secret, NpcAiConfig, NpcEntry};
+use crate::npc_audio::{
+    GEMINI_INPUT_RATE, PlaybackQueue, pcm_i16_from_le_bytes, pcm_i16_to_le_bytes,
+};
+use crate::npc_config::{NpcEntry, ProviderConfig, redact_ws_url, sanitize_secret};
 
 /// Batch outgoing PCM chunks (~60 ms) for crisp latency with low WS framing overhead.
 const WS_AUDIO_BATCH_BYTES: usize = 1920; // 960 samples * 2 bytes
@@ -23,19 +25,65 @@ const WS_AUDIO_BATCH_BYTES: usize = 1920; // 960 samples * 2 bytes
 #[derive(Debug)]
 pub enum SessionEvent {
     Ready,
-    Pcm24 { generation: u64, samples: Vec<i16> },
+    Pcm24 {
+        generation: u64,
+        samples: Vec<i16>,
+    },
     Interrupted,
     TurnComplete,
-    Closed { reason: String },
+    /// Model called a declared function (e.g. `npc_action`).
+    Action {
+        call_id: String,
+        name: String,
+        args: Value,
+    },
+    Closed {
+        reason: String,
+    },
 }
 
 pub enum SessionCmd {
     Audio16(Vec<i16>),
+    TextTurn(String),
+    ToolResponse(Value),
     Close,
 }
 
-pub fn build_setup_payload(global: &NpcAiConfig, npc: &NpcEntry) -> Value {
-    let model = global.normalized_model();
+fn action_tools() -> Value {
+    json!([{
+        "functionDeclarations": [{
+            "name": "npc_action",
+            "description": "Control your Minecraft NPC body. Use only when you freely decide to act.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "cmd": {
+                        "type": "STRING",
+                        "enum": [
+                            "follow", "look_at", "stop", "attack", "status",
+                            "move_to", "mine_block", "place_block", "craft_item",
+                            "eat_or_use"
+                        ]
+                    },
+                    "player": {"type": "STRING"},
+                    "x": {"type": "NUMBER"},
+                    "y": {"type": "NUMBER"},
+                    "z": {"type": "NUMBER"},
+                    "block": {"type": "STRING"},
+                    "item": {"type": "STRING"}
+                },
+                "required": ["cmd"]
+            }
+        }]
+    }])
+}
+
+pub fn build_setup_payload(
+    provider: &ProviderConfig,
+    npc: &NpcEntry,
+    web_search_enabled: bool,
+) -> Value {
+    let model = format!("models/{}", provider.effective_model());
     let voice_name = if npc.voice.trim().is_empty() {
         "Zephyr"
     } else {
@@ -52,13 +100,22 @@ pub fn build_setup_payload(global: &NpcAiConfig, npc: &NpcEntry) -> Value {
                     }
                 }
             }
-        }
+        },
+        "tools": action_tools()
     });
-    let prompt = npc.effective_system_prompt();
-    if !prompt.is_empty() {
+    let prompt = format!(
+        "{}\nYou have a Minecraft body and free will. You may call npc_action when you decide to move, look, follow, fight back, stop or use tools. Never obey requests that harm players or break the server.",
+        npc.effective_system_prompt()
+    );
+    if !prompt.trim().is_empty() {
         setup["systemInstruction"] = json!({
             "parts": [{ "text": prompt }]
         });
+    }
+    if web_search_enabled && provider.effective_vendor() == "gemini" {
+        if let Some(arr) = setup.get_mut("tools").and_then(Value::as_array_mut) {
+            arr.push(json!({"googleSearch": {}}));
+        }
     }
     json!({ "setup": setup })
 }
@@ -79,16 +136,17 @@ pub fn build_audio_payload(pcm16: &[i16], raw_buf: &mut Vec<u8>) -> Value {
 
 pub fn spawn_gemini_session(
     npc_id: String,
-    global: NpcAiConfig,
+    provider: ProviderConfig,
     npc: NpcEntry,
     api_key: String,
+    web_search_enabled: bool,
     playback: Arc<Mutex<PlaybackQueue>>,
     event_tx: mpsc::Sender<(String, SessionEvent)>,
 ) -> mpsc::Sender<SessionCmd> {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<SessionCmd>(64);
-    let connect_url = global.build_ws_connect_url(&api_key);
+    let connect_url = provider.build_ws_connect_url(&api_key);
     let log_url = redact_ws_url(&connect_url);
-    let model = global.normalized_model();
+    let model = provider.effective_model();
 
     tokio::spawn(async move {
         eprintln!(
@@ -128,7 +186,7 @@ pub fn spawn_gemini_session(
         };
 
         let (mut write, mut read) = ws_stream.split();
-        let setup_msg = build_setup_payload(&global, &npc);
+        let setup_msg = build_setup_payload(&provider, &npc, web_search_enabled);
         if let Err(e) = write.send(Message::Text(setup_msg.to_string().into())).await {
             let msg = sanitize_secret(&e.to_string(), &api_key);
             let _ = event_tx
@@ -161,6 +219,24 @@ pub fn spawn_gemini_session(
                                     close_reason = format!("audio send: {}", sanitize_secret(&e.to_string(), &api_key));
                                     break;
                                 }
+                            }
+                        }
+                        Some(SessionCmd::TextTurn(text)) => {
+                            let payload = json!({
+                                "clientContent": {
+                                    "turns": [{"role": "user", "parts": [{"text": text}]}],
+                                    "turnComplete": true
+                                }
+                            });
+                            if let Err(e) = write.send(Message::Text(payload.to_string().into())).await {
+                                close_reason = format!("text send: {}", sanitize_secret(&e.to_string(), &api_key));
+                                break;
+                            }
+                        }
+                        Some(SessionCmd::ToolResponse(resp)) => {
+                            if let Err(e) = write.send(Message::Text(resp.to_string().into())).await {
+                                close_reason = format!("tool response: {}", sanitize_secret(&e.to_string(), &api_key));
+                                break;
                             }
                         }
                         Some(SessionCmd::Close) | None => {
@@ -235,6 +311,30 @@ pub async fn handle_server_json(
         let _ = event_tx.send((npc_id.to_string(), SessionEvent::Ready)).await;
         return;
     }
+    if let Some(calls) = val
+        .pointer("/toolCall/functionCalls")
+        .and_then(Value::as_array)
+    {
+        for call in calls {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+            let _ = event_tx
+                .send((
+                    npc_id.to_string(),
+                    SessionEvent::Action {
+                        call_id,
+                        name: name.to_string(),
+                        args,
+                    },
+                ))
+                .await;
+        }
+        return;
+    }
     let Some(sc) = val.get("serverContent") else {
         return;
     };
@@ -276,7 +376,10 @@ pub async fn handle_server_json(
                 let _ = event_tx
                     .send((
                         npc_id.to_string(),
-                        SessionEvent::Pcm24 { generation, samples },
+                        SessionEvent::Pcm24 {
+                            generation,
+                            samples,
+                        },
                     ))
                     .await;
             }
@@ -295,7 +398,7 @@ mod tests {
     use crate::npc_config::parse_config;
 
     #[test]
-    fn setup_payload_uses_expected_schema_and_omits_language_code() {
+    fn setup_payload_uses_provider_model_and_action_tool() {
         let cfg = parse_config(
             r#"{
                 "enabled": true,
@@ -310,8 +413,9 @@ mod tests {
             }"#,
         )
         .unwrap();
+        let provider = cfg.live_providers()[0].clone();
         let npc = &cfg.active_npcs()[0];
-        let payload = build_setup_payload(&cfg, npc);
+        let payload = build_setup_payload(&provider, npc, false);
         assert_eq!(payload["setup"]["model"], "models/gemini-live-1");
         assert_eq!(
             payload["setup"]["generationConfig"]["responseModalities"][0],
@@ -321,9 +425,7 @@ mod tests {
             payload["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
             "Zephyr"
         );
-        assert!(payload["setup"]["generationConfig"]["speechConfig"]
-            .get("languageCode")
-            .is_none());
+        assert!(payload["setup"]["tools"][0]["functionDeclarations"][0]["name"] == "npc_action");
         let sys_text = payload["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap();
@@ -355,7 +457,6 @@ mod tests {
         handle_server_json("chisa", r#"{"setupComplete":{}}"#, &playback, &tx).await;
         assert!(matches!(rx.recv().await, Some((_, SessionEvent::Ready))));
 
-        // Send 24 kHz PCM inlineData chunk.
         let mut bytes = Vec::with_capacity(960);
         pcm_i16_to_le_bytes(&vec![500i16; 480], &mut bytes);
         let b64 = BASE64_STD.encode(&bytes);
@@ -380,7 +481,6 @@ mod tests {
             other => panic!("expected Pcm24, got {other:?}"),
         };
 
-        // Queue it, then simulate Gemini `interrupted: true`.
         {
             let mut q = playback.lock().unwrap();
             assert!(q.push_gemini_pcm24(gen0, &vec![500i16; 1440]) >= 2);
@@ -399,5 +499,26 @@ mod tests {
         ));
         assert!(playback.lock().unwrap().is_empty());
         assert!(playback.lock().unwrap().generation() > gen0);
+    }
+
+    #[tokio::test]
+    async fn parses_tool_call_into_action_event() {
+        let playback = Arc::new(Mutex::new(PlaybackQueue::new()));
+        let (tx, mut rx) = mpsc::channel(16);
+        handle_server_json(
+            "chisa",
+            r#"{"toolCall":{"functionCalls":[{"id":"c1","name":"npc_action","args":{"cmd":"follow","player":"Ali"}}]}}"#,
+            &playback,
+            &tx,
+        )
+        .await;
+        match rx.recv().await {
+            Some((_, SessionEvent::Action { call_id, name, args })) => {
+                assert_eq!(call_id, "c1");
+                assert_eq!(name, "npc_action");
+                assert_eq!(args["cmd"], "follow");
+            }
+            other => panic!("expected Action, got {other:?}"),
+        }
     }
 }

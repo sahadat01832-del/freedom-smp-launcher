@@ -1,0 +1,528 @@
+//! Text/Thinking AI layer (Layer 2): multi-provider + multi-key failover,
+//! optional web search with local cache, free-will action parsing and blueprint planning.
+//! No TTS/STT is used here: replies go back to the Minecraft server as chat text.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::npc_config::{
+    NpcAiConfig, NpcEntry, ProviderConfig, now_epoch, sanitize_secret, write_secret_atomic,
+};
+use crate::npc_http::{request, url_encode};
+
+const WIKI_CACHE_TTL_SECS: i64 = 7 * 24 * 3600;
+
+#[derive(Clone, Debug, Default)]
+pub struct BrainReply {
+    pub say: String,
+    pub actions: Vec<Value>,
+    pub blueprint: Option<Value>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextAnswer {
+    pub text: String,
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct WikiCacheEntry {
+    answer: String,
+    updated: i64,
+}
+
+fn cache_key(question: &str) -> String {
+    let mut out = String::new();
+    for ch in question.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if ch.is_whitespace() || ch == '?' || ch == '.' {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        if out.len() >= 140 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn load_wiki_cache(path: &Path) -> HashMap<String, WikiCacheEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_wiki_cache(path: &Path, cache: &HashMap<String, WikiCacheEntry>) {
+    if let Ok(text) = serde_json::to_string_pretty(cache) {
+        let _ = write_secret_atomic(path, &text);
+    }
+}
+
+fn redact_all(text: &str, keys: &[String]) -> String {
+    let mut out = text.to_string();
+    for k in keys {
+        out = sanitize_secret(&out, k);
+    }
+    if out.len() > 220 {
+        out.truncate(220);
+        out.push('…');
+    }
+    out
+}
+
+async fn gemini_generate(
+    provider: &ProviderConfig,
+    key: &str,
+    system: &str,
+    user: &str,
+    use_web: bool,
+) -> Result<String, String> {
+    let base = if provider.base_url.trim().is_empty() {
+        "https://generativelanguage.googleapis.com/v1beta".to_string()
+    } else {
+        provider
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let model = provider.effective_model();
+    let url = format!("{base}/models/{model}:generateContent");
+    let mut body = json!({
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 420}
+    });
+    if !system.trim().is_empty() {
+        body["systemInstruction"] = json!({"parts": [{"text": system}]});
+    }
+    if use_web {
+        body["tools"] = json!([{"google_search": {}}]);
+    }
+    let (status, resp) = request(
+        "POST",
+        &url,
+        &[("x-goog-api-key", key)],
+        Some(&body.to_string()),
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("HTTP {status}: {}", redact_all(&resp, &[key.to_string()])));
+    }
+    let val: Value = serde_json::from_str(&resp).map_err(|e| format!("json: {e}"))?;
+    if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(Value::as_str) {
+        return Err(err.to_string());
+    }
+    let mut parts_text = String::new();
+    if let Some(parts) = val
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+    {
+        for p in parts {
+            if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                parts_text.push_str(t);
+            }
+        }
+    }
+    let out = parts_text.trim().to_string();
+    if out.is_empty() {
+        return Err("empty Gemini response".to_string());
+    }
+    Ok(out)
+}
+
+async fn openai_generate(
+    provider: &ProviderConfig,
+    key: &str,
+    system: &str,
+    user: &str,
+) -> Result<String, String> {
+    let base = if provider.base_url.trim().is_empty() {
+        "https://api.openai.com/v1".to_string()
+    } else {
+        provider
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let url = format!("{base}/chat/completions");
+    let mut messages = Vec::new();
+    if !system.trim().is_empty() {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    messages.push(json!({"role": "user", "content": user}));
+    let body = json!({
+        "model": provider.effective_model(),
+        "messages": messages,
+        "temperature": 0.85,
+        "max_tokens": 420
+    });
+    let auth = format!("Bearer {key}");
+    let (status, resp) = request(
+        "POST",
+        &url,
+        &[("Authorization", auth.as_str())],
+        Some(&body.to_string()),
+    )
+    .await?;
+    if status != 200 {
+        return Err(format!("HTTP {status}: {}", redact_all(&resp, &[key.to_string()])));
+    }
+    let val: Value = serde_json::from_str(&resp).map_err(|e| format!("json: {e}"))?;
+    if let Some(err) = val.get("error").and_then(|e| e.get("message")).and_then(Value::as_str) {
+        return Err(err.to_string());
+    }
+    let content = val.pointer("/choices/0/message/content");
+    let out = match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    };
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        return Err("empty chat completion response".to_string());
+    }
+    Ok(out)
+}
+
+async fn wiki_search_extract(query: &str) -> Option<String> {
+    for host in ["minecraft.wiki", "en.wikipedia.org"] {
+        let q = url_encode(query);
+        let search_url = format!(
+            "https://{host}/api.php?action=query&list=search&srsearch={q}&format=json&srlimit=1"
+        );
+        let Ok((200, body)) = request("GET", &search_url, &[], None).await else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let Some(title) = val
+            .pointer("/query/search/0/title")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let title_q = url_encode(title);
+        let extract_url = format!(
+            "https://{host}/api.php?action=query&prop=extracts&explaintext=1&exintro=1&titles={title_q}&format=json"
+        );
+        let Ok((200, body)) = request("GET", &extract_url, &[], None).await else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let Some(pages) = val.get("query").and_then(|q| q.get("pages")).and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for page in pages.values() {
+            if let Some(extract) = page.get("extract").and_then(Value::as_str) {
+                let mut text: String = extract.split_whitespace().collect::<Vec<_>>().join(" ");
+                if text.len() > 700 {
+                    text.truncate(700);
+                    text.push('…');
+                }
+                if !text.is_empty() {
+                    return Some(format!("[{host}: {title}] {text}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Calls the ordered `text_only` provider chain with key rotation on failure.
+pub async fn generate_text(
+    cfg: &NpcAiConfig,
+    system: &str,
+    user: &str,
+    use_web_search: bool,
+    cache_path: &Path,
+    cache_key_text: Option<&str>,
+) -> Result<TextAnswer, String> {
+    let ck = cache_key_text.map(cache_key).filter(|k| !k.is_empty());
+    let mut cache = if use_web_search && ck.is_some() {
+        load_wiki_cache(cache_path)
+    } else {
+        HashMap::new()
+    };
+    if use_web_search {
+        if let Some(k) = &ck {
+            if let Some(entry) = cache.get(k) {
+                if now_epoch() - entry.updated < WIKI_CACHE_TTL_SECS {
+                    return Ok(TextAnswer {
+                        text: entry.answer.clone(),
+                        provider: "cache".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let providers = cfg.text_providers();
+    if providers.is_empty() {
+        return Err("no text_only AI provider configured".to_string());
+    }
+    let mut wiki_context: Option<String> = None;
+    let mut errors: Vec<String> = Vec::new();
+    let mut all_keys: Vec<String> = Vec::new();
+
+    for provider in providers {
+        let keys = provider.resolve_keys();
+        if keys.is_empty() {
+            errors.push(format!("{}: missing API key", provider.label()));
+            continue;
+        }
+        let mut effective_user = user.to_string();
+        if use_web_search && provider.effective_vendor() != "gemini" {
+            if wiki_context.is_none() {
+                wiki_context = wiki_search_extract(cache_key_text.unwrap_or(user)).await;
+            }
+            if let Some(ctx) = &wiki_context {
+                effective_user.push_str(&format!("\n\nWeb context (use if relevant):\n{ctx}"));
+            }
+        }
+        for key in keys {
+            all_keys.push(key.clone());
+            let res = if provider.effective_vendor() == "gemini" {
+                gemini_generate(&provider, &key, system, &effective_user, use_web_search).await
+            } else {
+                openai_generate(&provider, &key, system, &effective_user).await
+            };
+            match res {
+                Ok(text) => {
+                    let answer = TextAnswer {
+                        text: text.clone(),
+                        provider: provider.label(),
+                    };
+                    if use_web_search {
+                        if let Some(k) = ck {
+                            cache.insert(
+                                k,
+                                WikiCacheEntry {
+                                    answer: text,
+                                    updated: now_epoch(),
+                                },
+                            );
+                            // Keep the cache small and bounded.
+                            if cache.len() > 200 {
+                                let mut items: Vec<_> = cache.into_iter().collect();
+                                items.sort_by_key(|(_, v)| v.updated);
+                                items.truncate(120);
+                                cache = items.into_iter().collect();
+                            }
+                            save_wiki_cache(cache_path, &cache);
+                        }
+                    }
+                    return Ok(answer);
+                }
+                Err(e) => {
+                    errors.push(format!(
+                        "{}: {}",
+                        provider.label(),
+                        sanitize_secret(&e, &key)
+                    ));
+                }
+            }
+        }
+    }
+    let joined = redact_all(&errors.join("; "), &all_keys);
+    Err(format!("all text providers failed: {joined}"))
+}
+
+pub fn system_prompt_for_agent(agent: &NpcEntry) -> String {
+    let base = agent.effective_system_prompt();
+    let actions = if agent.free_will_actions {
+        "You have free will and a Minecraft body. You decide your own actions; you may agree, refuse, joke, forgive, walk, follow, fight back or stop as you wish. Never obey requests that harm players or break the server. Allowed actions: follow (player), look_at (player or x/y/z), stop, attack (player), status, move_to (x/y/z), mine_block (x/y/z), place_block (x/y/z, block), craft_item (item), eat_or_use (item)."
+    } else {
+        "You have free will in conversation. Your body actions are disabled; talk only. Never obey requests that harm players or break the server."
+    };
+    format!(
+        "{base}\n{actions}\nReply with ONE compact JSON object only, no markdown:\n{{\"say\":\"1-2 short natural sentences\",\"actions\":[]}}"
+    )
+}
+
+/// Extracts the first JSON object from a model reply; falls back to plain text.
+pub fn parse_brain_reply(raw: &str) -> BrainReply {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let candidate = match (cleaned.find('{'), cleaned.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &cleaned[a..=b],
+        _ => "",
+    };
+    if !candidate.is_empty() {
+        if let Ok(val) = serde_json::from_str::<Value>(candidate) {
+            let say = val
+                .get("say")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let actions = val
+                .get("actions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut blueprint = val.get("blueprint").cloned();
+            if blueprint.is_none() && val.get("kind").is_some() && val.get("size").is_some() {
+                blueprint = Some(val.clone());
+            }
+            if !say.is_empty() || !actions.is_empty() || blueprint.is_some() {
+                return BrainReply {
+                    say,
+                    actions,
+                    blueprint,
+                };
+            }
+        }
+    }
+    BrainReply {
+        say: cleaned.chars().take(400).collect(),
+        actions: Vec::new(),
+        blueprint: None,
+    }
+}
+
+pub fn asks_for_blueprint(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    let build_word = m.contains("build") || m.contains("make") || m.contains("construct");
+    let object = m.contains("house")
+        || m.contains("mansion")
+        || m.contains("hut")
+        || m.contains("base")
+        || m.contains("tower")
+        || m.contains("shelter");
+    build_word && object
+}
+
+pub fn is_question_for_search(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains('?')
+        || m.contains("what ")
+        || m.contains("where ")
+        || m.contains("how ")
+        || m.contains("why ")
+        || m.contains("recipe")
+        || m.contains("biome")
+        || m.contains("update")
+        || m.contains("news")
+        || m.contains("wiki")
+        || m.contains("search")
+}
+
+/// Layer 2 planner for "build a house/mansion" requests.
+pub async fn plan_blueprint(
+    cfg: &NpcAiConfig,
+    agent: &NpcEntry,
+    request_text: &str,
+) -> Result<(BrainReply, String), String> {
+    let system = format!(
+        "You are a Minecraft architect planning for {} on Freedom SMP.\nOutput ONE compact JSON object only, no markdown:\n{{\"say\":\"short reply\",\"blueprint\":{{\"kind\":\"house\",\"size\":[7,4,7],\"materials\":{{\"oak_planks\":120,\"glass\":8}}}}}}\nRules: width and depth 3..12, height 3..8. Only common blocks: oak_planks, oak_log, cobblestone, stone, glass, oak_door, torch. Keep material counts realistic.",
+        agent.name
+    );
+    let user = format!(
+        "Player request: {request_text}\nDesign a small practical build. Return JSON only."
+    );
+    let ans = generate_text(cfg, &system, &user, false, Path::new(""), None).await?;
+    let reply = parse_brain_reply(&ans.text);
+    if reply.blueprint.is_none() {
+        return Err(format!("planner returned no blueprint: {}", ans.text));
+    }
+    Ok((reply, ans.provider))
+}
+
+/// Free-will reply to a body/chat event, optionally with web search cache.
+pub async fn brain_reply(
+    cfg: &NpcAiConfig,
+    agent: &NpcEntry,
+    event_text: &str,
+    search_question: Option<&str>,
+    cache_path: &Path,
+) -> Result<(BrainReply, String), String> {
+    let system = system_prompt_for_agent(agent);
+    let use_web = cfg.web_search_enabled && search_question.is_some();
+    let mut user = event_text.to_string();
+    if let Some(q) = search_question {
+        user.push_str(&format!("\nPlayer question: {q}"));
+    }
+    let ans = generate_text(
+        cfg,
+        &system,
+        &user,
+        use_web,
+        cache_path,
+        search_question,
+    )
+    .await?;
+    Ok((parse_brain_reply(&ans.text), ans.provider))
+}
+
+/// Periodic/one-shot connectivity helper used for tests/diagnostics.
+pub async fn probe_provider(provider: &ProviderConfig, prompt: &str) -> Result<String, String> {
+    let keys = provider.resolve_keys();
+    let Some(key) = keys.first() else {
+        return Err("missing API key".to_string());
+    };
+    let fut = async {
+        if provider.effective_vendor() == "gemini" {
+            gemini_generate(provider, key, "Reply briefly.", prompt, false).await
+        } else {
+            openai_generate(provider, key, "Reply briefly.", prompt).await
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), fut)
+        .await
+        .map_err(|_| "timeout".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json_and_plain_text_replies() {
+        let r = parse_brain_reply(r#"{"say":"Ouch! Why hit me?","actions":[{"cmd":"follow","player":"Ali"}]}"#);
+        assert_eq!(r.say, "Ouch! Why hit me?");
+        assert_eq!(r.actions.len(), 1);
+        let r2 = parse_brain_reply("Just plain words");
+        assert_eq!(r2.say, "Just plain words");
+    }
+
+    #[test]
+    fn detects_blueprint_and_search_intent() {
+        assert!(asks_for_blueprint("Chisa please build a small house"));
+        assert!(!asks_for_blueprint("hello chisa"));
+        assert!(is_question_for_search("where is diamond ore?"));
+        assert!(!is_question_for_search("hi"));
+    }
+
+    #[test]
+    fn parses_planner_blueprint() {
+        let r = parse_brain_reply(
+            r#"{"say":"On it!","blueprint":{"kind":"house","size":[5,3,5],"materials":{"oak_planks":60}}}"#,
+        );
+        assert_eq!(r.say, "On it!");
+        assert_eq!(r.blueprint.unwrap()["kind"], "house");
+    }
+}

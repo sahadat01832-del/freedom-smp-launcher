@@ -45,6 +45,9 @@ static PENDING_VOICE_AUTH: Mutex<Option<VoiceAuthPayload>> = Mutex::new(None);
 static PENDING_JOINED_USER: Mutex<Option<String>> = Mutex::new(None);
 static CURRENT_USERNAME: Mutex<String> = Mutex::new(String::new());
 
+/// File name used for shader pack compile error reports on every platform.
+pub const SHADER_ERROR_FILE: &str = "freedom_shader_error.txt";
+
 pub const DEFAULT_VOICE_HOST: &str = "stalling-malaria.tun.ply.gg";
 pub const DEFAULT_VOICE_PORT: u16 = 47740;
 

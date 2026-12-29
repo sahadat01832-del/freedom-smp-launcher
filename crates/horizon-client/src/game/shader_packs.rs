@@ -284,7 +284,7 @@ impl Game<'_> {
                     }
                     active = renderer.has_active_shader_pack();
                 }
-                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_bridge::SHADER_ERROR_FILE);
                 if active {
                     let _ = std::fs::remove_file(&err_file);
                     self.pack_ids = Some(PackIds {
@@ -310,7 +310,7 @@ impl Game<'_> {
             Ok(Err(e)) => {
                 self.pack_ids = None;
                 log::warn!("shader pack {name}: {e}");
-                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_bridge::SHADER_ERROR_FILE);
                 let _ = std::fs::write(
                     &err_file,
                     format!("{name}: {}", e.chars().take(700).collect::<String>()),
@@ -320,7 +320,7 @@ impl Game<'_> {
                 }
             }
             Err(panic) => {
-                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_pc::SHADER_ERROR_FILE);
+                let err_file = Self::shader_packs_dir().join(horizon_client::freedom_bridge::SHADER_ERROR_FILE);
                 let _ = std::fs::write(
                     &err_file,
                     format!("{name}: shader pack crashed: {}", panic.chars().take(700).collect::<String>()),

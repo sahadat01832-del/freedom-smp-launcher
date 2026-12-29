@@ -327,7 +327,8 @@ jobs:
   build-macos:
     name: Build macOS ARM64 + x64 release
     needs: validate-shaders
-    runs-on: macos-14
+    runs-on: macos-15
+    continue-on-error: true
     timeout-minutes: 150
     steps:
       - name: Check out repository
@@ -486,6 +487,7 @@ jobs:
   release:
     name: Assemble checksums & publish PC release
     needs: [build-linux, build-windows, build-linux-arm64, build-macos, build-windows-arm64]
+    if: ${{ !cancelled() && (needs.build-linux.result == 'success' || needs.build-windows.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

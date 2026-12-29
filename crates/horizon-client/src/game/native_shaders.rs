@@ -167,7 +167,7 @@ impl Game<'_> {
                 horizon_client::freedom_bridge::set_shader_runtime_status("Active (Native WGSL)");
                 let err_file = path
                     .parent()
-                    .map(|d| d.join(horizon_client::freedom_pc::SHADER_ERROR_FILE));
+                    .map(|d| d.join(horizon_client::freedom_bridge::SHADER_ERROR_FILE));
                 if let Some(err_file) = err_file {
                     let _ = std::fs::remove_file(err_file);
                 }
@@ -205,7 +205,7 @@ impl Game<'_> {
                 horizon_client::freedom_bridge::set_shader_runtime_status(&status);
                 let err_file = path
                     .parent()
-                    .map(|d| d.join(horizon_client::freedom_pc::SHADER_ERROR_FILE));
+                    .map(|d| d.join(horizon_client::freedom_bridge::SHADER_ERROR_FILE));
                 if let Some(err_file) = err_file {
                     let _ = std::fs::write(
                         &err_file,

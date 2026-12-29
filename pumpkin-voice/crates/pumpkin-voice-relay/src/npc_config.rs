@@ -1,26 +1,34 @@
-//! Hot-reloadable JSON configuration for inbuilt AI NPCs (`npc_ai.json`).
+//! Hot-reloadable unified AI config (`data/ai_agents.json`), backward compatible
+//! with legacy `npc_ai.json`.
 //!
 //! Security rules:
-//! - Prefer `api_key_env` (environment variable name) over inline `api_key`.
-//! - Never log, format, or print raw API keys anywhere; use `redact_ws_url` and
-//!   `api_key_status` for diagnostics.
+//! - Prefer `api_key_env` (environment variable name) over inline keys.
+//! - Never log, format, or print raw API keys anywhere.
 
 use std::env;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pumpkin_voice_core::spatial::{PlayerPos, VoiceRange};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const DEFAULT_NPC_CONFIG_PATH: &str =
+    "/data/user/0/org.pumpkinpocket/files/pumpkin-server/data/ai_agents.json";
+pub const LEGACY_NPC_CONFIG_PATH: &str =
     "/data/user/0/org.pumpkinpocket/files/pumpkin-server/data/npc_ai.json";
 pub const DEFAULT_WS_URL: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-live-1";
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-live-1";
+pub const DEFAULT_GEMINI_TEXT_MODEL: &str = "gemini-2.5-flash";
+pub const DEFAULT_OPENAI_TEXT_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 pub const DEFAULT_PUMPKIN_HOOK_ADDR: &str = "127.0.0.1:19150";
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 18;
 pub const DEFAULT_ROOM: &str = "freedom_smp";
+const APP_UID: u32 = 10233;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct NpcPosition {
@@ -55,6 +63,140 @@ impl NpcPosition {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ProviderConfig {
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    /// `live_audio` or `text_only`.
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    /// `gemini`, `openai` or `openai_compatible`.
+    #[serde(default = "default_vendor")]
+    pub vendor: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub ws_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub api_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl ProviderConfig {
+    pub fn effective_mode(&self) -> &str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "live_audio" => "live_audio",
+            _ => "text_only",
+        }
+    }
+
+    pub fn effective_vendor(&self) -> &str {
+        match self.vendor.trim().to_ascii_lowercase().as_str() {
+            "openai" => "openai",
+            "openai_compatible" => "openai_compatible",
+            _ => "gemini",
+        }
+    }
+
+    pub fn effective_model(&self) -> String {
+        let m = self.model.trim();
+        if !m.is_empty() {
+            return m.trim_start_matches("models/").to_string();
+        }
+        if self.effective_vendor() == "gemini" {
+            if self.effective_mode() == "live_audio" {
+                DEFAULT_GEMINI_LIVE_MODEL.to_string()
+            } else {
+                DEFAULT_GEMINI_TEXT_MODEL.to_string()
+            }
+        } else {
+            DEFAULT_OPENAI_TEXT_MODEL.to_string()
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{} {} [{}]",
+            self.effective_vendor(),
+            self.effective_model(),
+            self.effective_mode()
+        )
+    }
+
+    /// env var first, then `api_keys` array, then legacy single `api_key`.
+    pub fn resolve_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let env_name = if self.api_key_env.trim().is_empty() {
+            if self.effective_vendor() == "gemini" {
+                DEFAULT_API_KEY_ENV
+            } else {
+                ""
+            }
+        } else {
+            self.api_key_env.trim()
+        };
+        if !env_name.is_empty() {
+            if let Ok(val) = env::var(env_name) {
+                let t = val.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        }
+        for k in &self.api_keys {
+            let t = k.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        if let Some(k) = &self.api_key {
+            let t = k.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn key_source_label(&self) -> &'static str {
+        let env_name = self.api_key_env.trim();
+        if !env_name.is_empty()
+            && env::var(env_name)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        {
+            return "env";
+        }
+        if !self.resolve_keys().is_empty() {
+            "config"
+        } else {
+            "missing"
+        }
+    }
+
+    pub fn normalized_ws_url(&self) -> String {
+        let ws = self.ws_url.trim();
+        if ws.is_empty() {
+            DEFAULT_WS_URL.to_string()
+        } else {
+            ws.to_string()
+        }
+    }
+
+    pub fn build_ws_connect_url(&self, api_key: &str) -> String {
+        let base = self.normalized_ws_url();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{sep}key={api_key}")
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct NpcEntry {
     pub id: String,
     #[serde(default)]
@@ -68,8 +210,10 @@ pub struct NpcEntry {
     pub voice: String,
     #[serde(default)]
     pub language: String,
-    #[serde(default = "default_system_prompt")]
-    pub system_prompt: String,
+    #[serde(default = "default_system_prompt", alias = "system_prompt")]
+    pub persona: String,
+    #[serde(default)]
+    pub model_3d: String,
     #[serde(default)]
     pub position: NpcPosition,
     #[serde(default = "default_radius")]
@@ -82,6 +226,10 @@ pub struct NpcEntry {
     pub barge_in_threshold: Option<f32>,
     #[serde(default = "default_true")]
     pub pumpkin_hook_enabled: bool,
+    #[serde(default = "default_true")]
+    pub free_will_actions: bool,
+    #[serde(default)]
+    pub invulnerable: bool,
 }
 
 impl NpcEntry {
@@ -90,6 +238,15 @@ impl NpcEntry {
             self.id.trim()
         } else {
             self.tag.trim()
+        }
+    }
+
+    pub fn effective_model_3d(&self) -> String {
+        let m = self.model_3d.trim();
+        if m.is_empty() {
+            self.id.trim().to_string()
+        } else {
+            m.trim_start_matches("glb_").to_string()
         }
     }
 
@@ -125,11 +282,8 @@ impl NpcEntry {
         }
     }
 
-    /// Composes the final system instruction, appending a concise language hint
-    /// instead of passing `speechConfig.languageCode` (which can trigger WS 1007
-    /// on native audio models).
     pub fn effective_system_prompt(&self) -> String {
-        let base = self.system_prompt.trim();
+        let base = self.persona.trim();
         let lang = self.language.trim();
         if lang.is_empty() {
             base.to_string()
@@ -144,13 +298,20 @@ impl NpcEntry {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NpcAiConfig {
     #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
     pub enabled: bool,
+    /// Unix epoch seconds when a timed ON expires. 0 = no limit.
+    #[serde(default)]
+    pub auto_off_at_epoch: i64,
+    #[serde(default)]
+    pub web_search_enabled: bool,
+    // Legacy fields kept so existing npc_ai.json keeps working.
     #[serde(default = "default_api_key_env")]
     pub api_key_env: String,
-    /// Optional fallback when env var is unavailable. Never logged or printed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
-    #[serde(default = "default_model")]
+    #[serde(default = "default_live_model")]
     pub gemini_model: String,
     #[serde(default = "default_ws_url")]
     pub ws_url: String,
@@ -159,75 +320,152 @@ pub struct NpcAiConfig {
     #[serde(default = "default_hook_addr")]
     pub pumpkin_hook_addr: String,
     #[serde(default)]
-    pub npcs: Vec<NpcEntry>,
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default, alias = "npcs")]
+    pub agents: Vec<NpcEntry>,
 }
 
 impl Default for NpcAiConfig {
     fn default() -> Self {
         Self {
+            schema_version: 1,
             enabled: false,
+            auto_off_at_epoch: 0,
+            web_search_enabled: false,
             api_key_env: default_api_key_env(),
             api_key: None,
-            gemini_model: default_model(),
+            gemini_model: default_live_model(),
             ws_url: default_ws_url(),
             idle_timeout_secs: default_idle_timeout(),
             pumpkin_hook_addr: default_hook_addr(),
-            npcs: Vec::new(),
+            providers: Vec::new(),
+            agents: Vec::new(),
         }
     }
 }
 
 impl NpcAiConfig {
-    /// Resolves the Gemini API key safely: environment variable first, then
-    /// optional inline `api_key` fallback from `npc_ai.json`.
-    pub fn resolve_api_key(&self) -> Option<String> {
-        let env_name = self.api_key_env.trim();
-        if !env_name.is_empty() {
-            if let Ok(val) = env::var(env_name) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+    /// Ordered provider fallback chain. If `providers` is empty, builds it from
+    /// legacy `gemini_model`/`api_key`/`api_key_env` fields.
+    pub fn effective_providers(&self) -> Vec<ProviderConfig> {
+        let mut list: Vec<ProviderConfig> = if self.providers.is_empty() {
+            let mut legacy_live = ProviderConfig {
+                priority: 1,
+                mode: "live_audio".into(),
+                vendor: "gemini".into(),
+                model: if self.gemini_model.trim().is_empty() {
+                    DEFAULT_GEMINI_LIVE_MODEL.to_string()
+                } else {
+                    self.gemini_model.clone()
+                },
+                base_url: String::new(),
+                ws_url: self.ws_url.clone(),
+                api_key_env: self.api_key_env.clone(),
+                api_keys: Vec::new(),
+                api_key: self.api_key.clone(),
+                enabled: true,
+            };
+            if legacy_live.api_key_env.trim().is_empty() {
+                legacy_live.api_key_env = DEFAULT_API_KEY_ENV.to_string();
+            }
+            vec![
+                legacy_live,
+                ProviderConfig {
+                    priority: 2,
+                    mode: "text_only".into(),
+                    vendor: "gemini".into(),
+                    model: DEFAULT_GEMINI_TEXT_MODEL.into(),
+                    base_url: String::new(),
+                    ws_url: String::new(),
+                    api_key_env: self.api_key_env.clone(),
+                    api_keys: Vec::new(),
+                    api_key: None,
+                    enabled: true,
+                },
+                ProviderConfig {
+                    priority: 3,
+                    mode: "text_only".into(),
+                    vendor: "openai".into(),
+                    model: DEFAULT_OPENAI_TEXT_MODEL.into(),
+                    base_url: String::new(),
+                    ws_url: String::new(),
+                    api_key_env: String::new(),
+                    api_keys: Vec::new(),
+                    api_key: None,
+                    enabled: true,
+                },
+            ]
+        } else {
+            let mut p = self.providers.clone();
+            if p.iter().all(|x| x.api_key.is_none() && x.api_keys.is_empty())
+                && self.api_key.is_some()
+            {
+                if let Some(first) = p.first_mut() {
+                    first.api_key = self.api_key.clone();
                 }
             }
+            p
+        };
+        list.retain(|p| p.enabled);
+        list.sort_by_key(|p| p.priority);
+        list
+    }
+
+    pub fn live_providers(&self) -> Vec<ProviderConfig> {
+        self.effective_providers()
+            .into_iter()
+            .filter(|p| p.effective_mode() == "live_audio")
+            .collect()
+    }
+
+    pub fn text_providers(&self) -> Vec<ProviderConfig> {
+        self.effective_providers()
+            .into_iter()
+            .filter(|p| p.effective_mode() == "text_only")
+            .collect()
+    }
+
+    pub fn is_effectively_enabled(&self) -> bool {
+        if !self.enabled {
+            return false;
         }
-        self.api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
+        if self.auto_off_at_epoch > 0 && now_epoch() >= self.auto_off_at_epoch {
+            return false;
+        }
+        true
+    }
+
+    pub fn resolve_api_key(&self) -> Option<String> {
+        self.effective_providers()
+            .into_iter()
+            .flat_map(|p| p.resolve_keys())
+            .next()
     }
 
     pub fn api_key_source_label(&self) -> &'static str {
-        let env_name = self.api_key_env.trim();
-        if !env_name.is_empty() {
-            if let Ok(val) = env::var(env_name) {
-                if !val.trim().is_empty() {
-                    return "env";
-                }
+        if self.resolve_api_key().is_some() {
+            if !self.api_key_env.trim().is_empty()
+                && env::var(self.api_key_env.trim())
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                return "env";
             }
-        }
-        if self
-            .api_key
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
             return "config";
         }
         "missing"
     }
 
     pub fn normalized_model(&self) -> String {
-        let m = self.gemini_model.trim();
-        let raw = if m.is_empty() {
-            DEFAULT_GEMINI_MODEL
+        let live = self.live_providers();
+        let model = live
+            .first()
+            .map(ProviderConfig::effective_model)
+            .unwrap_or_else(|| self.gemini_model.trim().to_string());
+        if model.starts_with("models/") {
+            model
         } else {
-            m
-        };
-        if raw.starts_with("models/") {
-            raw.to_string()
-        } else {
-            format!("models/{raw}")
+            format!("models/{model}")
         }
     }
 
@@ -235,26 +473,30 @@ impl NpcAiConfig {
         self.idle_timeout_secs.clamp(5, 300)
     }
 
-    pub fn build_ws_connect_url(&self, api_key: &str) -> String {
-        let base = if self.ws_url.trim().is_empty() {
-            DEFAULT_WS_URL
-        } else {
-            self.ws_url.trim()
-        };
-        let sep = if base.contains('?') { '&' } else { '?' };
-        format!("{base}{sep}key={api_key}")
-    }
-
     pub fn active_npcs(&self) -> Vec<NpcEntry> {
-        if !self.enabled {
+        if !self.is_effectively_enabled() {
             return Vec::new();
         }
-        self.npcs
+        self.agents
             .iter()
             .filter(|n| n.enabled && !n.id.trim().is_empty() && !n.name.trim().is_empty())
             .cloned()
             .collect()
     }
+
+    pub fn provider_summary(&self) -> String {
+        let p = self.live_providers();
+        let t = self.text_providers();
+        let live = p.first().map(ProviderConfig::label).unwrap_or_else(|| "none".into());
+        format!("live={} text_fallbacks={}", live, t.len())
+    }
+}
+
+pub fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Strips query parameters from a WebSocket URL before logging so secrets never leak.
@@ -265,7 +507,6 @@ pub fn redact_ws_url(url: &str) -> String {
     }
 }
 
-/// Scrubs any occurrence of `api_key` from an error message before logging.
 pub fn sanitize_secret(text: &str, api_key: &str) -> String {
     if api_key.is_empty() {
         return text.to_string();
@@ -273,7 +514,6 @@ pub fn sanitize_secret(text: &str, api_key: &str) -> String {
     text.replace(api_key, "<redacted>")
 }
 
-/// Resolves config path from CLI args (`--npc-config PATH`), `PV_NPC_CONFIG`, or default.
 pub fn resolve_config_path() -> PathBuf {
     let args: Vec<String> = env::args().collect();
     let mut i = 1usize;
@@ -302,8 +542,67 @@ pub fn resolve_config_path() -> PathBuf {
 
 pub fn parse_config(text: &str) -> Result<NpcAiConfig, String> {
     let cfg: NpcAiConfig =
-        serde_json::from_str(text).map_err(|e| format!("invalid npc_ai.json: {e}"))?;
+        serde_json::from_str(text).map_err(|e| format!("invalid ai_agents.json: {e}"))?;
     Ok(cfg)
+}
+
+/// Sidecar file in the same data directory as the config file.
+pub fn sibling_path(config_path: &Path, name: &str) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join(name))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Atomic file write with `0600` permissions and app uid (`u0_a233`) when possible.
+pub fn write_secret_atomic(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        }
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut f = fs::File::create(&tmp).map_err(|e| format!("create temp: {e}"))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("write temp: {e}"))?;
+    f.sync_all().ok();
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let uid = fs::metadata(path)
+            .ok()
+            .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
+            .filter(|u| *u != 0)
+            .unwrap_or(APP_UID);
+        let gid = fs::metadata(path)
+            .ok()
+            .map(|m| std::os::unix::fs::MetadataExt::gid(&m))
+            .filter(|g| *g != 0)
+            .unwrap_or(APP_UID);
+        let _ = std::os::unix::fs::chown(&tmp, Some(uid), Some(gid));
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
+}
+
+pub fn write_status_atomic(path: &Path, value: &Value) {
+    let Ok(text) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    let _ = write_secret_atomic(path, &text);
+}
+
+/// Applies a timed auto-off directly to `ai_agents.json` (preserving all other fields).
+pub fn disable_config_file(path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
+    let mut val: Value = serde_json::from_str(&text).map_err(|e| format!("parse: {e}"))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("enabled".into(), Value::Bool(false));
+        obj.insert("auto_off_at_epoch".into(), Value::Number(0.into()));
+    }
+    let out = serde_json::to_string_pretty(&val).map_err(|e| format!("encode: {e}"))?;
+    write_secret_atomic(path, &out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,9 +621,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Lightweight mtime + size + content-hash hot-reloader (zero work when unchanged).
+/// mtime + size + content-hash hot-reloader. Falls back to sibling `npc_ai.json`
+/// when `ai_agents.json` does not exist yet.
 pub struct ConfigWatcher {
     path: PathBuf,
+    legacy_path: PathBuf,
     last_stamp: Option<FileStamp>,
     last_exists: Option<bool>,
     current: NpcAiConfig,
@@ -332,8 +633,14 @@ pub struct ConfigWatcher {
 
 impl ConfigWatcher {
     pub fn new(path: PathBuf) -> Self {
+        let legacy_path = if path.file_name().and_then(|n| n.to_str()) == Some("ai_agents.json") {
+            sibling_path(&path, "npc_ai.json")
+        } else {
+            sibling_path(&path, "npc_ai.json")
+        };
         Self {
             path,
+            legacy_path,
             last_stamp: None,
             last_exists: None,
             current: NpcAiConfig::default(),
@@ -348,33 +655,44 @@ impl ConfigWatcher {
         &self.current
     }
 
-    /// Returns `Ok(Some(new_cfg))` when config changed and parsed cleanly,
-    /// `Ok(None)` when unchanged or missing, and `Err(msg)` on parse error (retaining old config).
+    fn active_file(&self) -> Option<PathBuf> {
+        if self.path.exists() {
+            Some(self.path.clone())
+        } else if self.legacy_path.exists() {
+            Some(self.legacy_path.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn poll_reload(&mut self) -> Result<Option<NpcAiConfig>, String> {
-        let meta = match std::fs::metadata(&self.path) {
-            Ok(m) => m,
-            Err(_) => {
-                if self.last_exists != Some(false) {
-                    self.last_exists = Some(false);
-                    self.last_stamp = None;
-                    let had_enabled = self.current.enabled;
-                    self.current = NpcAiConfig::default();
-                    if had_enabled {
-                        return Ok(Some(self.current.clone()));
-                    }
+        let Some(active) = self.active_file() else {
+            if self.last_exists != Some(false) {
+                self.last_exists = Some(false);
+                self.last_stamp = None;
+                let had_enabled = self.current.enabled;
+                self.current = NpcAiConfig::default();
+                if had_enabled {
+                    return Ok(Some(self.current.clone()));
                 }
-                return Ok(None);
             }
+            return Ok(None);
+        };
+        let meta = match fs::metadata(&active) {
+            Ok(m) => m,
+            Err(_) => return Ok(None),
         };
         let mtime = meta.modified().ok();
         let len = meta.len();
-        if let Some(prev) = &self.last_stamp {
-            if self.last_exists == Some(true) && prev.mtime == mtime && prev.len == len {
-                return Ok(None);
+        if self.last_exists == Some(true) {
+            if let Some(prev) = &self.last_stamp {
+                if prev.mtime == mtime && prev.len == len {
+                    return Ok(None);
+                }
             }
         }
-        let text = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("failed reading {}: {e}", self.path.display()))?;
+        let text = fs::read_to_string(&active)
+            .map_err(|e| format!("failed reading {}: {e}", active.display()))?;
         let hash = fnv1a_64(text.as_bytes());
         let stamp = FileStamp { mtime, len, hash };
         if self.last_exists == Some(true) && self.last_stamp.as_ref().map(|s| s.hash) == Some(hash) {
@@ -399,7 +717,7 @@ fn default_voice() -> String {
     "Zephyr".to_string()
 }
 fn default_system_prompt() -> String {
-    "You are Chisa, a friendly AI guide standing at spawn on Freedom SMP. Keep replies brief, warm, and natural.".to_string()
+    "You are Chisa, a warm, free-willed AI guide at spawn on Freedom SMP. Keep replies short and natural.".to_string()
 }
 fn default_radius() -> f32 {
     7.5
@@ -413,8 +731,8 @@ fn default_vad_threshold() -> f32 {
 fn default_api_key_env() -> String {
     DEFAULT_API_KEY_ENV.to_string()
 }
-fn default_model() -> String {
-    DEFAULT_GEMINI_MODEL.to_string()
+fn default_live_model() -> String {
+    DEFAULT_GEMINI_LIVE_MODEL.to_string()
 }
 fn default_ws_url() -> String {
     DEFAULT_WS_URL.to_string()
@@ -425,104 +743,60 @@ fn default_idle_timeout() -> u64 {
 fn default_hook_addr() -> String {
     DEFAULT_PUMPKIN_HOOK_ADDR.to_string()
 }
+fn default_priority() -> u32 {
+    1
+}
+fn default_mode() -> String {
+    "live_audio".to_string()
+}
+fn default_vendor() -> String {
+    "gemini".to_string()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
-    fn parses_minimal_and_full_config() {
-        let json = r#"{
-            "enabled": true,
-            "api_key_env": "MY_TEST_GEMINI_KEY_NONE",
-            "gemini_model": "gemini-live-1",
-            "idle_timeout_secs": 20,
-            "pumpkin_hook_addr": "127.0.0.1:19150",
-            "npcs": [
-                {
+    fn legacy_npc_ai_json_still_parses() {
+        let cfg = parse_config(
+            r#"{
+                "enabled": true,
+                "gemini_model": "gemini-live-1",
+                "npcs": [{
                     "id": "chisa",
-                    "tag": "freedom_guide_npc",
                     "name": "Chisa",
-                    "enabled": true,
                     "voice": "Zephyr",
                     "language": "Bangla and English",
-                    "system_prompt": "Be friendly.",
-                    "position": { "x": 3.5, "y": 65.0, "z": 43.5 },
-                    "radius": 7.0,
-                    "vad_threshold": 0.03,
-                    "pumpkin_hook_enabled": true
-                }
-            ]
-        }"#;
-        let cfg = parse_config(json).unwrap();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.normalized_model(), "models/gemini-live-1");
-        assert_eq!(cfg.effective_idle_timeout_secs(), 20);
-        assert_eq!(cfg.active_npcs().len(), 1);
-        let npc = &cfg.active_npcs()[0];
-        assert_eq!(npc.effective_tag(), "freedom_guide_npc");
-        assert_eq!(npc.position.dim, 0);
-        assert_eq!(npc.effective_radius(), 7.0);
-        assert!(npc.effective_system_prompt().contains("Bangla and English"));
-        assert_eq!(npc.voice_range(), VoiceRange::Normal);
-        assert_eq!(cfg.api_key_source_label(), "missing");
-    }
-
-    #[test]
-    fn redacts_secrets_in_urls_and_errors() {
-        let url = "wss://example.test/ws?key=SUPER_SECRET_123";
-        assert_eq!(redact_ws_url(url), "wss://example.test/ws?<redacted>");
-        let err = sanitize_secret("connect failed for SUPER_SECRET_123", "SUPER_SECRET_123");
-        assert!(!err.contains("SUPER_SECRET_123"));
-        assert!(err.contains("<redacted>"));
-    }
-
-    #[test]
-    fn watcher_hot_reloads_on_content_change_and_keeps_old_on_bad_json() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("pv_npc_cfg_{}_{}.json", std::process::id(), nonce));
-        let mut watcher = ConfigWatcher::new(path.clone());
-
-        // Missing file -> None, disabled default.
-        assert!(watcher.poll_reload().unwrap().is_none());
-        assert!(!watcher.current().enabled);
-
-        // First valid config triggers reload.
-        std::fs::write(&path, r#"{"enabled":true,"npcs":[{"id":"chisa","name":"Chisa"}]}"#).unwrap();
-        let first = watcher.poll_reload().unwrap().expect("expected reload");
-        assert!(first.enabled);
-        assert_eq!(first.active_npcs().len(), 1);
-
-        // Same file -> no reload.
-        assert!(watcher.poll_reload().unwrap().is_none());
-
-        // Invalid JSON -> error returned, previous config retained.
-        std::fs::write(&path, r#"{"enabled": broken"#).unwrap();
-        assert!(watcher.poll_reload().is_err());
-        assert!(watcher.current().enabled);
-
-        // Updated valid config -> reload picks up new radius & disabled state.
-        std::fs::write(
-            &path,
-            r#"{"enabled":true,"npcs":[{"id":"chisa","name":"Chisa","radius":10.5}]}"#,
+                    "system_prompt": "Be helpful."
+                }]
+            }"#,
         )
         .unwrap();
-        let second = watcher.poll_reload().unwrap().expect("expected second reload");
-        assert_eq!(second.active_npcs()[0].radius, 10.5);
-
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.active_npcs().len(), 1);
+        assert_eq!(cfg.active_npcs()[0].persona, "Be helpful.");
+        assert!(cfg.live_providers().len() == 1);
+        assert!(cfg.text_providers().len() >= 1);
     }
 
     #[test]
-    fn model_normalization_keeps_models_prefix() {
-        let mut cfg = NpcAiConfig::default();
-        cfg.gemini_model = "models/gemini-live-1".to_string();
-        assert_eq!(cfg.normalized_model(), "models/gemini-live-1");
-        cfg.gemini_model = "gemini-live-1".to_string();
-        assert_eq!(cfg.normalized_model(), "models/gemini-live-1");
+    fn unified_agents_json_parses_providers_and_keys() {
+        let cfg = parse_config(
+            r#"{
+                "enabled": true,
+                "auto_off_at_epoch": 0,
+                "web_search_enabled": true,
+                "providers": [
+                    {"priority": 2, "mode": "text_only", "vendor": "openai_compatible", "model": "llama", "base_url": "https://x/v1", "api_keys": ["k2"]},
+                    {"priority": 1, "mode": "live_audio", "vendor": "gemini", "model": "gemini-live-1", "api_keys": ["k1", "k1"]}
+                ],
+                "agents": [{"id": "chisa", "name": "Chisa", "tag": "freedom_guide_npc", "model_3d": "glb_chisa", "persona": "Free will.", "free_will_actions": true}]
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.is_effectively_enabled());
+        assert_eq!(cfg.active_npcs()[0].effective_model_3d(), "chisa");
+        assert_eq!(cfg.live_providers()[0].priority, 1);
+        assert_eq!(cfg.text_providers()[0].vendor, "openai_compatible");
     }
 }

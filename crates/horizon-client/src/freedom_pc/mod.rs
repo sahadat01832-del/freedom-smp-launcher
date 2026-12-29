@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 pub const LAUNCHER_VERSION: &str = "3.0.8";
 pub const LAUNCHER_VERSION_CODE: u32 = 61;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
-pub const SHADER_ERROR_FILE: &str = "freedom_shader_error.txt";
+pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
 pub const DEFAULT_SERVER_HOST: &str = "stalling-indication.tun.ply.gg";
 pub const DEFAULT_SERVER_PORT: u16 = 39519;
