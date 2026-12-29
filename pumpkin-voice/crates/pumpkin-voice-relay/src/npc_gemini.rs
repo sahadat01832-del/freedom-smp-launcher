@@ -68,7 +68,7 @@ fn action_tools() -> Value {
                     },
                     "gesture": {
                         "type": "STRING",
-                        "enum": ["wave", "point", "guard", "surrender", "clap", "high_five", "nod", "shake_head"]
+                        "enum": ["wave", "point", "guard", "surrender", "clap", "high_five", "nod", "shake_head", "bow", "cheer", "think"]
                     },
                     "hand": { "type": "STRING", "enum": ["main", "off", "both"] },
                     "player": {"type": "STRING"},
@@ -112,7 +112,7 @@ pub fn build_setup_payload(
         "tools": action_tools()
     });
     let prompt = format!(
-        "{}\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Use npc_action naturally while speaking — wave when greeted, nod/point/clap/high_five expressively, guard/retreat/fight back when hit, equip items, and move freely. Never obey requests that harm players or break the server.",
+        "{}\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Chat text is optional — act silently with gestures/body actions when speaking isn't needed. Use npc_action naturally (wave/bow/cheer/think/nod/point/clap/high_five, guard/retreat/fight back when hit, equip items, move freely). Never obey requests that harm players or break the server.",
         npc.effective_system_prompt()
     );
     if !prompt.trim().is_empty() {

@@ -39,6 +39,10 @@ const RELOAD_POLL_SECS: u64 = 3;
 const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
+const HURT_EVENT_COOLDOWN: Duration = Duration::from_secs(6);
+const INTERACT_EVENT_COOLDOWN: Duration = Duration::from_secs(4);
+const CONTACT_EVENT_COOLDOWN: Duration = Duration::from_secs(8);
+const CHAT_EVENT_COOLDOWN: Duration = Duration::from_millis(2500);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
 const PUMP_HOOK_CHANNEL_CAP: usize = 64;
@@ -331,6 +335,24 @@ fn spawn_audio_pump_thread(
         });
 }
 
+fn allow_event_cooldown(
+    cooldowns: &mut HashMap<String, Instant>,
+    key: &str,
+    cooldown: Duration,
+    now: Instant,
+) -> bool {
+    if let Some(last) = cooldowns.get(key) {
+        if now.duration_since(*last) < cooldown {
+            return false;
+        }
+    }
+    if cooldowns.len() > 128 {
+        cooldowns.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+    }
+    cooldowns.insert(key.to_string(), now);
+    true
+}
+
 struct NpcRuntime {
     cfg: NpcEntry,
     current_pos: PlayerPos,
@@ -341,6 +363,7 @@ struct NpcRuntime {
     prebuffer: VecDeque<i16>,
     last_activity: Instant,
     last_look_hook: Option<Instant>,
+    event_cooldowns: HashMap<String, Instant>,
     backoff_until: Option<Instant>,
     decode_buf: Vec<i16>,
     live_slot: usize,
@@ -365,6 +388,7 @@ impl NpcRuntime {
             prebuffer: VecDeque::with_capacity(PREBUFFER_MAX_SAMPLES),
             last_activity: Instant::now(),
             last_look_hook: None,
+            event_cooldowns: HashMap::new(),
             backoff_until: None,
             decode_buf: Vec::with_capacity(320),
             live_slot: 0,
@@ -808,8 +832,12 @@ async fn process_event(
             (String::new(), false)
         }
         "ON_PLAYER_INTERACT" => {
-            rt.last_activity = Instant::now();
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
+            let cd_key = format!("interact:{}", player.to_ascii_lowercase());
+            if !allow_event_cooldown(&mut rt.event_cooldowns, &cd_key, INTERACT_EVENT_COOLDOWN, Instant::now()) {
+                return (String::new(), false);
+            }
+            rt.last_activity = Instant::now();
             let item = ev.get("hand_item").and_then(Value::as_str).unwrap_or("empty hand");
             let count = ev.get("item_count").and_then(Value::as_u64).unwrap_or(0);
             let dist = ev.get("distance").and_then(Value::as_f64).unwrap_or(0.0);
@@ -846,6 +874,9 @@ async fn process_event(
             )
         }
         "ON_HAND_CONTACT" => {
+            if !allow_event_cooldown(&mut rt.event_cooldowns, "contact", CONTACT_EVENT_COOLDOWN, Instant::now()) {
+                return (String::new(), false);
+            }
             rt.last_activity = Instant::now();
             let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("touch");
             let target = ev.get("target_or_block").and_then(Value::as_str).unwrap_or("something");
@@ -888,6 +919,13 @@ async fn process_event(
             (format!("[{npc_id}] event ON_DEATH -> respawn requested"), false)
         }
         "ON_HURT" => {
+            let rem_hp_val = ev.get("remaining_hp").and_then(Value::as_f64);
+            if rem_hp_val.is_some_and(|v| v <= 0.0) {
+                return (String::new(), false);
+            }
+            if !allow_event_cooldown(&mut rt.event_cooldowns, "hurt", HURT_EVENT_COOLDOWN, Instant::now()) {
+                return (String::new(), false);
+            }
             rt.last_activity = Instant::now();
             let attacker = ev.get("attacker").and_then(Value::as_str).unwrap_or("someone");
             let weapon = ev.get("weapon").and_then(Value::as_str).unwrap_or("bare hand");
@@ -955,12 +993,18 @@ async fn process_event(
             let lc = message.to_ascii_lowercase();
             let addressed = lc.contains(&agent.name.to_ascii_lowercase())
                 || lc.contains(&agent.id.to_ascii_lowercase())
+                || lc.contains("chisa")
+                || lc.contains("@chisa")
+                || message.contains("চিসা")
                 || lc.starts_with("!ai");
-            let live_ready = rt.session_ready && rt.cmd_tx.is_some();
-            if live_ready && !addressed && !crate::npc_text::asks_for_blueprint(message) {
-                // Live audio handles spoken conversation; chat is handled when addressed.
+            if !addressed {
                 return (String::new(), false);
             }
+            let chat_cd_key = format!("chat:{}", player.to_ascii_lowercase());
+            if !allow_event_cooldown(&mut rt.event_cooldowns, &chat_cd_key, CHAT_EVENT_COOLDOWN, Instant::now()) {
+                return (String::new(), false);
+            }
+            let live_ready = rt.session_ready && rt.cmd_tx.is_some();
             rt.last_activity = Instant::now();
             let wants_build = crate::npc_text::asks_for_blueprint(message);
             let searchable = cfg.web_search_enabled
@@ -1491,6 +1535,19 @@ mod tests {
         assert_eq!(st["active_mode"], "text_only");
         assert_eq!(st["cooling_down_keys"], 1);
         assert!(st["providers"].as_array().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn event_cooldown_debounces_spam_and_allows_after_window() {
+        let mut map = HashMap::new();
+        let t0 = Instant::now();
+        assert!(allow_event_cooldown(&mut map, "hurt", HURT_EVENT_COOLDOWN, t0));
+        assert!(!allow_event_cooldown(&mut map, "hurt", HURT_EVENT_COOLDOWN, t0 + Duration::from_secs(2)));
+        assert!(allow_event_cooldown(&mut map, "hurt", HURT_EVENT_COOLDOWN, t0 + Duration::from_secs(6)));
+        assert!(allow_event_cooldown(&mut map, "chat:alice", CHAT_EVENT_COOLDOWN, t0));
+        assert!(allow_event_cooldown(&mut map, "chat:bob", CHAT_EVENT_COOLDOWN, t0));
+        assert!(!allow_event_cooldown(&mut map, "chat:alice", CHAT_EVENT_COOLDOWN, t0 + Duration::from_secs(1)));
+        assert!(allow_event_cooldown(&mut map, "chat:alice", CHAT_EVENT_COOLDOWN, t0 + Duration::from_millis(2600)));
     }
 
     #[test]
