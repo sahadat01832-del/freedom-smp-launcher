@@ -425,6 +425,12 @@ struct NpcRuntime {
     pending_live_turn: Option<String>,
     /// Most recent player who spoke/chatted/interacted (auto-fills `follow`/`attack`/`look_at`).
     last_speaker: Option<(String, Instant)>,
+    /// True after forwarding live mic audio; falling edge emits `AudioStreamEnd`.
+    had_live_voice_tx: bool,
+    /// Timestamp of the end of the latest user turn, for real `first_audio` latency logging.
+    last_turn_end_at: Option<Instant>,
+    /// Throttles non-essential `ON_HAND_CONTACT` turns so melee swings don't block voice replies.
+    last_contact_turn: Option<Instant>,
 }
 
 impl NpcRuntime {
@@ -454,6 +460,9 @@ impl NpcRuntime {
             transcript_buf: String::new(),
             pending_live_turn: None,
             last_speaker: None,
+            had_live_voice_tx: false,
+            last_turn_end_at: None,
+            last_contact_turn: None,
         }
     }
 
@@ -1118,9 +1127,16 @@ async fn process_event(
             let desc = format!(
                 "Body event ON_HAND_CONTACT: kind={kind}, target={target}, hand_item={hand_item}, result={result}. Acknowledge briefly only if interesting or relevant."
             );
-            if rt.session_ready {
-                if let Some(tx) = &rt.cmd_tx {
-                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
+            if rt.session_ready && !rt.is_speaking() && kind != "attack" {
+                let allow = rt
+                    .last_contact_turn
+                    .map(|t| t.elapsed() >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if allow {
+                    if let Some(tx) = &rt.cmd_tx {
+                        rt.last_contact_turn = Some(Instant::now());
+                        let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                    }
                 }
             }
             (
@@ -1593,6 +1609,15 @@ async fn run_npc_manager(
                 }
 
                 if !voice_active {
+                    if rt.had_live_voice_tx {
+                        rt.had_live_voice_tx = false;
+                        if rt.session_ready {
+                            if let Some(tx) = &rt.cmd_tx {
+                                let _ = tx.try_send(SessionCmd::AudioStreamEnd);
+                                rt.last_turn_end_at = Some(Instant::now());
+                            }
+                        }
+                    }
                     continue;
                 }
                 // While Chisa is actively speaking and the player has NOT crossed
@@ -1671,7 +1696,9 @@ async fn run_npc_manager(
                 } else if !rt.session_ready {
                     rt.push_decode_to_prebuffer();
                 } else if let Some(tx) = &rt.cmd_tx {
-                    let _ = tx.try_send(SessionCmd::Audio16(rt.decode_buf.clone()));
+                    if tx.try_send(SessionCmd::Audio16(rt.decode_buf.clone())).is_ok() {
+                        rt.had_live_voice_tx = true;
+                    }
                 }
             }
             Some((npc_id, ev)) = event_rx.recv() => {
@@ -1699,7 +1726,9 @@ async fn run_npc_manager(
                         let pre = rt.take_prebuffer();
                         if !pre.is_empty() {
                             if let Some(tx) = &rt.cmd_tx {
-                                let _ = tx.try_send(SessionCmd::Audio16(pre));
+                                if tx.try_send(SessionCmd::Audio16(pre)).is_ok() {
+                                    rt.had_live_voice_tx = true;
+                                }
                             }
                         }
                         if let Some(turn) = rt.pending_live_turn.take() {
@@ -1718,6 +1747,13 @@ async fn run_npc_manager(
                     }
                     SessionEvent::Pcm24 { generation, samples } => {
                         rt.last_activity = Instant::now();
+                        if let Some(t0) = rt.last_turn_end_at.take() {
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] first_audio={}ms slot#{}",
+                                t0.elapsed().as_millis(),
+                                rt.live_slot
+                            );
+                        }
                         if let Ok(mut q) = rt.playback.lock() {
                             let _ = q.push_gemini_pcm24(generation, &samples);
                         }
@@ -1828,6 +1864,8 @@ async fn run_npc_manager(
                         rt.cmd_tx = None;
                         rt.session_ready = false;
                         rt.connect_started = None;
+                        rt.had_live_voice_tx = false;
+                        rt.last_turn_end_at = None;
                         if reason.contains("idle timeout") || reason.contains("disabled") || is_inactivity_close(&reason) {
                             rt.prebuffer.clear();
                         }

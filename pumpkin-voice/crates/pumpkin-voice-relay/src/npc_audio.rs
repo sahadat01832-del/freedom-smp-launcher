@@ -11,8 +11,9 @@ pub const GEMINI_INPUT_RATE: u32 = 16_000;
 pub const GEMINI_OUTPUT_RATE: u32 = 24_000;
 /// Maximum queued 20 ms frames (~12 seconds of audio) to bound RAM on ARMv7.
 pub const MAX_PLAYBACK_QUEUE_FRAMES: usize = 600;
-/// Hold turn start until 8 frames (160 ms) are buffered or `TurnComplete` arrives.
-pub const TURN_PREBUFFER_FRAMES: usize = 8;
+/// Hold turn start until 4 frames (80 ms) are buffered or `TurnComplete` arrives.
+/// Clients already hold an 80 ms jitter buffer + PLC, giving ~160 ms end-to-end cushion.
+pub const TURN_PREBUFFER_FRAMES: usize = 4;
 /// Echo-proof barge-in: require 12 consecutive loud frames (240 ms) after grace window.
 pub const BARGE_IN_MIN_FRAMES: u32 = 12;
 /// Grace window right after NPC starts speaking (30 * 20 ms = 600 ms).
@@ -462,20 +463,20 @@ mod tests {
     fn playback_queue_prebuffers_eight_frames_or_releases_on_turn_complete() {
         let mut q = PlaybackQueue::new();
         let gen0 = q.generation();
-        let pcm24 = sine_wave(GEMINI_OUTPUT_RATE, 500.0, 2400, 10_000.0); // ~5 frames
+        let pcm24 = sine_wave(GEMINI_OUTPUT_RATE, 500.0, 1200, 10_000.0); // ~2 frames (< 4)
         let pushed = q.push_gemini_pcm24(gen0, &pcm24);
         assert!(pushed < TURN_PREBUFFER_FRAMES);
-        // Must hold playback until 8 frames queued OR turnComplete arrives.
+        // Must hold playback until 4 frames queued OR turnComplete arrives.
         assert!(q.pop_frame().is_none());
 
-        // Reaching >= 8 frames unlocks steady 20 ms playback.
+        // Reaching >= 4 frames unlocks steady 20 ms playback.
         let _ = q.push_gemini_pcm24(gen0, &pcm24);
         assert!(q.len() >= TURN_PREBUFFER_FRAMES);
         assert!(q.pop_frame().is_some());
 
         // Short turn released immediately by flush_tail (turnComplete).
         let gen1 = q.interrupt_and_flush();
-        assert!(q.push_gemini_pcm24(gen1, &pcm24) >= 4);
+        assert!(q.push_gemini_pcm24(gen1, &pcm24) >= 2);
         assert!(q.pop_frame().is_none());
         let _ = q.flush_tail(gen1);
         assert!(q.pop_frame().is_some());

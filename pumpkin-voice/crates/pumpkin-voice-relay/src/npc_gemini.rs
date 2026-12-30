@@ -19,8 +19,8 @@ use crate::npc_audio::{
 };
 use crate::npc_config::{NpcEntry, ProviderConfig, redact_ws_url, sanitize_secret};
 
-/// Batch outgoing PCM chunks (~60 ms) for crisp latency with low WS framing overhead.
-const WS_AUDIO_BATCH_BYTES: usize = 1920; // 960 samples * 2 bytes
+/// Batch outgoing PCM chunks (~40 ms) for crisp latency with low WS framing overhead.
+const WS_AUDIO_BATCH_BYTES: usize = 1280; // 640 samples * 2 bytes
 
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -49,6 +49,9 @@ pub enum SessionEvent {
 
 pub enum SessionCmd {
     Audio16(Vec<i16>),
+    /// Flush any buffered mic PCM and notify Gemini Live that the speaker paused/finished
+    /// so `automaticActivityDetection` doesn't stall waiting for trailing silence.
+    AudioStreamEnd,
     TextTurn(String),
     ToolResponse(Value),
     Close,
@@ -235,7 +238,7 @@ pub fn spawn_gemini_session(
 
         let mut pending_pcm: Vec<i16> = Vec::with_capacity(WS_AUDIO_BATCH_BYTES);
         let mut raw_buf: Vec<u8> = Vec::with_capacity(WS_AUDIO_BATCH_BYTES * 2);
-        let mut flush_tick = tokio::time::interval(Duration::from_millis(60));
+        let mut flush_tick = tokio::time::interval(Duration::from_millis(40));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Fix A keepalive: Gemini Live closes quiet sockets after ~55-60s.
         // A tiny WS Ping every 25s keeps the session alive inside the local
@@ -261,6 +264,21 @@ pub fn spawn_gemini_session(
                                     close_reason = format!("audio send: {}", sanitize_secret(&e.to_string(), &api_key));
                                     break;
                                 }
+                            }
+                        }
+                        Some(SessionCmd::AudioStreamEnd) => {
+                            if !pending_pcm.is_empty() {
+                                let payload = build_audio_payload(&pending_pcm, &mut raw_buf);
+                                pending_pcm.clear();
+                                if let Err(e) = write.send(Message::Text(payload.to_string().into())).await {
+                                    close_reason = format!("audio flush end: {}", sanitize_secret(&e.to_string(), &api_key));
+                                    break;
+                                }
+                            }
+                            let end_msg = json!({"realtimeInput": {"audioStreamEnd": true}});
+                            if let Err(e) = write.send(Message::Text(end_msg.to_string().into())).await {
+                                close_reason = format!("audioStreamEnd send: {}", sanitize_secret(&e.to_string(), &api_key));
+                                break;
                             }
                         }
                         Some(SessionCmd::TextTurn(text)) => {
