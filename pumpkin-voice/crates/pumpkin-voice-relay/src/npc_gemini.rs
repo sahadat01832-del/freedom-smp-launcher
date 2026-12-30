@@ -119,7 +119,6 @@ pub fn build_setup_payload(
         "model": model,
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "outputAudioTranscription": {},
             "speechConfig": {
                 "voiceConfig": {
                     "prebuiltVoiceConfig": {
@@ -128,6 +127,9 @@ pub fn build_setup_payload(
                 }
             }
         },
+        // Fix D: Live setup carries transcription at setup level (NOT inside
+        // generationConfig — Gemini rejects it there with close 1007).
+        "outputAudioTranscription": {},
         "tools": action_tools()
     });
     let prompt = format!(
@@ -576,8 +578,12 @@ mod tests {
             "Zephyr"
         );
         assert!(payload["setup"]["tools"][0]["functionDeclarations"][0]["name"] == "npc_action");
-        // Fix D: spoken replies are transcribed for chat subtitles.
-        assert!(payload["setup"]["generationConfig"]["outputAudioTranscription"].is_object());
+        // Fix D: spoken replies are transcribed for chat subtitles. Live API
+        // wants it at setup level; inside generationConfig it 1007s (live-probe verified).
+        assert!(payload["setup"]["outputAudioTranscription"].is_object());
+        assert!(payload["setup"]["generationConfig"]
+            .get("outputAudioTranscription")
+            .is_none());
         // Objective 3: web_search is an on-demand tool, never always-on grounding.
         let decls = payload["setup"]["tools"][0]["functionDeclarations"]
             .as_array()
