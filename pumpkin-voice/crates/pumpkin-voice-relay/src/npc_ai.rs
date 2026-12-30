@@ -423,6 +423,8 @@ struct NpcRuntime {
     transcript_buf: String,
     /// Queued Live turn (e.g. portal welcome) flushed as soon as `SessionEvent::Ready` arrives.
     pending_live_turn: Option<String>,
+    /// Most recent player who spoke/chatted/interacted (auto-fills `follow`/`attack`/`look_at`).
+    last_speaker: Option<(String, Instant)>,
 }
 
 impl NpcRuntime {
@@ -451,7 +453,30 @@ impl NpcRuntime {
             pending_hurt: None,
             transcript_buf: String::new(),
             pending_live_turn: None,
+            last_speaker: None,
         }
+    }
+
+    fn note_speaker(&mut self, name: &str, now: Instant, force: bool) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let lock_expired = self
+            .last_speaker
+            .as_ref()
+            .map(|(prev, ts)| {
+                prev.eq_ignore_ascii_case(clean)
+                    || now.duration_since(*ts) >= Duration::from_millis(1200)
+            })
+            .unwrap_or(true);
+        if force || lock_expired {
+            self.last_speaker = Some((clean.to_string(), now));
+        }
+    }
+
+    fn last_speaker_name(&self) -> Option<&str> {
+        self.last_speaker.as_ref().map(|(n, _)| n.as_str())
     }
 
     fn update_cfg(&mut self, cfg: NpcEntry) {
@@ -801,11 +826,37 @@ async fn push_reply_payloads(
     }
 }
 
+fn resolve_action_player(cmd: &str, payload: &mut Value, last_speaker: Option<&str>) {
+    if !matches!(cmd, "follow" | "attack" | "look_at" | "accept_item") {
+        return;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let raw = obj
+        .get("player")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let lower = raw.to_ascii_lowercase();
+    let needs_fallback = raw.is_empty()
+        || matches!(
+            lower.as_str(),
+            "me" | "you" | "user" | "player" | "speaker" | "him" | "her" | "them" | "nearby" | "someone" | "this player" | "the player"
+        );
+    if needs_fallback {
+        if let Some(sp) = last_speaker.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("player".into(), json!(sp));
+        }
+    }
+}
+
 async fn execute_live_action(
     hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     agent: &NpcEntry,
     args: &Value,
+    last_speaker: Option<&str>,
 ) {
     let Some(cmd) = args.get("cmd").and_then(Value::as_str) else {
         return;
@@ -817,11 +868,22 @@ async fn execute_live_action(
         return;
     }
     let mut payload = args.clone();
+    resolve_action_player(&cmd, &mut payload, last_speaker);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("cmd".into(), json!(cmd));
         obj.insert("tag".into(), json!(agent.effective_tag()));
         obj.insert("name".into(), json!(agent.name));
     }
+    let target_p = payload
+        .get("player")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    eprintln!(
+        "[NPC_AI] [{}] action cmd={cmd}{}{}",
+        agent.id,
+        if target_p.is_empty() { "" } else { " player=" },
+        target_p
+    );
     send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
 }
 
@@ -1010,6 +1072,7 @@ async fn process_event(
         "ON_PLAYER_INTERACT" => {
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
             rt.last_activity = Instant::now();
+            rt.note_speaker(player, Instant::now(), true);
             let item = ev.get("hand_item").and_then(Value::as_str).unwrap_or("empty hand");
             let count = ev.get("item_count").and_then(Value::as_u64).unwrap_or(0);
             let dist = ev.get("distance").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1120,14 +1183,14 @@ async fn process_event(
                     let n = *hits;
                     let _ = first_seen;
                     (
-                        format!("[{npc_id}] event ON_HURT by {attacker} coalesced (hit #{n} in 1.5s window, hp={hp})"),
+                        format!("[{npc_id}] event ON_HURT by {attacker} coalesced (hit #{n}, hp={hp})"),
                         false,
                     )
                 }
                 None => {
                     rt.pending_hurt = Some((desc, Instant::now(), 1));
                     (
-                        format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) queued (1.5s coalesce)"),
+                        format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) queued (immediate)"),
                         false,
                     )
                 }
@@ -1164,6 +1227,7 @@ async fn process_event(
             }
             let live_ready = rt.session_ready && rt.cmd_tx.is_some();
             rt.last_activity = Instant::now();
+            rt.note_speaker(player, Instant::now(), true);
             let wants_build = crate::npc_text::asks_for_blueprint(message);
             let searchable = cfg.web_search_enabled
                 && crate::npc_text::is_question_for_search(message);
@@ -1525,12 +1589,21 @@ async fn run_npc_manager(
                     if let Ok(mut q) = rt.playback.lock() {
                         q.interrupt_and_flush();
                     }
+                    rt.note_speaker(&inbound.speaker_name, Instant::now(), true);
                 }
 
                 if !voice_active {
                     continue;
                 }
-                rt.last_activity = Instant::now();
+                // While Chisa is actively speaking and the player has NOT crossed
+                // the echo-proof barge-in gate, do NOT stream speaker bleed or
+                // bystander noise to Gemini Live (prevents `server interrupted` loops).
+                if npc_speaking && !barge_in {
+                    continue;
+                }
+                let now_spk = Instant::now();
+                rt.last_activity = now_spk;
+                rt.note_speaker(&inbound.speaker_name, now_spk, false);
 
                 if rt.cfg.pumpkin_hook_enabled {
                     let allow = rt.last_look_hook.map(|t| t.elapsed() >= LOOK_AT_MIN_INTERVAL).unwrap_or(true);
@@ -1725,7 +1798,14 @@ async fn run_npc_manager(
                             let hook_addr =
                                 parse_hook_addr(&watcher.current().pumpkin_hook_addr);
                             if name == "npc_action" {
-                                execute_live_action(hook_sock, hook_addr, &rt.cfg, &args).await;
+                                execute_live_action(
+                                    hook_sock,
+                                    hook_addr,
+                                    &rt.cfg,
+                                    &args,
+                                    rt.last_speaker_name(),
+                                )
+                                .await;
                             }
                             if let Some(tx) = &rt.cmd_tx {
                                 let resp = json!({
@@ -1748,7 +1828,9 @@ async fn run_npc_manager(
                         rt.cmd_tx = None;
                         rt.session_ready = false;
                         rt.connect_started = None;
-                        rt.prebuffer.clear();
+                        if reason.contains("idle timeout") || reason.contains("disabled") || is_inactivity_close(&reason) {
+                            rt.prebuffer.clear();
+                        }
                         let slots = live_slots(watcher.current());
                         let next_slot = failed_slot.saturating_add(1);
                         rt.live_slot = next_slot;
@@ -2016,6 +2098,25 @@ mod tests {
         let t0 = Instant::now();
         assert!(hurt_ready_to_flush(t0, t0));
         assert!(hurt_ready_to_flush(t0, t0 + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn resolve_action_player_autofills_missing_or_pronoun() {
+        let mut a = json!({"cmd": "follow"});
+        resolve_action_player("follow", &mut a, Some("DON_GAMER"));
+        assert_eq!(a["player"], "DON_GAMER");
+
+        let mut b = json!({"cmd": "follow", "player": "me"});
+        resolve_action_player("follow", &mut b, Some("DON_GAMER"));
+        assert_eq!(b["player"], "DON_GAMER");
+
+        let mut c = json!({"cmd": "follow", "player": "Ali"});
+        resolve_action_player("follow", &mut c, Some("DON_GAMER"));
+        assert_eq!(c["player"], "Ali");
+
+        let mut d = json!({"cmd": "gesture", "gesture": "wave"});
+        resolve_action_player("gesture", &mut d, Some("DON_GAMER"));
+        assert!(d.get("player").is_none());
     }
 
     #[test]
