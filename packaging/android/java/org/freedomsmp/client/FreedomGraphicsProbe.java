@@ -112,13 +112,13 @@ public final class FreedomGraphicsProbe {
         return ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    /** 3D Models Quality: 0=Auto, 1=Low, 2=Med, 3=High, 4=Off. */
+    /** 3D Models Quality: 0=Auto, 1=Low, 2=Med, 3=High, 4=Off (default: 4=Off -> clean 2D skins). */
     public static int getModelsQualityPref(Context ctx) {
         try {
-            int v = prefs(ctx).getInt(KEY_MODELS_QUALITY, 0);
-            return (v < 0 || v > 4) ? 0 : v;
+            int v = prefs(ctx).getInt(KEY_MODELS_QUALITY, 4);
+            return (v < 0 || v > 4) ? 4 : v;
         } catch (Throwable ignored) {
-            return 0;
+            return 4;
         }
     }
 

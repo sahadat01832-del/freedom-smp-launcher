@@ -762,13 +762,22 @@ pub fn step_secondary_flow(state: &mut SecondaryFlowState, input: &AnimInput) {
     state.skirt.step(sp, sr, 34.0, 6.4, dt, 0.42);
 }
 
+fn is_bip001_rig(model: &GltfModel) -> bool {
+    model
+        .joint_names
+        .iter()
+        .any(|n| n.to_ascii_lowercase().contains("bip001"))
+}
+
 fn apply_secondary_flow(
     model: &GltfModel,
     locals: &mut [Mat4],
     input: &AnimInput,
     flow: Option<&SecondaryFlowState>,
 ) {
-    if !model.bone_map.has_secondary_flow() {
+    if !model.bone_map.has_secondary_flow() || is_bip001_rig(model) {
+        // Bip001 (3ds Max / WuWa) secondary Bone_Piao*/Bone_Skirt* chains use
+        // non-uniform local axes; raw local Euler X/Z bends strips into the sky.
         return;
     }
     let ((def_hp, def_hr), (def_sp, def_sr)) = secondary_targets(input);
@@ -778,12 +787,12 @@ fn apply_secondary_flow(
     };
     let t = if input.time.is_finite() { input.time } else { 0.0 };
     for (slot, bone) in model.bone_map.hair_bones().iter().enumerate() {
-        let gain = 0.72 + (slot as f32) * 0.10;
+        let gain = (0.72 + (slot as f32) * 0.04).min(1.0);
         let flutter = (t * 2.8 + slot as f32 * 0.9).sin() * 0.025;
         rotate_bone(locals, *bone, hp * gain + flutter, 0.0, hr * gain);
     }
     for (slot, bone) in model.bone_map.skirt_bones().iter().enumerate() {
-        let gain = 0.68 + (slot as f32) * 0.09;
+        let gain = (0.68 + (slot as f32) * 0.04).min(1.0);
         let flutter = (t * 2.4 + slot as f32 * 1.1).sin() * 0.022;
         rotate_bone(locals, *bone, sp * gain + flutter, 0.0, sr * gain);
     }
@@ -886,6 +895,13 @@ pub fn sample_joint_matrices_with_flow(
     let stride = phase.sin() * 0.62 * speed_amt;
     let arm_swing = phase.sin() * 0.52 * speed_amt;
     let torso_twist = phase.sin() * 0.08 * speed_amt;
+
+    let bip001 = is_bip001_rig(model);
+    if bip001 {
+        // Bip001 (3ds Max / WuWa) limbs/head/ribbons use non-Blender local axes
+        // (X-down); keep exact authored rest pose so nothing twists or stretches.
+        return skin_matrices(model, &locals);
+    }
 
     // 1. Natural relaxed-arm rest offset (replaces stiff A-pose / T-pose).
     rotate_bone(&mut locals, bones.shoulder_l, 0.0, 0.0, -RELAXED_SHOULDER_DROP_Z);
