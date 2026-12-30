@@ -1,0 +1,67 @@
+name: Freedom SMP Release (iOS unsigned IPA)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: freedom-release-ios
+  cancel-in-progress: true
+
+jobs:
+  build-ios-ipa:
+    name: Build iOS ARM64 unsigned IPA (Metal)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        run: |
+          set -euo pipefail
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)"
+          channel="${channel:-stable}"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-ios
+          rustup default "$channel"
+          echo "IPHONEOS_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo registry & iOS target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/aarch64-apple-ios
+          key: cargo-ios-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-ios-
+
+      - name: Build release horizon-client (aarch64-apple-ios, Metal)
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-ios \
+            -p horizon-client --bin horizon-client \
+            --no-default-features --features audio,desktop-voice
+
+      - name: Package unsigned IPA (SideStore / AltStore / Sideloadly / TrollStore)
+        run: |
+          set -euo pipefail
+          ver="$(sed -n "s/.*versionName '\([0-9.]*\)'.*/\1/p" packaging/android/build.gradle | head -n 1)"
+          code="$(sed -n "s/.*getOrElse('\([0-9]*\)').*/\1/p" packaging/android/build.gradle | head -n 1)"
+          ver="${ver:-3.0.16}"
+          code="${code:-69}"
+          chmod +x packaging/ios/build_ipa.sh
+          mkdir -p "$PWD/dist-ios"
+          packaging/ios/build_ipa.sh \
+            "target/aarch64-apple-ios/release/horizon-client" \
+            "$ver" "$code" "$PWD/dist-ios"
+
+      - name: Upload iOS unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: freedom-smp-launcher-ios-unsigned-ipa
+          path: |
+            dist-ios/Freedom-SMP-Launcher-v*-ios-unsigned.ipa
+            dist-ios/Freedom-SMP-Launcher-v*-ios-unsigned.ipa.sha256
+          retention-days: 14
