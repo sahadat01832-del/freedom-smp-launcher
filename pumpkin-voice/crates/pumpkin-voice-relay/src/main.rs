@@ -46,6 +46,7 @@ const TEAM_ACT_TRANSFER: u8 = 5;
 const TEAM_ACT_DISBAND: u8 = 6;
 
 const PAIR_CODE_TTL_SECS: u64 = 300;
+const POS_STALE_SECS: u64 = 15;
 const PAIR_MAX_FAILS: u32 = 5;
 const PAIR_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_ROOM: &str = "freedom_smp";
@@ -1321,7 +1322,10 @@ fn main() {
                         let s_name = sender.name.clone();
                         let s_room = sender.room.clone();
                         let s_pos = sender.pos;
-                        let s_has_pos = sender.has_pos;
+                        let s_pos_fresh = sender.has_pos
+                            && sender
+                                .pos_seen
+                                .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(POS_STALE_SECS));
                         let s_team = sender.team.clone();
                         let s_team_mode = sender.team_mode;
                         let s_admin = s_room == DEFAULT_ROOM && sender.is_admin;
@@ -1343,9 +1347,13 @@ fn main() {
                             } else if s_team_mode == 1 {
                                 continue; // Team Only blocks non-teammates
                             } else {
-                                // Wait for real PKT_POS positions so default (0,0,0) never
-                                // blasts full-volume across the map or dimensions.
-                                if !s_has_pos || !listener.has_pos {
+                                // Wait for fresh PKT_POS positions so default (0,0,0) or stale
+                                // coordinates never mis-route spatial audio across the map.
+                                let l_pos_fresh = listener.has_pos
+                                    && listener
+                                        .pos_seen
+                                        .is_some_and(|t| now.duration_since(t) <= Duration::from_secs(POS_STALE_SECS));
+                                if !s_pos_fresh || !l_pos_fresh {
                                     continue;
                                 }
                                 let (g, p, d) = compute_spatial(s_pos, listener.pos, range);
@@ -1357,7 +1365,8 @@ fn main() {
                             encode_audio_down(&mut send_buf, seq, gain, pan, dist, out_flags, &s_name, adpcm);
                             let _ = socket.send_to(&send_buf, listener.addr);
                         }
-                        if s_has_pos && s_room == DEFAULT_ROOM && !adpcm.is_empty() {
+                        // Private Team-Only P2P chat (team_mode == 1) does not wake AI NPCs.
+                        if s_pos_fresh && s_team_mode != 1 && s_room == DEFAULT_ROOM && !adpcm.is_empty() {
                             npc_ai.try_feed_audio(&s_name, &s_room, s_pos, adpcm);
                         }
                     }

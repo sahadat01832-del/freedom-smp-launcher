@@ -1677,6 +1677,18 @@ async fn run_npc_manager(
                     continue;
                 }
                 let now_spk = Instant::now();
+                // Lock active voice input to the current speaker for 1.2 s so a nearby
+                // bystander speaking P2P doesn't interleave into the mono Gemini stream.
+                let locked_other = rt
+                    .last_speaker
+                    .as_ref()
+                    .is_some_and(|(prev, ts)| {
+                        !prev.eq_ignore_ascii_case(&inbound.speaker_name)
+                            && now_spk.duration_since(*ts) < Duration::from_millis(1200)
+                    });
+                if locked_other && !barge_in {
+                    continue;
+                }
                 rt.last_activity = now_spk;
                 rt.note_speaker(&inbound.speaker_name, now_spk, false);
 

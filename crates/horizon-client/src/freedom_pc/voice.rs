@@ -9,7 +9,7 @@
 //!
 //! Codec matches `pumpkin-voice-core/src/codec.rs` 1-to-1 (IMA-ADPCM 16 kHz / 320 samples).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
     Arc, Mutex,
@@ -89,9 +89,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 pub const JITTER_TARGET_FRAMES: usize = 4; // 80 ms cushion
 pub const JITTER_MAX_FRAMES: usize = 12;   // 240 ms cap
-#[cfg(feature = "desktop-voice")]
 const PLC_MAX_FRAMES: u32 = 2;
-#[cfg(feature = "desktop-voice")]
 const PLC_GAINS: [f32; 2] = [0.65, 0.30];
 
 const STEP_TABLE: [i32; 89] = [
@@ -475,6 +473,165 @@ enum ActiveTarget {
     },
 }
 
+const SPEAKER_IDLE_PRUNE_SECS: u64 = 15;
+
+struct PcJitterFrame {
+    pcm: Vec<i16>,
+    gain: f32,
+    pan: f32,
+}
+
+struct PcSpeakerTrack {
+    queue: BTreeMap<u32, PcJitterFrame>,
+    primed: bool,
+    last_packet: Instant,
+    last_pcm: Vec<i16>,
+    last_gain: f32,
+    last_pan: f32,
+    missing_streak: u32,
+}
+
+impl PcSpeakerTrack {
+    fn new() -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            primed: false,
+            last_packet: Instant::now(),
+            last_pcm: Vec::new(),
+            last_gain: 0.0,
+            last_pan: 0.0,
+            missing_streak: 0,
+        }
+    }
+
+    fn push_frame(&mut self, seq: u32, pcm: Vec<i16>, gain: f32, pan: f32) {
+        self.last_packet = Instant::now();
+        self.queue.insert(seq, PcJitterFrame { pcm, gain, pan });
+        while self.queue.len() > JITTER_MAX_FRAMES {
+            if let Some((&oldest, _)) = self.queue.iter().next() {
+                self.queue.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        if self.queue.len() >= JITTER_TARGET_FRAMES {
+            self.primed = true;
+        }
+    }
+
+    fn pop_frame(&mut self) -> Option<PcJitterFrame> {
+        if !self.primed {
+            if self.queue.len() >= JITTER_TARGET_FRAMES
+                || (!self.queue.is_empty() && self.last_packet.elapsed().as_millis() > 85)
+            {
+                self.primed = true;
+            } else {
+                return None;
+            }
+        }
+        if let Some(first_key) = self.queue.keys().next().copied() {
+            if let Some(frame) = self.queue.remove(&first_key) {
+                self.missing_streak = 0;
+                self.last_pcm.clone_from(&frame.pcm);
+                self.last_gain = frame.gain;
+                self.last_pan = frame.pan;
+                return Some(frame);
+            }
+        }
+        if !self.last_pcm.is_empty() && self.missing_streak < PLC_MAX_FRAMES {
+            let step = self.missing_streak as usize;
+            self.missing_streak += 1;
+            let start_g = if step == 0 { 1.0 } else { PLC_GAINS[step - 1] };
+            let end_g = PLC_GAINS[step];
+            let denom = self.last_pcm.len().max(1) as f32;
+            let plc_pcm: Vec<i16> = self
+                .last_pcm
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let g = start_g + (end_g - start_g) * (i as f32 / denom);
+                    ((s as f32) * g).clamp(-32768.0, 32767.0) as i16
+                })
+                .collect();
+            return Some(PcJitterFrame {
+                pcm: plc_pcm,
+                gain: self.last_gain,
+                pan: self.last_pan,
+            });
+        }
+        self.missing_streak = 0;
+        self.primed = false;
+        self.last_pcm.clear();
+        None
+    }
+}
+
+/// Per-speaker jitter buffers + equal-power stereo mixer with `tanh()` soft limiter
+/// so simultaneous Player + Player + AI NPC streams never concatenate or clip.
+struct PcAudioMixer {
+    tracks: HashMap<String, PcSpeakerTrack>,
+    mix_l: Vec<f32>,
+    mix_r: Vec<f32>,
+}
+
+impl PcAudioMixer {
+    fn new() -> Self {
+        Self {
+            tracks: HashMap::new(),
+            mix_l: vec![0.0; FRAME_SAMPLES],
+            mix_r: vec![0.0; FRAME_SAMPLES],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tracks.clear();
+    }
+
+    fn push_frame(&mut self, seq: u32, speaker: &str, pcm: Vec<i16>, gain: f32, pan: f32) {
+        let key = speaker.trim().to_ascii_lowercase();
+        if key.is_empty() || pcm.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self.tracks.len() > 24 {
+            self.tracks
+                .retain(|_, tr| now.duration_since(tr.last_packet) < Duration::from_secs(SPEAKER_IDLE_PRUNE_SECS));
+        }
+        let track = self.tracks.entry(key).or_insert_with(PcSpeakerTrack::new);
+        track.push_frame(seq, pcm, gain, pan);
+    }
+
+    /// Mixes one 20 ms frame across all ready speakers into `out` (`len == FRAME_SAMPLES`).
+    /// Returns the number of speakers mixed into this frame.
+    fn mix_next_frame(&mut self, out: &mut VecDeque<(f32, f32)>) -> usize {
+        let frames = FRAME_SAMPLES;
+        self.mix_l.fill(0.0);
+        self.mix_r.fill(0.0);
+        let mut active = 0usize;
+        for tr in self.tracks.values_mut() {
+            if let Some(jf) = tr.pop_frame() {
+                active += 1;
+                let pan = jf.pan.clamp(-1.0, 1.0);
+                let gl = jf.gain * ((1.0 - pan) * 0.5).sqrt();
+                let gr = jf.gain * ((1.0 + pan) * 0.5).sqrt();
+                let n = frames.min(jf.pcm.len());
+                for i in 0..n {
+                    let s = f32::from(jf.pcm[i]) / 32768.0;
+                    self.mix_l[i] += s * gl;
+                    self.mix_r[i] += s * gr;
+                }
+            }
+        }
+        if active == 0 {
+            return 0;
+        }
+        for i in 0..frames {
+            out.push_back((self.mix_l[i].tanh(), self.mix_r[i].tanh()));
+        }
+        active
+    }
+}
+
 struct SharedState {
     generation: AtomicU64,
     conn_state: AtomicU8,
@@ -496,7 +653,7 @@ struct SharedState {
     status: Mutex<String>,
     roster: Mutex<Vec<RosterEntry>>,
     active_speaker: Mutex<String>,
-    playback_stereo: Mutex<VecDeque<(f32, f32)>>,
+    mixer: Mutex<PcAudioMixer>,
     saved_token: Mutex<Option<SavedToken>>,
 }
 
@@ -523,7 +680,7 @@ impl SharedState {
             status: Mutex::new("Disconnected".to_owned()),
             roster: Mutex::new(Vec::new()),
             active_speaker: Mutex::new(String::new()),
-            playback_stereo: Mutex::new(VecDeque::with_capacity(4096)),
+            mixer: Mutex::new(PcAudioMixer::new()),
             saved_token: Mutex::new(None),
         }
     }
@@ -1057,7 +1214,7 @@ impl VoiceEngine {
         if let Ok(mut g) = self.shared.active_speaker.lock() {
             g.clear();
         }
-        if let Ok(mut g) = self.shared.playback_stereo.lock() {
+        if let Ok(mut g) = self.shared.mixer.lock() {
             g.clear();
         }
         self.shared.set_status("Disconnected");
@@ -1372,6 +1529,7 @@ fn recv_loop(
                         }
                     }
                     PKT_AUDIO_DOWN if rest.len() > 11 => {
+                        let seq = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                         let gain = f32::from(rest[4]) / 255.0;
                         let pan = (rest[5] as i8) as f32 / 127.0;
                         let nlen = rest[8] as usize;
@@ -1391,20 +1549,8 @@ fn recv_loop(
                         {
                             let vol = shared.speaker_vol_x100.load(Ordering::Relaxed) as f32 / 100.0;
                             let eff = (gain * vol).clamp(0.0, 2.0);
-                            let left_g = eff * ((1.0 - pan) * 0.5 + 0.5).clamp(0.0, 1.0);
-                            let right_g = eff * ((1.0 + pan) * 0.5 + 0.5).clamp(0.0, 1.0);
-                            if let Ok(mut q) = shared.playback_stereo.lock() {
-                                let max_samples = FRAME_SAMPLES * JITTER_MAX_FRAMES;
-                                while q.len() + pcm.len() > max_samples {
-                                    let _ = q.pop_front();
-                                }
-                                for &s in &pcm {
-                                    let f = f32::from(s) / 32768.0;
-                                    q.push_back((
-                                        (f * left_g).clamp(-1.0, 1.0),
-                                        (f * right_g).clamp(-1.0, 1.0),
-                                    ));
-                                }
+                            if let Ok(mut mixer) = shared.mixer.lock() {
+                                mixer.push_frame(seq, &speaker, pcm.clone(), eff, pan);
                             }
                             if let Ok(mut sp) = shared.active_speaker.lock() {
                                 *sp = speaker;
@@ -1620,66 +1766,18 @@ fn start_audio_streams(
         let shared_out = shared;
         let mut phase = 0.0f64;
         let mut cur = (0.0f32, 0.0f32);
-        let mut primed = false;
-        let mut last_frame = vec![(0.0f32, 0.0f32); FRAME_SAMPLES];
-        let mut has_last_frame = false;
-        let mut write_idx = 0usize;
-        let mut plc_buf = VecDeque::<(f32, f32)>::with_capacity(FRAME_SAMPLES);
-        let mut missing_frames = 0u32;
+        let mut mix_q = VecDeque::<(f32, f32)>::with_capacity(FRAME_SAMPLES * 2);
         let mut fill_f32 = move |out_frames: usize, write_sample: &mut dyn FnMut(usize, usize, f32)| {
-            let Ok(mut q) = shared_out.playback_stereo.lock() else {
-                for fi in 0..out_frames {
-                    for ci in 0..channels {
-                        write_sample(fi, ci, 0.0);
-                    }
-                }
-                return;
-            };
-            if !primed {
-                if q.len() < FRAME_SAMPLES * JITTER_TARGET_FRAMES {
-                    for fi in 0..out_frames {
-                        for ci in 0..channels {
-                            write_sample(fi, ci, 0.0);
-                        }
-                    }
-                    return;
-                }
-                primed = true;
-                missing_frames = 0;
-            }
             for fi in 0..out_frames {
                 phase += step;
                 while phase >= 1.0 {
                     phase -= 1.0;
-                    if let Some(v) = q.pop_front() {
-                        missing_frames = 0;
-                        plc_buf.clear();
-                        cur = v;
-                        last_frame[write_idx] = v;
-                        write_idx = (write_idx + 1) % FRAME_SAMPLES;
-                        has_last_frame = true;
-                    } else if let Some(v) = plc_buf.pop_front() {
-                        cur = v;
-                    } else if has_last_frame && missing_frames < PLC_MAX_FRAMES {
-                        let step_idx = missing_frames as usize;
-                        missing_frames += 1;
-                        let start_g = if step_idx == 0 { 1.0 } else { PLC_GAINS[step_idx - 1] };
-                        let end_g = PLC_GAINS[step_idx];
-                        let denom = FRAME_SAMPLES as f32;
-                        for i in 0..FRAME_SAMPLES {
-                            let idx = (write_idx + i) % FRAME_SAMPLES;
-                            let g = start_g + (end_g - start_g) * (i as f32 / denom);
-                            let s = last_frame[idx];
-                            plc_buf.push_back((s.0 * g, s.1 * g));
+                    if mix_q.is_empty() {
+                        if let Ok(mut mixer) = shared_out.mixer.lock() {
+                            let _ = mixer.mix_next_frame(&mut mix_q);
                         }
-                        cur = plc_buf.pop_front().unwrap_or((0.0, 0.0));
-                    } else {
-                        cur = (0.0, 0.0);
-                        primed = false;
-                        missing_frames = 0;
-                        has_last_frame = false;
-                        plc_buf.clear();
                     }
+                    cur = mix_q.pop_front().unwrap_or((0.0, 0.0));
                 }
                 if channels >= 2 {
                     write_sample(fi, 0, cur.0);
@@ -1980,5 +2078,34 @@ mod tests {
 
         assert_eq!(JITTER_TARGET_FRAMES, 4);
         assert_eq!(JITTER_MAX_FRAMES, 12);
+    }
+
+    #[test]
+    fn simultaneous_speakers_mix_into_single_frame_with_plc() {
+        let mut mixer = PcAudioMixer::new();
+        let pcm_a = vec![16_000i16; FRAME_SAMPLES];
+        let pcm_b = vec![16_000i16; FRAME_SAMPLES];
+        for seq in 1..=JITTER_TARGET_FRAMES as u32 {
+            mixer.push_frame(seq, "PlayerA", pcm_a.clone(), 0.9, -0.8);
+            mixer.push_frame(seq, "Chisa", pcm_b.clone(), 0.9, 0.8);
+        }
+        let mut out = VecDeque::new();
+        assert_eq!(mixer.mix_next_frame(&mut out), 2);
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        assert!(out.iter().all(|&(l, r)| l.abs() <= 1.0 && r.abs() <= 1.0 && l > 0.1 && r > 0.1));
+
+        // Drain remaining 3 real frames, then verify 2 decayed PLC frames.
+        for _ in 1..JITTER_TARGET_FRAMES {
+            out.clear();
+            assert_eq!(mixer.mix_next_frame(&mut out), 2);
+        }
+        out.clear();
+        assert_eq!(mixer.mix_next_frame(&mut out), 2); // PLC step 1
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        out.clear();
+        assert_eq!(mixer.mix_next_frame(&mut out), 2); // PLC step 2
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        out.clear();
+        assert_eq!(mixer.mix_next_frame(&mut out), 0); // Re-primes on miss 3
     }
 }

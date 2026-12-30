@@ -383,12 +383,12 @@ jobs:
           badging="$("$aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep '^package:' || true
           case "$badging" in
-            *"versionCode='67'"*) echo "versionCode 67 OK" ;;
-            *) echo "::error::Expected versionCode='67' in aapt2 badging"; exit 1 ;;
+            *"versionCode='68'"*) echo "versionCode 68 OK" ;;
+            *) echo "::error::Expected versionCode='68' in aapt2 badging"; exit 1 ;;
           esac
           case "$badging" in
-            *"versionName='3.0.14'"*) echo "versionName 3.0.14 OK" ;;
-            *) echo "::error::Expected versionName='3.0.14' in aapt2 badging"; exit 1 ;;
+            *"versionName='3.0.15'"*) echo "versionName 3.0.15 OK" ;;
+            *) echo "::error::Expected versionName='3.0.15' in aapt2 badging"; exit 1 ;;
           esac
           hshader_count="$(unzip -l "$apk" | grep -c 'assets/shaderpacks/.*\.hshader$' || true)"
           echo "Bundled .hshader packs in APK: $hshader_count"
