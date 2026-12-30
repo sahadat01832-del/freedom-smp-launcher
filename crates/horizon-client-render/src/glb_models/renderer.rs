@@ -85,9 +85,9 @@ struct GpuModel {
 }
 
 /// Objective 4: world-axis offset of a hand bone from the entity origin.
-/// Skin matrices are `global_pose * inverse_bind`, so the bone's world
-/// position is `(joint * inverse_bind)` applied to the bind origin, then the
-/// avatar world matrix. Returns `None` for unrigged models / missing bones
+/// Skin matrices are `global_pose * inverse_bind`, so recovering the bone's
+/// model-space global pose is `joint * inverse_bind.inverse()`, then applying
+/// the avatar world matrix. Returns `None` for unrigged models / missing bones
 /// (callers keep the vanilla side-anchor item transform as the fallback).
 fn hand_offset(
     joints: &[Mat4],
@@ -98,7 +98,8 @@ fn hand_offset(
     let idx = bone?;
     let joint = joints.get(idx).copied()?;
     let bind = inverse_bind.get(idx).copied().unwrap_or(Mat4::IDENTITY);
-    let hand_world = world.transform_point3((joint * bind).transform_point3(Vec3::ZERO));
+    let global_pose = joint * bind.inverse();
+    let hand_world = world.transform_point3(global_pose.transform_point3(Vec3::ZERO));
     let origin = world.transform_point3(Vec3::ZERO);
     Some((hand_world - origin).to_array())
 }
@@ -639,8 +640,8 @@ mod tests {
 
     #[test]
     fn hand_offset_from_joint_and_inverse_bind() {
-        // Joint global pose at (1,2,3) in model space, identity bind & world
-        // offset by entity translation: offset from origin stays (1,2,3).
+        // Skin matrix = global_pose * inverse_bind.
+        // With identity bind and global_pose at (1,2,3), offset stays (1,2,3).
         let joints = [Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))];
         let binds = [Mat4::IDENTITY];
         let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
@@ -651,12 +652,16 @@ mod tests {
         // Missing bone / unrigged model -> vanilla fallback upstream.
         assert_eq!(hand_offset(&joints, &binds, None, world), None);
         assert_eq!(hand_offset(&joints, &binds, Some(7), world), None);
-        // Non-identity inverse bind shifts the bone origin accordingly.
-        let binds2 = [Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0))];
-        assert_eq!(
-            hand_offset(&joints, &binds2, Some(0), world),
-            Some([0.0, 2.0, 3.0])
-        );
+        // Non-identity inverse bind (e.g. 0.01 cm->m scaled FBX rig):
+        // global_pose at (0.35, 0.90, 0.10), bind_pose at (0.35, 0.90, 0.10) * scale(0.01)
+        let global_pose = Mat4::from_translation(Vec3::new(0.35, 0.90, 0.10))
+            * Mat4::from_scale(Vec3::splat(0.01));
+        let inv_bind = global_pose.inverse();
+        let skin = [global_pose * inv_bind]; // Identity at rest
+        let off = hand_offset(&skin, &[inv_bind], Some(0), world).unwrap();
+        assert!((off[0] - 0.35).abs() < 1e-4, "x={}", off[0]);
+        assert!((off[1] - 0.90).abs() < 1e-4, "y={}", off[1]);
+        assert!((off[2] - 0.10).abs() < 1e-4, "z={}", off[2]);
     }
 
     /// Guarantees the GLB skin shader compiles to all launch backends:

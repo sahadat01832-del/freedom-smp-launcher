@@ -370,26 +370,29 @@ fn compute_globals(model: &GltfModel, locals: &[Mat4]) -> Vec<Mat4> {
     fn resolve(
         j: usize,
         parents: &[i32],
+        prefixes: &[Mat4],
         locals: &[Mat4],
         out: &mut Vec<Option<Mat4>>,
     ) -> Mat4 {
         if let Some(m) = out[j] {
             return m;
         }
+        let prefix = prefixes.get(j).copied().unwrap_or(Mat4::IDENTITY);
+        let local_with_prefix = prefix * locals[j];
         let m = {
             let p = parents.get(j).copied().unwrap_or(-1);
             if p >= 0 && (p as usize) < locals.len() {
-                let parent = resolve(p as usize, parents, locals, out);
-                parent * locals[j]
+                let parent = resolve(p as usize, parents, prefixes, locals, out);
+                parent * local_with_prefix
             } else {
-                locals[j]
+                local_with_prefix
             }
         };
         out[j] = Some(m);
         m
     }
     for j in 0..n {
-        let _ = resolve(j, &model.joint_parent, locals, &mut globals);
+        let _ = resolve(j, &model.joint_parent, &model.joint_prefix, locals, &mut globals);
     }
     globals
         .into_iter()
@@ -1041,6 +1044,7 @@ mod tests {
             texture: TextureData::white(),
             joint_nodes: (0..n).collect(),
             joint_parent,
+            joint_prefix: vec![Mat4::IDENTITY; n],
             rest_local: vec![Mat4::IDENTITY; n],
             inverse_bind: vec![Mat4::IDENTITY; n],
             joint_names,
@@ -1057,6 +1061,7 @@ mod tests {
             texture: TextureData::white(),
             joint_nodes: Vec::new(),
             joint_parent: Vec::new(),
+            joint_prefix: Vec::new(),
             rest_local: Vec::new(),
             inverse_bind: Vec::new(),
             joint_names: Vec::new(),
@@ -1214,6 +1219,7 @@ mod tests {
             texture: TextureData::white(),
             joint_nodes: (0..n).collect(),
             joint_parent: vec![-1, 0, 1, 2, 3, 4, 0, 0],
+            joint_prefix: vec![Mat4::IDENTITY; n],
             rest_local: vec![Mat4::IDENTITY; n],
             inverse_bind: vec![Mat4::IDENTITY; n],
             bone_map: fuzzy_bone_map(&joint_names),
@@ -1330,5 +1336,21 @@ mod tests {
             assert!(m.yaw_y.abs() <= STATIC_MAX_YAW_RAD + 1e-6);
             assert!((0.97..=1.03).contains(&m.breathe_scale));
         }
+    }
+
+    #[test]
+    fn joint_prefix_preserves_fbx_centimeter_root_scale() {
+        // Simulates Sketchfab / FBX cm->m ancestor scale (0.01) above _rootJoint.
+        let mut model = make_humanoid_rig();
+        model.joint_prefix[0] = Mat4::from_scale(Vec3::splat(0.01));
+        let mats = sample_joint_matrices(&model, &AnimInput::default());
+        assert!(!mats.is_empty());
+        // A vertex at 152 cm (152.0) must land around 1.52 blocks, not 152 blocks.
+        let head_pt = mats[0].transform_point3(Vec3::new(0.0, 152.0, 0.0));
+        assert!(
+            (head_pt.y - 1.52).abs() < 0.05,
+            "expected ~1.52m height after 0.01 root prefix, got {:?}",
+            head_pt
+        );
     }
 }

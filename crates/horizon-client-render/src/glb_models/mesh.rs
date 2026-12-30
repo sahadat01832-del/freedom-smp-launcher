@@ -116,6 +116,10 @@ pub struct GltfModel {
     pub joint_nodes: Vec<usize>,
     /// Kept joint index -> parent kept joint index (`-1` for root).
     pub joint_parent: Vec<i32>,
+    /// Product of local transforms of all non-kept ancestor nodes between this
+    /// joint's kept parent (or scene root) and this joint node. Preserves
+    /// Sketchfab / FBX root scale & axis conversion (e.g. `0.01` cm -> m).
+    pub joint_prefix: Vec<Mat4>,
     /// Rest local transform per kept joint.
     pub rest_local: Vec<Mat4>,
     /// Inverse bind matrix per kept joint.
@@ -902,8 +906,13 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
             node_parent[child.index()] = node.index();
         }
     }
+    let node_locals: Vec<Mat4> = doc
+        .nodes()
+        .map(|n| Mat4::from_cols_array_2d(&n.transform().matrix()))
+        .collect();
     let mut joint_names = Vec::with_capacity(kept_old.len());
     let mut joint_nodes = Vec::with_capacity(kept_old.len());
+    let mut joint_prefix = Vec::with_capacity(kept_old.len());
     let mut rest_local = Vec::with_capacity(kept_old.len());
     let mut joint_parent: Vec<i32> = Vec::with_capacity(kept_old.len());
     let mut inverse_bind = Vec::with_capacity(kept_old.len());
@@ -925,22 +934,30 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
         let node = doc.nodes().nth(old).ok_or_else(|| "joint node missing".to_string())?;
         joint_names.push(node.name().unwrap_or("").to_string());
         joint_nodes.push(old);
-        rest_local.push(Mat4::from_cols_array_2d(&node.transform().matrix()));
+        rest_local.push(node_locals[old]);
         // glTF inverseBindMatrices are indexed by skin joint order, not node index.
         let ibm_idx = old_node_to_skin_pos.get(&old).copied().unwrap_or(usize::MAX);
         inverse_bind.push(ibm_all.get(ibm_idx).copied().unwrap_or(Mat4::IDENTITY));
-        // Nearest kept joint ancestor.
+        // Nearest kept joint ancestor, accumulating any skipped / root non-joint
+        // ancestor transforms (e.g. Sketchfab_model axis flip + Chisa.fbx 0.01 scale).
         let mut p = node_parent[old];
         let mut guard = 0usize;
         let mut parent_new = -1i32;
+        let mut inter_chain: Vec<usize> = Vec::new();
         while p != usize::MAX && guard < 1024 {
             if let Some(&np) = old_to_new.get(&p) {
                 parent_new = np as i32;
                 break;
             }
+            inter_chain.push(p);
             p = node_parent[p];
             guard += 1;
         }
+        let mut prefix = Mat4::IDENTITY;
+        for &anc in inter_chain.iter().rev() {
+            prefix *= node_locals[anc];
+        }
+        joint_prefix.push(prefix);
         joint_parent.push(parent_new);
     }
     let has_skin = skin_has_joints && !joint_nodes.is_empty();
@@ -1127,6 +1144,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
         texture: texture.unwrap_or_else(TextureData::white),
         joint_nodes,
         joint_parent,
+        joint_prefix,
         rest_local,
         inverse_bind,
         joint_names,
