@@ -40,7 +40,7 @@ const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
 const RATE_LIMIT_COOLDOWN_SECS: u64 = 60; // short backoff on 429/quota
-const HURT_COALESCE_WINDOW: Duration = Duration::from_millis(1500);
+const HURT_COALESCE_WINDOW: Duration = Duration::from_millis(0);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
 const PUMP_HOOK_CHANNEL_CAP: usize = 64;
@@ -1876,8 +1876,8 @@ mod tests {
     #[test]
     fn hurt_coalesce_window_holds_then_flushes() {
         let t0 = Instant::now();
-        assert!(!hurt_ready_to_flush(t0, t0 + Duration::from_millis(1000)));
-        assert!(hurt_ready_to_flush(t0, t0 + Duration::from_millis(1600)));
+        assert!(hurt_ready_to_flush(t0, t0));
+        assert!(hurt_ready_to_flush(t0, t0 + Duration::from_millis(50)));
     }
 
     #[test]

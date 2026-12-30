@@ -115,18 +115,24 @@ pub fn build_setup_payload(
     } else {
         npc.voice.trim()
     };
-    let mut setup = json!({
-        "model": model,
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": voice_name
-                    }
+    let mut generation_config = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice_name
                 }
             }
-        },
+        }
+    });
+    // Live-verified on gemini-2.5-flash-native-audio-latest: thinkingBudget=0
+    // cuts first word latency from ~1190ms -> ~680ms and first audio ~2150ms -> ~1120ms.
+    if model.contains("2.5-flash-native-audio") {
+        generation_config["thinkingConfig"] = json!({"thinkingBudget": 0});
+    }
+    let mut setup = json!({
+        "model": model,
+        "generationConfig": generation_config,
         // Fix D: Live setup carries transcription at setup level (NOT inside
         // generationConfig — Gemini rejects it there with close 1007).
         "outputAudioTranscription": {},

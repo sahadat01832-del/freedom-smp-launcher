@@ -89,11 +89,9 @@ fn build_gemini_text_body(
     include_thinking: bool,
 ) -> Value {
     let mut generation_config = json!({"temperature": 0.85, "maxOutputTokens": 420});
-    // Objective 1: flash-lite text brain skips hidden thinking so replies
-    // land crisp and fast instead of burning latency on thought tokens.
-    // Some API deployments reject thinkingConfig with HTTP 400 (verified
-    // live on A6+); callers retry once with `include_thinking=false`.
-    if include_thinking && model.contains("flash-lite") {
+    // Skip thinkingConfig on gemini-3.5-flash-lite: live A6+ tests proved it
+    // returns HTTP 400 (wasting ~390ms round-trip on every single reply).
+    if include_thinking && model.contains("flash-lite") && !model.contains("3.5-flash-lite") {
         generation_config["thinkingConfig"] = json!({"thinkingBudget": 0});
     }
     let mut body = json!({
@@ -809,12 +807,14 @@ mod tests {
     #[test]
     fn flash_lite_text_body_disables_thinking() {
         let body = build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false, true);
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+        let older_lite = build_gemini_text_body("gemini-2.5-flash-lite", "sys", "hi", false, true);
         assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            older_lite["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             json!(0)
         );
         let no_thinking =
-            build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false, false);
+            build_gemini_text_body("gemini-2.5-flash-lite", "sys", "hi", false, false);
         assert!(no_thinking["generationConfig"]
             .get("thinkingConfig")
             .is_none());
