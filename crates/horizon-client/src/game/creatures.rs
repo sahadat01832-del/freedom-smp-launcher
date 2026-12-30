@@ -5977,6 +5977,9 @@ impl Game<'_> {
             // Auto-LOD 3D `.glb` avatars: replace the vanilla 2D body only when
             // the tier model is parsed and within the avatar/distance budget.
             if horizon_client::glb_avatars::try_push_mob(mob, alpha, camera, packed) {
+                // Objective 4: body replaced by the 3D avatar, but held items
+                // still render — in the real rigged hand when available.
+                self.held_item_geometry(mob, camera, alpha, packed, true, out);
                 self.mark_entity(entity_start, &mob.kind.id);
                 continue;
             }

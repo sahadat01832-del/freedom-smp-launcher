@@ -447,6 +447,11 @@ impl Game<'_> {
             let Some(t) = t else {
                 continue;
             };
+            // Objective 4: on rigged `.glb` avatars the item sits in the real
+            // 3D hand (BoneMap.hand_r/hand_l), vanilla-anchored otherwise.
+            let t = horizon_client::glb_avatars::glb_hand_item_transform(
+                mob, alpha, camera, left, t,
+            );
             let slot = if off_hand {
                 horizon_client::mobs::gear::OFF
             } else {

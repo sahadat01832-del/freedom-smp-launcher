@@ -30,8 +30,8 @@ use crate::npc_config::{
     ConfigWatcher, NpcAiConfig, NpcEntry, ProviderConfig, disable_config_file, mask_key_slot,
     now_epoch, sibling_path, write_status_atomic,
 };
-use crate::npc_gemini::{SessionCmd, SessionEvent, spawn_gemini_session};
-use crate::npc_text::{BrainReply, brain_reply, plan_blueprint};
+use crate::npc_gemini::{SessionCmd, SessionEvent, probe_live_connect, spawn_gemini_session};
+use crate::npc_text::{BrainReply, brain_reply, grounded_web_search, plan_blueprint};
 
 const INBOUND_CHANNEL_CAP: usize = 96;
 const FRAME_INTERVAL_MS: u64 = 20;
@@ -39,6 +39,8 @@ const RELOAD_POLL_SECS: u64 = 3;
 const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
+const RATE_LIMIT_COOLDOWN_SECS: u64 = 60; // short backoff on 429/quota
+const HURT_COALESCE_WINDOW: Duration = Duration::from_millis(1500);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
 const PUMP_HOOK_CHANNEL_CAP: usize = 64;
@@ -199,7 +201,34 @@ struct AudioPumpAgent {
     last_anim_hook: Option<Instant>,
 }
 
-fn is_key_cooldown_error(reason: &str) -> bool {
+/// Fix A: Gemini Live closes quiet sockets after ~55-60s with
+/// `1008: Session closed due to client inactivity`. That is a clean idle
+/// sleep, NOT a dead key — never cooldown it. Auth/billing-flavoured closes
+/// that merely share the 1008 code still cooldown via the fallthrough below.
+pub(crate) fn is_inactivity_close(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    let auth_flavoured = r.contains("billing")
+        || r.contains("auth")
+        || r.contains("credential")
+        || r.contains("free tier")
+        || r.contains("permission")
+        || r.contains("api key");
+    (r.contains("inactivity") || r.contains("idle") || r.contains("session closed"))
+        && !auth_flavoured
+}
+
+pub(crate) fn is_rate_limit_error(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("429")
+        || r.contains("resource_exhausted")
+        || r.contains("resource exhausted")
+        || r.contains("quota")
+}
+
+pub(crate) fn is_key_cooldown_error(reason: &str) -> bool {
+    if is_inactivity_close(reason) {
+        return false;
+    }
     let r = reason.to_ascii_lowercase();
     r.contains("1008")
         || r.contains("billing")
@@ -222,30 +251,57 @@ fn key_cooldown_id(vendor: &str, key: &str) -> String {
 }
 
 #[derive(Default)]
-struct KeyHealth {
+pub(crate) struct KeyHealth {
     cooldowns: HashMap<String, Instant>,
+    /// Rolling EMA of connect/response latency per (vendor, key) slot.
+    /// Raw keys are never stored — only the FNV slot id (same as cooldowns).
+    latency_ema_ms: HashMap<String, f64>,
 }
 
 impl KeyHealth {
-    fn mark_cooldown(&mut self, vendor: &str, key: &str, duration: Duration) {
+    pub(crate) fn mark_cooldown(&mut self, vendor: &str, key: &str, duration: Duration) {
         self.cooldowns
             .insert(key_cooldown_id(vendor, key), Instant::now() + duration);
     }
 
-    fn is_cooling_down(&self, vendor: &str, key: &str, now: Instant) -> bool {
+    pub(crate) fn is_cooling_down(&self, vendor: &str, key: &str, now: Instant) -> bool {
         self.cooldowns
             .get(&key_cooldown_id(vendor, key))
             .map(|until| now < *until)
             .unwrap_or(false)
     }
 
-    fn prune(&mut self, now: Instant) {
+    pub(crate) fn prune(&mut self, now: Instant) {
         self.cooldowns.retain(|_, until| now < *until);
     }
 
-    fn cooling_count(&self, now: Instant) -> usize {
+    pub(crate) fn cooling_count(&self, now: Instant) -> usize {
         self.cooldowns.values().filter(|until| now < **until).count()
     }
+
+    pub(crate) fn record_latency(&mut self, vendor: &str, key: &str, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let id = key_cooldown_id(vendor, key);
+        let entry = self.latency_ema_ms.entry(id).or_insert(ms);
+        *entry = *entry * 0.7 + ms * 0.3;
+    }
+
+    pub(crate) fn latency_ms(&self, vendor: &str, key: &str) -> Option<f64> {
+        self.latency_ema_ms.get(&key_cooldown_id(vendor, key)).copied()
+    }
+}
+
+fn cooling_count_of(health: &Arc<Mutex<KeyHealth>>) -> usize {
+    health
+        .lock()
+        .map(|g| g.cooling_count(Instant::now()))
+        .unwrap_or(0)
+}
+
+fn hurt_ready_to_flush(first_seen: Instant, now: Instant) -> bool {
+    now.duration_since(first_seen) >= HURT_COALESCE_WINDOW
 }
 
 fn pick_healthy_live_slot(
@@ -257,14 +313,28 @@ fn pick_healthy_live_slot(
     if slots.is_empty() {
         return None;
     }
+    // Objective 1: among healthy slots pick the lowest EMA latency (ping).
+    // Unknown-latency slots rank last; ties keep round-robin offset order so
+    // a cold start (no samples yet) still rotates from `start_slot`.
+    let mut best: Option<(usize, ProviderConfig, String, f64)> = None;
     for offset in 0..slots.len() {
         let idx = (start_slot + offset) % slots.len();
         let (p, k) = &slots[idx];
-        if !health.is_cooling_down(p.effective_vendor(), k, now) {
-            return Some((idx, p.clone(), k.clone()));
+        if health.is_cooling_down(p.effective_vendor(), k, now) {
+            continue;
+        }
+        let latency = health
+            .latency_ms(p.effective_vendor(), k)
+            .unwrap_or(f64::INFINITY);
+        let better = match &best {
+            None => true,
+            Some((_, _, _, best_latency)) => latency < *best_latency,
+        };
+        if better {
+            best = Some((idx, p.clone(), k.clone(), latency));
         }
     }
-    None
+    best.map(|(idx, p, k, _)| (idx, p, k))
 }
 
 fn spawn_audio_pump_thread(
@@ -346,6 +416,11 @@ struct NpcRuntime {
     live_slot: usize,
     active_key: Option<(String, String)>,
     active_provider: Option<String>,
+    connect_started: Option<Instant>,
+    /// ON_HURT coalescing: (latest description, first-hit time, hit count).
+    pending_hurt: Option<(String, Instant, u32)>,
+    /// Fix D: accumulated `outputTranscription` for the current spoken turn.
+    transcript_buf: String,
 }
 
 impl NpcRuntime {
@@ -370,6 +445,9 @@ impl NpcRuntime {
             live_slot: 0,
             active_key: None,
             active_provider: None,
+            connect_started: None,
+            pending_hurt: None,
+            transcript_buf: String::new(),
         }
     }
 
@@ -406,6 +484,9 @@ impl NpcRuntime {
             let _ = tx.try_send(SessionCmd::Close);
         }
         self.session_ready = false;
+        self.connect_started = None;
+        self.pending_hurt = None;
+        self.transcript_buf.clear();
         self.prebuffer.clear();
         if let Ok(mut q) = self.playback.lock() {
             q.interrupt_and_flush();
@@ -564,6 +645,7 @@ fn build_status_json(
     runtimes: &HashMap<String, NpcRuntime>,
     last_error: &str,
     cooling_down_keys: usize,
+    health: &KeyHealth,
 ) -> Value {
     let live_ready = runtimes
         .values()
@@ -584,6 +666,23 @@ fn build_status_json(
     } else {
         "none"
     };
+    let now = Instant::now();
+    let slots_json: Vec<Value> = live_slots(cfg)
+        .iter()
+        .enumerate()
+        .map(|(idx, (provider, key))| {
+            json!({
+                "slot": idx,
+                "provider": provider.label(),
+                "model": provider.effective_model(),
+                "avg_latency_ms": health
+                    .latency_ms(provider.effective_vendor(), key)
+                    .map(|ms| ms.round() as u64),
+                "cooling_down": health.is_cooling_down(provider.effective_vendor(), key, now),
+                "key": mask_key_slot(idx, key),
+            })
+        })
+        .collect();
     json!({
         "updated_at": now_epoch(),
         "enabled": cfg.is_effectively_enabled(),
@@ -591,6 +690,8 @@ fn build_status_json(
         "agents_online": runtimes.len(),
         "active_provider": active_provider,
         "active_mode": active_mode,
+        "active_slot": live_ready.map(|r| r.live_slot),
+        "slots": slots_json,
         "last_error": last_error,
         "cooling_down_keys": cooling_down_keys,
         "live_ready": live_ready.is_some(),
@@ -651,6 +752,9 @@ async fn push_reply_payloads(
             continue;
         };
         let cmd = cmd.trim().to_ascii_lowercase();
+        if cmd == "web_search" {
+            continue; // executed inside brain_reply, never forwarded raw
+        }
         let allowed = matches!(
             cmd.as_str(),
             "gesture"
@@ -752,6 +856,7 @@ async fn process_event(
     hook_addr: Option<SocketAddr>,
     reaction_tx: &mpsc::Sender<ReactionMsg>,
     cache_path: &Path,
+    health: &Arc<Mutex<KeyHealth>>,
 ) -> (String, bool) {
     // Log server ACK replies when ok==false so hook failures are never silent.
     if let Some(cmd) = ev.get("cmd").and_then(Value::as_str) {
@@ -836,8 +941,9 @@ async fn process_event(
             let agent_c = agent.clone();
             let cache = cache_path.to_path_buf();
             let id_c = npc_id.clone();
+            let health_c = Arc::clone(health);
             tokio::spawn(async move {
-                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache).await;
+                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache, Some(health_c)).await;
                 let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
             });
             (
@@ -908,34 +1014,28 @@ async fn process_event(
             let desc = format!(
                 "Body event ON_HURT: player {attacker} hit you with {weapon} for {damage:.1} damage ({dir}). Remaining HP={hp}. Holding mainhand={mainhand}, offhand={offhand}, can_fight_back={can_fight}. React freely in your own words and decide whether to guard, retreat, fight back, or forgive."
             );
-            if rt.session_ready {
-                if let Some(tx) = &rt.cmd_tx {
-                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
-                    return (
-                        format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) -> live turn sent"),
+            // Objective 1: 1.5s coalescing — rapid hits merge into ONE crisp
+            // turn (latest state wins) instead of flooding/cancelling replies.
+            // The manager loop flushes via the hurt tick below.
+            match &mut rt.pending_hurt {
+                Some((pending_desc, first_seen, hits)) => {
+                    *pending_desc = desc;
+                    *hits = hits.saturating_add(1);
+                    let n = *hits;
+                    let _ = first_seen;
+                    (
+                        format!("[{npc_id}] event ON_HURT by {attacker} coalesced (hit #{n} in 1.5s window, hp={hp})"),
                         false,
-                    );
+                    )
+                }
+                None => {
+                    rt.pending_hurt = Some((desc, Instant::now(), 1));
+                    (
+                        format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) queued (1.5s coalesce)"),
+                        false,
+                    )
                 }
             }
-            if cfg.text_providers().is_empty() {
-                return (
-                    format!("[{npc_id}] event ON_HURT by {attacker} dropped: no text_only provider configured"),
-                    false,
-                );
-            }
-            let tx = reaction_tx.clone();
-            let cfg_c = cfg.clone();
-            let agent_c = agent.clone();
-            let cache = cache_path.to_path_buf();
-            let id_c = npc_id.clone();
-            tokio::spawn(async move {
-                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache).await;
-                let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
-            });
-            (
-                format!("[{npc_id}] event ON_HURT by {attacker} ({damage:.1} dmg, hp={hp}) -> text brain dispatched"),
-                true,
-            )
         }
         "ON_CHAT" => {
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
@@ -980,8 +1080,9 @@ async fn process_event(
                 let agent_c = agent.clone();
                 let msg_c = message.to_string();
                 let id_c = npc_id.clone();
+                let health_c = Arc::clone(health);
                 tokio::spawn(async move {
-                    let res = plan_blueprint(&cfg_c, &agent_c, &msg_c).await;
+                    let res = plan_blueprint(&cfg_c, &agent_c, &msg_c, Some(health_c)).await;
                     let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
                 });
                 return (
@@ -1010,8 +1111,9 @@ async fn process_event(
             let cache = cache_path.to_path_buf();
             let id_c = npc_id.clone();
             let search_q = searchable.then(|| message.to_string());
+            let health_c = Arc::clone(health);
             tokio::spawn(async move {
-                let res = brain_reply(&cfg_c, &agent_c, &desc, search_q.as_deref(), &cache).await;
+                let res = brain_reply(&cfg_c, &agent_c, &desc, search_q.as_deref(), &cache, Some(health_c)).await;
                 let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
             });
             (
@@ -1021,6 +1123,60 @@ async fn process_event(
         }
         other => (format!("[{npc_id}] event {other} ignored (unknown type)"), false),
     }
+}
+
+/// Objective 1 startup/reload probe: measure every Live slot's
+/// connect->setupComplete latency in the background (no audio sent) so the
+/// fastest healthy key is known before the first player speaks. Auth/billing
+/// failures go on cooldown; 429 on short backoff; inactivity never does.
+fn spawn_live_key_probe(cfg: NpcAiConfig, health: Arc<Mutex<KeyHealth>>) {
+    if !cfg.is_effectively_enabled() {
+        return;
+    }
+    let Some(npc) = cfg.active_npcs().into_iter().next() else {
+        return;
+    };
+    let slots = live_slots(&cfg);
+    if slots.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for (idx, (provider, key)) in slots.into_iter().enumerate() {
+            match probe_live_connect(&provider, &npc, &key).await {
+                Ok(ms) => {
+                    if let Ok(mut g) = health.lock() {
+                        g.record_latency(provider.effective_vendor(), &key, ms);
+                    }
+                    eprintln!(
+                        "[NPC_AI] probe {} {:.0}ms",
+                        mask_key_slot(idx, &key),
+                        ms
+                    );
+                }
+                Err(reason) => {
+                    if let Ok(mut g) = health.lock() {
+                        if is_key_cooldown_error(&reason) {
+                            g.mark_cooldown(
+                                provider.effective_vendor(),
+                                &key,
+                                Duration::from_secs(KEY_COOLDOWN_SECS),
+                            );
+                        } else if is_rate_limit_error(&reason) {
+                            g.mark_cooldown(
+                                provider.effective_vendor(),
+                                &key,
+                                Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS),
+                            );
+                        }
+                    }
+                    eprintln!(
+                        "[NPC_AI] probe {} failed: {reason}",
+                        mask_key_slot(idx, &key)
+                    );
+                }
+            }
+        }
+    });
 }
 
 async fn run_npc_manager(
@@ -1060,7 +1216,7 @@ async fn run_npc_manager(
 
     let mut watcher = ConfigWatcher::new(config_path.clone());
     let mut runtimes: HashMap<String, NpcRuntime> = HashMap::new();
-    let mut key_health = KeyHealth::default();
+    let key_health: Arc<Mutex<KeyHealth>> = Arc::new(Mutex::new(KeyHealth::default()));
     let mut warned_missing_key = false;
     let (event_tx, mut event_rx) = mpsc::channel::<(String, SessionEvent)>(128);
     let (reaction_tx, mut reaction_rx) = mpsc::channel::<ReactionMsg>(16);
@@ -1075,7 +1231,10 @@ async fn run_npc_manager(
                         last_error: &str,
                         cooling: usize,
                         last_text: &mut String| {
-        let val = build_status_json(cfg, runtimes, last_error, cooling);
+        let val = {
+            let guard = key_health.lock().unwrap_or_else(|p| p.into_inner());
+            build_status_json(cfg, runtimes, last_error, cooling, &guard)
+        };
         if let Ok(text) = serde_json::to_string(&val) {
             if text != *last_text {
                 *last_text = text;
@@ -1097,6 +1256,7 @@ async fn run_npc_manager(
                 cfg.pumpkin_hook_addr
             );
             write_status(&cfg, &runtimes, &last_error, 0, &mut last_status_text);
+            spawn_live_key_probe(cfg.clone(), Arc::clone(&key_health));
             if let Some(addr) = parse_hook_addr(&cfg.pumpkin_hook_addr) {
                 if !runtimes.is_empty() {
                     send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false})).await;
@@ -1114,11 +1274,15 @@ async fn run_npc_manager(
 
     let mut reload_tick = tokio::time::interval(Duration::from_secs(RELOAD_POLL_SECS));
     reload_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut hurt_tick = tokio::time::interval(Duration::from_millis(200));
+    hurt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = reload_tick.tick() => {
-                key_health.prune(Instant::now());
+                if let Ok(mut g) = key_health.lock() {
+                    g.prune(Instant::now());
+                }
                 match watcher.poll_reload() {
                     Ok(Some(cfg)) => {
                         warned_missing_key = false;
@@ -1132,6 +1296,7 @@ async fn run_npc_manager(
                             cfg.api_key_source_label(),
                             cfg.provider_summary()
                         );
+                        spawn_live_key_probe(cfg.clone(), Arc::clone(&key_health));
                         if let Some(addr) = parse_hook_addr(&cfg.pumpkin_hook_addr) {
                             if !runtimes.is_empty() {
                                 send_pumpkin_hook(hook_sock, Some(addr), &json!({"cmd": "subscribe", "ack": false})).await;
@@ -1187,9 +1352,55 @@ async fn run_npc_manager(
                     watcher.current(),
                     &runtimes,
                     &last_error,
-                    key_health.cooling_count(Instant::now()),
+                    cooling_count_of(&key_health),
                     &mut last_status_text,
                 );
+            }
+            _ = hurt_tick.tick() => {
+                if runtimes.is_empty() {
+                    continue;
+                }
+                let now = Instant::now();
+                let mut ready: Vec<(String, String, u32)> = Vec::new();
+                for (id, rt) in runtimes.iter() {
+                    if let Some((desc, first_seen, hits)) = &rt.pending_hurt {
+                        if hurt_ready_to_flush(*first_seen, now) {
+                            ready.push((id.clone(), desc.clone(), *hits));
+                        }
+                    }
+                }
+                for (npc_id, desc, hits) in ready {
+                    let cur = watcher.current().clone();
+                    let Some(rt) = runtimes.get_mut(&npc_id) else {
+                        continue;
+                    };
+                    rt.pending_hurt = None;
+                    if rt.session_ready && rt.cmd_tx.is_some() {
+                        if let Some(tx) = &rt.cmd_tx {
+                            let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                        }
+                        eprintln!(
+                            "[NPC_AI] [{npc_id}] ON_HURT x{hits} coalesced -> live turn sent"
+                        );
+                        continue;
+                    }
+                    if cur.text_providers().is_empty() {
+                        eprintln!("[NPC_AI] [{npc_id}] ON_HURT x{hits} dropped: no text provider");
+                        continue;
+                    }
+                    let Some(agent) = cur.agents.iter().find(|a| a.id == npc_id).cloned() else {
+                        continue;
+                    };
+                    let tx = reaction_tx.clone();
+                    let cache = cache_path.clone();
+                    let health_c = Arc::clone(&key_health);
+                    let id_c = npc_id.clone();
+                    tokio::spawn(async move {
+                        let res = brain_reply(&cur, &agent, &desc, None, &cache, Some(health_c)).await;
+                        let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+                    });
+                    eprintln!("[NPC_AI] [{npc_id}] ON_HURT x{hits} coalesced -> text brain dispatched");
+                }
             }
             Some(payload) = pump_hook_rx.recv() => {
                 let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
@@ -1247,13 +1458,17 @@ async fn run_npc_manager(
                         continue;
                     }
                     let now = Instant::now();
-                    key_health.prune(now);
-                    let Some((slot, provider, key)) = pick_healthy_live_slot(&slots, rt.live_slot, &key_health, now) else {
+                    let picked = {
+                        let mut g = key_health.lock().unwrap_or_else(|p| p.into_inner());
+                        g.prune(now);
+                        pick_healthy_live_slot(&slots, rt.live_slot, &g, now)
+                    };
+                    let Some((slot, provider, key)) = picked else {
                         if !warned_missing_key {
                             warned_missing_key = true;
                             eprintln!(
                                 "[NPC_AI] WARN all live_audio keys are on cooldown ({}); text fallback remains active",
-                                key_health.cooling_count(now)
+                                cooling_count_of(&key_health)
                             );
                         }
                         rt.backoff_until = Some(now + ERROR_BACKOFF);
@@ -1264,6 +1479,7 @@ async fn run_npc_manager(
                     rt.active_key = Some((provider.effective_vendor().to_string(), key.clone()));
                     rt.active_provider = Some(provider.label());
                     rt.session_ready = false;
+                    rt.connect_started = Some(now);
                     rt.push_decode_to_prebuffer();
                     let tx = spawn_gemini_session(
                         rt.cfg.id.clone(),
@@ -1290,6 +1506,14 @@ async fn run_npc_manager(
                         rt.session_ready = true;
                         rt.backoff_until = None;
                         last_error.clear();
+                        if let Some(started) = rt.connect_started.take() {
+                            if let Some((vendor, key)) = &rt.active_key {
+                                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                                if let Ok(mut g) = key_health.lock() {
+                                    g.record_latency(vendor, key, ms);
+                                }
+                            }
+                        }
                         eprintln!(
                             "[NPC_AI] [{npc_id}] Live session ready provider={} slot#{}",
                             rt.active_provider.as_deref().unwrap_or("?"),
@@ -1305,7 +1529,7 @@ async fn run_npc_manager(
                             watcher.current(),
                             &runtimes,
                             &last_error,
-                            key_health.cooling_count(Instant::now()),
+                            cooling_count_of(&key_health),
                             &mut last_status_text,
                         );
                     }
@@ -1316,30 +1540,95 @@ async fn run_npc_manager(
                         }
                     }
                     SessionEvent::Interrupted => {
+                        rt.transcript_buf.clear();
                         eprintln!("[NPC_AI] [{npc_id}] server interrupted playback queue");
+                    }
+                    SessionEvent::Transcript { text } => {
+                        rt.transcript_buf.push_str(&text);
+                        if rt.transcript_buf.len() > 2000 {
+                            let excess = rt.transcript_buf.len() - 2000;
+                            rt.transcript_buf.drain(..excess);
+                        }
                     }
                     SessionEvent::TurnComplete => {
                         if let Ok(mut q) = rt.playback.lock() {
                             let g = q.generation();
                             let _ = q.flush_tail(g);
                         }
+                        // Fix D: flush this turn's transcription once as chat
+                        // subtitles for Java/Bedrock/other launchers.
+                        let said: String =
+                            std::mem::take(&mut rt.transcript_buf).split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !said.is_empty() {
+                            let hook_addr =
+                                parse_hook_addr(&watcher.current().pumpkin_hook_addr);
+                            let payload = json!({
+                                "cmd": "say",
+                                "tag": rt.cfg.effective_tag(),
+                                "name": rt.cfg.name,
+                                "message": said
+                            });
+                            send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
+                        }
                     }
                     SessionEvent::Action { call_id, name, args } => {
-                        let hook_addr = parse_hook_addr(&watcher.current().pumpkin_hook_addr);
-                        if name == "npc_action" {
-                            execute_live_action(hook_sock, hook_addr, &rt.cfg, &args).await;
-                        }
-                        if let Some(tx) = &rt.cmd_tx {
-                            let resp = json!({
-                                "toolResponse": {
-                                    "functionResponses": [{
-                                        "id": call_id,
-                                        "name": name,
-                                        "response": {"result": "ok"}
-                                    }]
-                                }
-                            });
-                            let _ = tx.try_send(SessionCmd::ToolResponse(resp));
+                        if name == "web_search" {
+                            // Objective 3: on-demand grounded lookup, answered
+                            // back as toolResponse so Chisa speaks the result.
+                            let query = args
+                                .get("query")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if let Some(tx) = rt.cmd_tx.clone() {
+                                let cfg_c = watcher.current().clone();
+                                let cache = cache_path.clone();
+                                let health_c = Arc::clone(&key_health);
+                                let call_id_c = call_id.clone();
+                                tokio::spawn(async move {
+                                    let result = if query.is_empty() {
+                                        "no query given".to_string()
+                                    } else {
+                                        grounded_web_search(
+                                            &cfg_c,
+                                            &query,
+                                            &cache,
+                                            Some(health_c),
+                                        )
+                                        .await
+                                        .unwrap_or_else(|e| format!("search unavailable: {e}"))
+                                    };
+                                    let resp = json!({
+                                        "toolResponse": {
+                                            "functionResponses": [{
+                                                "id": call_id_c,
+                                                "name": "web_search",
+                                                "response": {"result": result}
+                                            }]
+                                        }
+                                    });
+                                    let _ = tx.try_send(SessionCmd::ToolResponse(resp));
+                                });
+                            }
+                        } else {
+                            let hook_addr =
+                                parse_hook_addr(&watcher.current().pumpkin_hook_addr);
+                            if name == "npc_action" {
+                                execute_live_action(hook_sock, hook_addr, &rt.cfg, &args).await;
+                            }
+                            if let Some(tx) = &rt.cmd_tx {
+                                let resp = json!({
+                                    "toolResponse": {
+                                        "functionResponses": [{
+                                            "id": call_id,
+                                            "name": name,
+                                            "response": {"result": "ok"}
+                                        }]
+                                    }
+                                });
+                                let _ = tx.try_send(SessionCmd::ToolResponse(resp));
+                            }
                         }
                     }
                     SessionEvent::Closed { reason } => {
@@ -1348,6 +1637,7 @@ async fn run_npc_manager(
                         rt.active_provider = None;
                         rt.cmd_tx = None;
                         rt.session_ready = false;
+                        rt.connect_started = None;
                         rt.prebuffer.clear();
                         let slots = live_slots(watcher.current());
                         let next_slot = failed_slot.saturating_add(1);
@@ -1355,29 +1645,73 @@ async fn run_npc_manager(
 
                         if reason.contains("idle timeout") || reason.contains("disabled") {
                             eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
+                            rt.live_slot = failed_slot;
+                        } else if is_inactivity_close(&reason) {
+                            // Fix A: server-side inactivity close is a clean
+                            // idle sleep — zero cooldown, zero error banner,
+                            // same fastest slot reused on the next wake.
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] Live inactivity close (clean idle sleep, no cooldown): {reason}"
+                            );
+                            rt.live_slot = failed_slot;
+                            rt.backoff_until = None;
                         } else if is_key_cooldown_error(&reason) {
                             let masked = failed_key
                                 .as_ref()
                                 .map(|(_, k)| mask_key_slot(failed_slot, k))
                                 .unwrap_or_else(|| format!("slot#{failed_slot}"));
-                            if let Some((vendor, key)) = failed_key {
-                                key_health.mark_cooldown(
-                                    &vendor,
-                                    &key,
-                                    Duration::from_secs(KEY_COOLDOWN_SECS),
-                                );
+                            if let Some((vendor, key)) = &failed_key {
+                                if let Ok(mut g) = key_health.lock() {
+                                    g.mark_cooldown(
+                                        vendor,
+                                        key,
+                                        Duration::from_secs(KEY_COOLDOWN_SECS),
+                                    );
+                                }
                             }
                             eprintln!(
                                 "[NPC_AI] [{npc_id}] key {masked} placed on 30m cooldown ({reason}); failing over immediately"
                             );
                             let now = Instant::now();
-                            if pick_healthy_live_slot(&slots, next_slot, &key_health, now).is_some() {
+                            let has_healthy = {
+                                let g = key_health.lock().unwrap_or_else(|p| p.into_inner());
+                                pick_healthy_live_slot(&slots, next_slot, &g, now).is_some()
+                            };
+                            if has_healthy {
                                 // 0 s delay so the next healthy key takes over immediately!
                                 rt.backoff_until = None;
                             } else {
                                 rt.backoff_until = Some(now + ERROR_BACKOFF);
                             }
                             last_error = format!("{npc_id} {masked} cooldown 30m: {reason}");
+                        } else if is_rate_limit_error(&reason) {
+                            let masked = failed_key
+                                .as_ref()
+                                .map(|(_, k)| mask_key_slot(failed_slot, k))
+                                .unwrap_or_else(|| format!("slot#{failed_slot}"));
+                            if let Some((vendor, key)) = &failed_key {
+                                if let Ok(mut g) = key_health.lock() {
+                                    g.mark_cooldown(
+                                        vendor,
+                                        key,
+                                        Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS),
+                                    );
+                                }
+                            }
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] key {masked} rate-limited (60s backoff, {reason}); failing over"
+                            );
+                            let now = Instant::now();
+                            let has_healthy = {
+                                let g = key_health.lock().unwrap_or_else(|p| p.into_inner());
+                                pick_healthy_live_slot(&slots, next_slot, &g, now).is_some()
+                            };
+                            if has_healthy {
+                                rt.backoff_until = None;
+                            } else {
+                                rt.backoff_until = Some(now + ERROR_BACKOFF);
+                            }
+                            last_error = format!("{npc_id} {masked} rate-limited 60s: {reason}");
                         } else {
                             eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
                             rt.backoff_until = Some(Instant::now() + ERROR_BACKOFF);
@@ -1387,7 +1721,7 @@ async fn run_npc_manager(
                             watcher.current(),
                             &runtimes,
                             &last_error,
-                            key_health.cooling_count(Instant::now()),
+                            cooling_count_of(&key_health),
                             &mut last_status_text,
                         );
                     }
@@ -1411,7 +1745,7 @@ async fn run_npc_manager(
                             watcher.current(),
                             &runtimes,
                             &last_error,
-                            key_health.cooling_count(Instant::now()),
+                            cooling_count_of(&key_health),
                             &mut last_status_text,
                         );
                     }
@@ -1422,7 +1756,7 @@ async fn run_npc_manager(
                             watcher.current(),
                             &runtimes,
                             &last_error,
-                            key_health.cooling_count(Instant::now()),
+                            cooling_count_of(&key_health),
                             &mut last_status_text,
                         );
                     }
@@ -1439,7 +1773,7 @@ async fn run_npc_manager(
                         let cur = watcher.current().clone();
                         let hook_addr = parse_hook_addr(&cur.pumpkin_hook_addr);
                         let (err, _spawned) = process_event(
-                            &ev, &cur, &mut runtimes, &targets, &pump_agents, hook_sock, hook_addr, &reaction_tx, &cache_path
+                            &ev, &cur, &mut runtimes, &targets, &pump_agents, hook_sock, hook_addr, &reaction_tx, &cache_path, &key_health
                         ).await;
                         if !err.is_empty() {
                             eprintln!("[NPC_AI] {err}");
@@ -1448,7 +1782,7 @@ async fn run_npc_manager(
                             &cur,
                             &runtimes,
                             &last_error,
-                            key_health.cooling_count(Instant::now()),
+                            cooling_count_of(&key_health),
                             &mut last_status_text,
                         );
                     }
@@ -1492,11 +1826,58 @@ mod tests {
             r#"{"enabled":true,"agents":[{"id":"chisa","name":"Chisa","tag":"freedom_guide_npc"}]}"#,
         )
         .unwrap();
-        let st = build_status_json(&cfg, &HashMap::new(), "none", 1);
+        let health = KeyHealth::default();
+        let st = build_status_json(&cfg, &HashMap::new(), "none", 1, &health);
         assert_eq!(st["enabled"], true);
         assert_eq!(st["active_mode"], "text_only");
         assert_eq!(st["cooling_down_keys"], 1);
         assert!(st["providers"].as_array().unwrap().len() >= 2);
+        assert!(st["slots"].as_array().is_some());
+        assert!(st["active_slot"].is_null());
+    }
+
+    #[test]
+    fn inactivity_1008_is_not_a_key_cooldown() {
+        // Fix A: quiet-socket server close must never ban a healthy key.
+        assert!(!is_key_cooldown_error(
+            "server close 1008: Session closed due to client inactivity."
+        ));
+        assert!(!is_key_cooldown_error("server close 1008: idle timeout"));
+        // Auth/billing-flavoured 1008 closes still cooldown.
+        assert!(is_key_cooldown_error(
+            "server close 1008: free tier is not available in this region"
+        ));
+        assert!(is_key_cooldown_error(
+            "server close 1008: missing required authentication credential"
+        ));
+        assert!(is_rate_limit_error("HTTP 429 RESOURCE_EXHAUSTED"));
+        assert!(!is_rate_limit_error("ws connect timeout"));
+    }
+
+    #[test]
+    fn fastest_healthy_slot_wins_by_latency_ema() {
+        let cfg = crate::npc_config::parse_config(
+            r#"{"enabled":true,"providers":[{"priority":1,"mode":"live_audio","vendor":"gemini","api_keys":["keyA","keyB"]}],"agents":[{"id":"chisa","name":"Chisa"}]}"#,
+        )
+        .unwrap();
+        let slots = live_slots(&cfg);
+        let mut health = KeyHealth::default();
+        health.record_latency("gemini", "keyA", 900.0);
+        health.record_latency("gemini", "keyB", 150.0);
+        let picked = pick_healthy_live_slot(&slots, 0, &health, Instant::now()).unwrap();
+        assert_eq!(picked.0, 1);
+        // EMA drift: B degrades, A recovers -> A becomes fastest again.
+        health.record_latency("gemini", "keyB", 3000.0);
+        health.record_latency("gemini", "keyA", 100.0);
+        let picked = pick_healthy_live_slot(&slots, 0, &health, Instant::now()).unwrap();
+        assert_eq!(picked.0, 0);
+    }
+
+    #[test]
+    fn hurt_coalesce_window_holds_then_flushes() {
+        let t0 = Instant::now();
+        assert!(!hurt_ready_to_flush(t0, t0 + Duration::from_millis(1000)));
+        assert!(hurt_ready_to_flush(t0, t0 + Duration::from_millis(1600)));
     }
 
     #[test]

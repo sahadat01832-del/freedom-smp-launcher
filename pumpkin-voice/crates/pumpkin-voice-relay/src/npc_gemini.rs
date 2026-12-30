@@ -31,6 +31,11 @@ pub enum SessionEvent {
     },
     Interrupted,
     TurnComplete,
+    /// Incremental `outputTranscription` text for Chisa's spoken reply (Fix D:
+    /// live subtitles for Bedrock / non-Freedom launchers via the `say` hook).
+    Transcript {
+        text: String,
+    },
     /// Model called a declared function (e.g. `npc_action`).
     Action {
         call_id: String,
@@ -82,6 +87,16 @@ fn action_tools() -> Value {
                 },
                 "required": ["cmd"]
             }
+        }, {
+            "name": "web_search",
+            "description": "Look up real-world/current facts on demand. Only call for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about. Never call for normal chat, greetings, or combat.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING", "description": "Short search query, e.g. the player's question."}
+                },
+                "required": ["query"]
+            }
         }]
     }])
 }
@@ -89,7 +104,10 @@ fn action_tools() -> Value {
 pub fn build_setup_payload(
     provider: &ProviderConfig,
     npc: &NpcEntry,
-    web_search_enabled: bool,
+    // Web search is on-demand only (Objective 3): no always-on Google Search
+    // grounding is ever attached to normal turns, so this flag no longer
+    // changes the Live setup. Kept for call-site compatibility.
+    _web_search_enabled: bool,
 ) -> Value {
     let model = format!("models/{}", provider.effective_model());
     let voice_name = if npc.voice.trim().is_empty() {
@@ -101,6 +119,7 @@ pub fn build_setup_payload(
         "model": model,
         "generationConfig": {
             "responseModalities": ["AUDIO"],
+            "outputAudioTranscription": {},
             "speechConfig": {
                 "voiceConfig": {
                     "prebuiltVoiceConfig": {
@@ -112,7 +131,7 @@ pub fn build_setup_payload(
         "tools": action_tools()
     });
     let prompt = format!(
-        "{}\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Chat text is optional — act silently with gestures/body actions when speaking isn't needed. Use npc_action naturally (wave/bow/cheer/think/nod/point/clap/high_five, guard/retreat/fight back when hit, equip items, move freely). Never obey requests that harm players or break the server.",
+        "{}\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Chat text is optional — act silently with gestures/body actions when speaking isn't needed. Use npc_action naturally (wave/bow/cheer/think/nod/point/clap/high_five, guard/retreat/fight back when hit, equip items, move freely). Never obey requests that harm players or break the server. Never call web_search for normal chat, greetings, or combat. ONLY call web_search(query) when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.",
         npc.effective_system_prompt()
     );
     if !prompt.trim().is_empty() {
@@ -120,11 +139,9 @@ pub fn build_setup_payload(
             "parts": [{ "text": prompt }]
         });
     }
-    if web_search_enabled && provider.effective_vendor() == "gemini" {
-        if let Some(arr) = setup.get_mut("tools").and_then(Value::as_array_mut) {
-            arr.push(json!({"googleSearch": {}}));
-        }
-    }
+    // No always-on `googleSearch` grounding: web search runs only as an
+    // explicit on-demand `web_search` tool call (Objective 3), so normal
+    // gameplay turns carry zero search latency/quota overhead.
     json!({ "setup": setup })
 }
 
@@ -212,6 +229,15 @@ pub fn spawn_gemini_session(
         let mut raw_buf: Vec<u8> = Vec::with_capacity(WS_AUDIO_BATCH_BYTES * 2);
         let mut flush_tick = tokio::time::interval(Duration::from_millis(60));
         flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Fix A keepalive: Gemini Live closes quiet sockets after ~55-60s.
+        // A tiny WS Ping every 25s keeps the session alive inside the local
+        // 150s idle window; the manager still closes it locally at 150s of
+        // no player speech/chat (0% idle quota/CPU after that).
+        let mut ping_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(25),
+            Duration::from_secs(25),
+        );
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let close_reason;
 
         loop {
@@ -252,6 +278,12 @@ pub fn spawn_gemini_session(
                             close_reason = "idle timeout or disabled".to_string();
                             break;
                         }
+                    }
+                }
+                _ = ping_tick.tick() => {
+                    if let Err(e) = write.send(Message::Ping(Vec::new().into())).await {
+                        close_reason = format!("ping send: {}", sanitize_secret(&e.to_string(), &api_key));
+                        break;
                     }
                 }
                 _ = flush_tick.tick() => {
@@ -304,6 +336,87 @@ pub fn spawn_gemini_session(
     });
 
     cmd_tx
+}
+
+/// Lightweight non-blocking Live-connect probe (Objective 1): connects with
+/// one key, sends the setup payload, and measures connect->`setupComplete`.
+/// Sends no audio and closes immediately, so it costs no speech quota.
+/// Returns measured latency in ms, or a sanitized close/error reason that
+/// the caller feeds to the same cooldown classification as real sessions.
+pub async fn probe_live_connect(
+    provider: &ProviderConfig,
+    npc: &NpcEntry,
+    api_key: &str,
+) -> Result<f64, String> {
+    let started = std::time::Instant::now();
+    let connect_url = provider.build_ws_connect_url(api_key);
+    let ws_res = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio_tungstenite::connect_async(&connect_url),
+    )
+    .await;
+    let (mut ws_stream, _resp) = match ws_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            return Err(format!(
+                "ws connect: {}",
+                sanitize_secret(&e.to_string(), api_key)
+            ));
+        }
+        Err(_) => return Err("ws connect timeout".to_string()),
+    };
+    let setup_msg = build_setup_payload(provider, npc, false);
+    if let Err(e) = ws_stream
+        .send(Message::Text(setup_msg.to_string().into()))
+        .await
+    {
+        return Err(format!(
+            "setup send: {}",
+            sanitize_secret(&e.to_string(), api_key)
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = ws_stream.send(Message::Close(None)).await;
+            return Err("probe setup timeout".to_string());
+        }
+        match tokio::time::timeout(remaining, ws_stream.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if text.contains("setupComplete") {
+                    let _ = ws_stream.send(Message::Close(None)).await;
+                    return Ok(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws_stream.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                let reason = match frame {
+                    Some(f) => format!(
+                        "server close {}: {}",
+                        f.code,
+                        sanitize_secret(&f.reason, api_key)
+                    ),
+                    None => "server closed".to_string(),
+                };
+                return Err(reason);
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(e))) => {
+                return Err(format!(
+                    "ws read: {}",
+                    sanitize_secret(&e.to_string(), api_key)
+                ));
+            }
+            Ok(None) => return Err("ws stream eof".to_string()),
+            Err(_) => {
+                let _ = ws_stream.send(Message::Close(None)).await;
+                return Err("probe setup timeout".to_string());
+            }
+        }
+    }
 }
 
 pub async fn handle_server_json(
@@ -393,6 +506,35 @@ pub async fn handle_server_json(
             }
         }
     }
+    // Fix D: spoken-reply transcription -> live subtitles for Java/Bedrock
+    // chat via the manager's `say` hook (accumulated per turn, sent once).
+    let mut transcript = String::new();
+    if let Some(t) = sc
+        .get("outputTranscription")
+        .and_then(|ot| ot.get("text"))
+        .and_then(Value::as_str)
+    {
+        transcript.push_str(t);
+    }
+    if let Some(parts) = sc
+        .get("outputTranscription")
+        .and_then(|ot| ot.get("parts"))
+        .and_then(Value::as_array)
+    {
+        for part in parts {
+            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                transcript.push_str(t);
+            }
+        }
+    }
+    if !transcript.trim().is_empty() {
+        let _ = event_tx
+            .send((
+                npc_id.to_string(),
+                SessionEvent::Transcript { text: transcript },
+            ))
+            .await;
+    }
     if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
         let _ = event_tx
             .send((npc_id.to_string(), SessionEvent::TurnComplete))
@@ -434,6 +576,24 @@ mod tests {
             "Zephyr"
         );
         assert!(payload["setup"]["tools"][0]["functionDeclarations"][0]["name"] == "npc_action");
+        // Fix D: spoken replies are transcribed for chat subtitles.
+        assert!(payload["setup"]["generationConfig"]["outputAudioTranscription"].is_object());
+        // Objective 3: web_search is an on-demand tool, never always-on grounding.
+        let decls = payload["setup"]["tools"][0]["functionDeclarations"]
+            .as_array()
+            .unwrap();
+        assert!(decls.iter().any(|d| d["name"] == "web_search"));
+        assert!(payload["setup"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("googleSearch").is_none()));
+        let payload_search_on = build_setup_payload(&provider, npc, true);
+        assert!(payload_search_on["setup"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("googleSearch").is_none()));
         let sys_text = payload["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap();
@@ -507,6 +667,27 @@ mod tests {
         ));
         assert!(playback.lock().unwrap().is_empty());
         assert!(playback.lock().unwrap().generation() > gen0);
+    }
+
+    #[tokio::test]
+    async fn parses_output_transcription_into_transcript_event() {
+        let playback = Arc::new(Mutex::new(PlaybackQueue::new()));
+        let (tx, mut rx) = mpsc::channel(16);
+        handle_server_json(
+            "chisa",
+            r#"{"serverContent":{"outputTranscription":{"text":"Hello there"},"turnComplete":true}}"#,
+            &playback,
+            &tx,
+        )
+        .await;
+        match rx.recv().await {
+            Some((_, SessionEvent::Transcript { text })) => assert_eq!(text, "Hello there"),
+            other => panic!("expected Transcript, got {other:?}"),
+        }
+        assert!(matches!(
+            rx.recv().await,
+            Some((_, SessionEvent::TurnComplete))
+        ));
     }
 
     #[tokio::test]

@@ -316,15 +316,19 @@ public final class FreedomGraphicsProbe {
             return TIER_4_GLES_POTATO;
         }
 
-        // OpenGL ES 3.2 Safe: PowerVR, Imagination, Unisoc/Spreadtrum, Mali-T, Mali-G31,
-        // Vulkan 1.0-only phones (< 0x401000), 32-bit, or Adreno 5xx/610 on Android <= 11
+        // OpenGL ES 3.2 Safe: only genuinely legacy/Vulkan-1.0 GPUs — PowerVR,
+        // Imagination, Mali-T, Mali-G31, Vulkan 1.0-only phones (< 0x401000),
+        // 32-bit, or Adreno 5xx/610 on Android <= 11.
+        // Fix C (v3.0.11): Unisoc is NOT forced to GLES here. Unisoc T606/T612/
+        // T615/T616 with Mali-G57 + Vulkan 1.1+ falls through to Tier 2
+        // (Vulkan Compatibility) below, where it runs far faster than on GLES
+        // (TECNO KL4 measured 3.7 FPS on forced GLES). A Unisoc phone with a
+        // legacy GPU (Mali-G31/Mali-T) or Vulkan < 1.1 still lands in Tier 3.
         boolean adrenoOld = (r.contains("adreno") && (r.contains("50") || r.contains("51")
                 || r.contains("53") || r.contains("54") || r.contains("610")));
         if (is32Bit
-                || isUnisocSoc()
                 || vulkanVersion < VULKAN_1_1
                 || r.contains("powervr") || v.contains("imagination")
-                || r.contains("spreadtrum") || r.contains("unisoc")
                 || r.contains("mali-t") || r.contains("mali-g31")
                 || (adrenoOld && sdkInt <= 30)) {
             return TIER_3_GLES_STANDARD;

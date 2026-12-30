@@ -26,7 +26,7 @@ pub const DEFAULT_GEMINI_TEXT_MODEL: &str = "gemini-3.5-flash-lite";
 pub const DEFAULT_OPENAI_TEXT_MODEL: &str = "gpt-4o-mini";
 pub const DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
 pub const DEFAULT_PUMPKIN_HOOK_ADDR: &str = "127.0.0.1:19150";
-pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 18;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 150;
 pub const DEFAULT_ROOM: &str = "freedom_smp";
 const APP_UID: u32 = 10233;
 
@@ -510,7 +510,7 @@ impl NpcAiConfig {
     }
 
     pub fn effective_idle_timeout_secs(&self) -> u64 {
-        self.idle_timeout_secs.clamp(5, 300)
+        self.idle_timeout_secs.clamp(30, 300)
     }
 
     pub fn active_npcs(&self) -> Vec<NpcEntry> {

@@ -103,6 +103,9 @@ pub struct ModelStore {
     avatars: Mutex<Vec<AvatarDraw>>,
     avatar_count: std::sync::atomic::AtomicUsize,
     gpu_trim: AtomicBool,
+    /// Objective 4: per-entity hand offsets (world-axis, from entity origin)
+    /// computed by the renderer from `BoneMap.hand_r/hand_l` last frame.
+    hand_offsets: Mutex<HashMap<u32, (Option<[f32; 3]>, Option<[f32; 3]>)>>,
 }
 
 static STORE: LazyLock<ModelStore> = LazyLock::new(ModelStore::new);
@@ -205,7 +208,27 @@ impl ModelStore {
             avatars: Mutex::new(Vec::new()),
             avatar_count: std::sync::atomic::AtomicUsize::new(0),
             gpu_trim: AtomicBool::new(false),
+            hand_offsets: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Replaces last frame's hand-offset table (renderer calls once per prepare).
+    pub fn store_hand_offsets(
+        &self,
+        offsets: HashMap<u32, (Option<[f32; 3]>, Option<[f32; 3]>)>,
+    ) {
+        if let Ok(mut guard) = self.hand_offsets.lock() {
+            *guard = offsets;
+        }
+    }
+
+    /// World-axis offset of one hand from the entity origin, if the rigged
+    /// model exposed that hand bone last frame (`left=false` -> `hand_r`).
+    #[must_use]
+    pub fn hand_offset(&self, entity_key: u32, left: bool) -> Option<[f32; 3]> {
+        let guard = self.hand_offsets.lock().ok()?;
+        let (right, left_hand) = guard.get(&entity_key)?;
+        if left { *left_hand } else { *right }
     }
 
     /// Sets the game home directory once (used for `<game_home>/models_cache/`).

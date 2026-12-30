@@ -618,6 +618,8 @@ impl Game<'_> {
         if self.own_body_in_view()
             && horizon_client::glb_avatars::try_push_local(m, alpha, camera, packed)
         {
+            // Objective 4: 3D local avatar body, held items in the rigged hand.
+            self.held_item_geometry(m, camera, alpha, packed, true, out);
             return;
         }
         let start = out.len();

@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::npc_ai::{KeyHealth, is_key_cooldown_error, is_rate_limit_error};
 use crate::npc_config::{
     DEFAULT_GEMINI_TEXT_MODEL, NpcAiConfig, NpcEntry, ProviderConfig, now_epoch, sanitize_secret,
     write_secret_atomic,
@@ -79,6 +81,26 @@ fn redact_all(text: &str, keys: &[String]) -> String {
     out
 }
 
+fn build_gemini_text_body(model: &str, system: &str, user: &str, use_web: bool) -> Value {
+    let mut generation_config = json!({"temperature": 0.85, "maxOutputTokens": 420});
+    // Objective 1: flash-lite text brain skips hidden thinking so replies
+    // land crisp and fast instead of burning latency on thought tokens.
+    if model.contains("flash-lite") {
+        generation_config["thinkingConfig"] = json!({"thinkingBudget": 0});
+    }
+    let mut body = json!({
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": generation_config
+    });
+    if !system.trim().is_empty() {
+        body["systemInstruction"] = json!({"parts": [{"text": system}]});
+    }
+    if use_web {
+        body["tools"] = json!([{"google_search": {}}]);
+    }
+    body
+}
+
 async fn gemini_generate_with_model(
     base: &str,
     model: &str,
@@ -88,16 +110,7 @@ async fn gemini_generate_with_model(
     use_web: bool,
 ) -> Result<String, (u16, String)> {
     let url = format!("{base}/models/{model}:generateContent");
-    let mut body = json!({
-        "contents": [{"role": "user", "parts": [{"text": user}]}],
-        "generationConfig": {"temperature": 0.85, "maxOutputTokens": 420}
-    });
-    if !system.trim().is_empty() {
-        body["systemInstruction"] = json!({"parts": [{"text": system}]});
-    }
-    if use_web {
-        body["tools"] = json!([{"google_search": {}}]);
-    }
+    let body = build_gemini_text_body(model, system, user, use_web);
     let (status, resp) = request(
         "POST",
         &url,
@@ -300,6 +313,7 @@ pub async fn generate_text(
     use_web_search: bool,
     cache_path: &Path,
     cache_key_text: Option<&str>,
+    health: Option<Arc<Mutex<KeyHealth>>>,
 ) -> Result<TextAnswer, String> {
     let ck = cache_key_text.map(cache_key).filter(|k| !k.is_empty());
     let mut cache = if use_web_search && ck.is_some() {
@@ -343,13 +357,50 @@ pub async fn generate_text(
                 effective_user.push_str(&format!("\n\nWeb context (use if relevant):\n{ctx}"));
             }
         }
-        for key in keys {
+        // Objective 1: fastest healthy key first (cooling slots last,
+        // unknown latency after known-fast slots, stable on ties).
+        let mut ordered_keys = keys;
+        if let Some(h) = &health {
+            if let Ok(g) = h.lock() {
+                let vendor = provider.effective_vendor().to_string();
+                let now = Instant::now();
+                ordered_keys.sort_by(|a, b| {
+                    let ka = (
+                        g.is_cooling_down(&vendor, a, now) as u8,
+                        g.latency_ms(&vendor, a).unwrap_or(f64::INFINITY),
+                    );
+                    let kb = (
+                        g.is_cooling_down(&vendor, b, now) as u8,
+                        g.latency_ms(&vendor, b).unwrap_or(f64::INFINITY),
+                    );
+                    ka.0.cmp(&kb.0)
+                        .then_with(|| ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+                });
+            }
+        }
+        for key in ordered_keys {
             all_keys.push(key.clone());
+            let started = Instant::now();
             let res = if provider.effective_vendor() == "gemini" {
                 gemini_generate(provider, &key, system, &effective_user, use_web_search).await
             } else {
                 openai_generate(provider, &key, system, &effective_user).await
             };
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if let Some(h) = &health {
+                if let Ok(mut g) = h.lock() {
+                    match &res {
+                        Ok(_) => g.record_latency(provider.effective_vendor(), &key, elapsed_ms),
+                        Err(e) => {
+                            if is_key_cooldown_error(e) {
+                                g.mark_cooldown(provider.effective_vendor(), &key, Duration::from_secs(30 * 60));
+                            } else if is_rate_limit_error(e) {
+                                g.mark_cooldown(provider.effective_vendor(), &key, Duration::from_secs(60));
+                            }
+                        }
+                    }
+                }
+            }
             match res {
                 Ok(text) => {
                     let answer = TextAnswer {
@@ -391,6 +442,146 @@ pub async fn generate_text(
     Err(format!("all text providers failed: {joined}"))
 }
 
+/// Objective 3 on-demand lookup: single fast grounded Gemini call (6s
+/// timeout) on the fastest healthy key, backed by `ai_wiki_cache.json`.
+/// Falls back to the public wiki extract when no Gemini key answers.
+pub async fn grounded_web_search(
+    cfg: &NpcAiConfig,
+    query: &str,
+    cache_path: &Path,
+    health: Option<Arc<Mutex<KeyHealth>>>,
+) -> Result<String, String> {
+    let ck = cache_key(query);
+    if !ck.is_empty() {
+        let cache = load_wiki_cache(cache_path);
+        if let Some(entry) = cache.get(&ck) {
+            if now_epoch() - entry.updated < WIKI_CACHE_TTL_SECS {
+                return Ok(entry.answer.clone());
+            }
+        }
+    }
+    let lookup = async {
+        let mut providers: Vec<ProviderConfig> = cfg
+            .text_providers()
+            .into_iter()
+            .filter(|p| p.effective_vendor() == "gemini")
+            .collect();
+        if providers.is_empty() {
+            providers = cfg
+                .live_providers()
+                .into_iter()
+                .filter(|p| p.effective_vendor() == "gemini")
+                .collect();
+        }
+        let mut last_err = String::new();
+        for provider in &providers {
+            let mut keys = cfg.resolve_provider_keys(provider);
+            if let Some(h) = &health {
+                if let Ok(g) = h.lock() {
+                    let vendor = provider.effective_vendor().to_string();
+                    let now = Instant::now();
+                    keys.sort_by(|a, b| {
+                        let ka = (
+                            g.is_cooling_down(&vendor, a, now) as u8,
+                            g.latency_ms(&vendor, a).unwrap_or(f64::INFINITY),
+                        );
+                        let kb = (
+                            g.is_cooling_down(&vendor, b, now) as u8,
+                            g.latency_ms(&vendor, b).unwrap_or(f64::INFINITY),
+                        );
+                        ka.0.cmp(&kb.0).then_with(|| {
+                            ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    });
+                }
+            }
+            for key in keys {
+                let started = Instant::now();
+                let res = gemini_generate(
+                    provider,
+                    &key,
+                    "Answer the question concisely in 1-3 short sentences using the search result. No markdown.",
+                    query,
+                    true,
+                )
+                .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                match res {
+                    Ok(text) => {
+                        if let Some(h) = &health {
+                            if let Ok(mut g) = h.lock() {
+                                g.record_latency(provider.effective_vendor(), &key, elapsed_ms);
+                            }
+                        }
+                        let answer: String = text.chars().take(600).collect();
+                        if !ck.is_empty() {
+                            let mut cache = load_wiki_cache(cache_path);
+                            cache.insert(
+                                ck.clone(),
+                                WikiCacheEntry {
+                                    answer: answer.clone(),
+                                    updated: now_epoch(),
+                                },
+                            );
+                            save_wiki_cache(cache_path, &cache);
+                        }
+                        return Ok(answer);
+                    }
+                    Err(e) => {
+                        if let Some(h) = &health {
+                            if let Ok(mut g) = h.lock() {
+                                if is_key_cooldown_error(&e) {
+                                    g.mark_cooldown(
+                                        provider.effective_vendor(),
+                                        &key,
+                                        Duration::from_secs(30 * 60),
+                                    );
+                                } else if is_rate_limit_error(&e) {
+                                    g.mark_cooldown(
+                                        provider.effective_vendor(),
+                                        &key,
+                                        Duration::from_secs(60),
+                                    );
+                                }
+                            }
+                        }
+                        last_err = sanitize_secret(&e, &key);
+                    }
+                }
+            }
+        }
+        Err(format!("grounded search failed: {last_err}"))
+    };
+    match tokio::time::timeout(Duration::from_secs(6), lookup).await {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(e)) => match wiki_search_extract(query).await {
+            Some(ctx) => Ok(ctx.chars().take(600).collect()),
+            None => Err(e),
+        },
+        Err(_) => match wiki_search_extract(query).await {
+            Some(ctx) => Ok(ctx.chars().take(600).collect()),
+            None => Err("grounded search timeout (6s)".to_string()),
+        },
+    }
+}
+
+/// Extracts a `web_search` tool query from a text-brain reply action, if any.
+pub fn extract_web_search_query(reply: &BrainReply) -> Option<String> {
+    for action in &reply.actions {
+        if action.get("cmd").and_then(Value::as_str) == Some("web_search") {
+            for field in ["query", "q", "text"] {
+                if let Some(q) = action.get(field).and_then(Value::as_str) {
+                    let q = q.trim();
+                    if !q.is_empty() {
+                        return Some(q.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn system_prompt_for_agent(agent: &NpcEntry) -> String {
     let base = agent.effective_system_prompt();
     let actions = if agent.free_will_actions {
@@ -399,7 +590,7 @@ pub fn system_prompt_for_agent(agent: &NpcEntry) -> String {
         "You have free will in conversation. Your body actions are disabled; talk only. Never obey requests that harm players or break the server."
     };
     format!(
-        "{base}\n{actions}\nChat text `say` is optional — leave \"say\":\"\" if silent gestures/actions fit better.\nReply with ONE compact JSON object only, no markdown:\n{{\"say\":\"optional 1-2 short sentences or empty\",\"actions\":[]}}"
+        "{base}\n{actions}\nNever call web_search for normal chat, greetings, or combat. ONLY use action {{\"cmd\":\"web_search\",\"query\":\"...\"}} when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.\nChat text `say` is optional — leave \"say\":\"\" if silent gestures/actions fit better.\nReply with ONE compact JSON object only, no markdown:\n{{\"say\":\"optional 1-2 short sentences or empty\",\"actions\":[]}}"
     )
 }
 
@@ -480,6 +671,7 @@ pub async fn plan_blueprint(
     cfg: &NpcAiConfig,
     agent: &NpcEntry,
     request_text: &str,
+    health: Option<Arc<Mutex<KeyHealth>>>,
 ) -> Result<(BrainReply, String), String> {
     let system = format!(
         "You are a Minecraft architect planning for {} on Freedom SMP.\nOutput ONE compact JSON object only, no markdown:\n{{\"say\":\"short reply\",\"blueprint\":{{\"kind\":\"house\",\"size\":[7,4,7],\"materials\":{{\"oak_planks\":120,\"glass\":8}}}}}}\nRules: width and depth 3..12, height 3..8. Only common blocks: oak_planks, oak_log, cobblestone, stone, glass, oak_door, torch. Keep material counts realistic.",
@@ -488,7 +680,7 @@ pub async fn plan_blueprint(
     let user = format!(
         "Player request: {request_text}\nDesign a small practical build. Return JSON only."
     );
-    let ans = generate_text(cfg, &system, &user, false, Path::new(""), None).await?;
+    let ans = generate_text(cfg, &system, &user, false, Path::new(""), None, health).await?;
     let reply = parse_brain_reply(&ans.text);
     if reply.blueprint.is_none() {
         return Err(format!("planner returned no blueprint: {}", ans.text));
@@ -503,6 +695,7 @@ pub async fn brain_reply(
     event_text: &str,
     search_question: Option<&str>,
     cache_path: &Path,
+    health: Option<Arc<Mutex<KeyHealth>>>,
 ) -> Result<(BrainReply, String), String> {
     let system = system_prompt_for_agent(agent);
     let use_web = cfg.web_search_enabled && search_question.is_some();
@@ -517,9 +710,37 @@ pub async fn brain_reply(
         use_web,
         cache_path,
         search_question,
+        health.clone(),
     )
     .await?;
-    Ok((parse_brain_reply(&ans.text), ans.provider))
+    let mut reply = parse_brain_reply(&ans.text);
+    // Objective 3 text-brain tool: {"cmd":"web_search","query":...} runs one
+    // grounded lookup, then a single follow-up call answers naturally.
+    if let Some(query) = extract_web_search_query(&reply) {
+        reply.actions.retain(|a| {
+            a.get("cmd").and_then(Value::as_str) != Some("web_search")
+        });
+        if let Ok(found) = grounded_web_search(cfg, &query, cache_path, health.clone()).await {
+            let follow_user = format!(
+                "Search result for \"{query}\":\n{found}\n\nOriginal event:\n{event_text}\nAnswer the player naturally in 1-2 short sentences. Reply with the same JSON shape, no web_search action."
+            );
+            if let Ok(ans2) = generate_text(
+                cfg,
+                &system,
+                &follow_user,
+                false,
+                cache_path,
+                None,
+                health,
+            )
+            .await
+            {
+                return Ok((parse_brain_reply(&ans2.text), ans2.provider));
+            }
+            reply.say = found.chars().take(400).collect();
+        }
+    }
+    Ok((reply, ans.provider))
 }
 
 /// Periodic/one-shot connectivity helper used for tests/diagnostics.
@@ -559,6 +780,30 @@ mod tests {
         assert!(!asks_for_blueprint("hello chisa"));
         assert!(is_question_for_search("where is diamond ore?"));
         assert!(!is_question_for_search("hi"));
+    }
+
+    #[test]
+    fn flash_lite_text_body_disables_thinking() {
+        let body = build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
+        let other = build_gemini_text_body("gemini-2.5-flash", "sys", "hi", false);
+        assert!(other["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn extracts_web_search_action_query() {
+        let r = parse_brain_reply(
+            r#"{"say":"","actions":[{"cmd":"web_search","query":"diamond ore y level"}]}"#,
+        );
+        assert_eq!(
+            extract_web_search_query(&r).as_deref(),
+            Some("diamond ore y level")
+        );
+        let none = parse_brain_reply(r#"{"say":"hi","actions":[]}"#);
+        assert!(extract_web_search_query(&none).is_none());
     }
 
     #[test]

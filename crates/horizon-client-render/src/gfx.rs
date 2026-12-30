@@ -138,6 +138,26 @@ fn low_ram_budget() -> bool {
     *CACHED.get_or_init(|| std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1"))
 }
 
+/// Cached `FREEDOM_OOM_EMERGENCY` (<=3.5 GB RAM or crash-fallback Safe Mode,
+/// exported by `HorizonActivity`): the ONLY case allowed a single frame in flight.
+fn oom_emergency() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("FREEDOM_OOM_EMERGENCY").as_deref() == Ok("1"))
+}
+
+/// Fix C (v3.0.11): 1 in-flight frame synchronously stalls CPU meshing on the
+/// GPU every frame. Budget Vulkan (Tier 2 / Mali-G57 / Unisoc) keeps 2 so CPU
+/// work overlaps raster; reserve 1 for OOM emergency / Safe Mode only.
+fn max_in_flight_frames(oom_emergency: bool, present_mode: wgpu::PresentMode) -> usize {
+    if oom_emergency {
+        1
+    } else if present_mode != wgpu::PresentMode::Fifo {
+        3
+    } else {
+        2
+    }
+}
+
 /// Cached `FREEDOM_SOC_UNISOC` env flag set by Android Java hardware probe.
 fn freedom_soc_unisoc() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6019,7 +6039,24 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 ));
         let taa = taa && !budget_mobile && self.world_post.supports_taa();
         let antialias = antialias && !taa && !budget_mobile;
-        self.world_post.scale = scale.clamp(0.25, 2.0);
+        // Fix C zero-FBO: with shaders OFF on budget mobile at native scale the
+        // world renders straight to the swapchain — drop any stale offscreen
+        // FBO instead of keeping a full-screen target alive. (Scaled presets
+        // below 0.99 keep FBO scaling: this codebase never calls
+        // SurfaceHolder.setFixedSize, as the surface/input pipeline derives
+        // buffer size from the native window.)
+        let shader_active = self.pack_post.as_ref().is_some_and(|p| p.1.is_some())
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|n| n.post.is_some() || n.material.is_some());
+        let clamped_scale = scale.clamp(0.25, 2.0);
+        if budget_mobile && !shader_active && clamped_scale >= 0.99 {
+            self.world_post.release_targets();
+            self.world_post.scale = 1.0;
+        } else {
+            self.world_post.scale = clamped_scale;
+        }
         self.world_post.antialias = antialias;
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
@@ -6699,24 +6736,12 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         }
         #[cfg(target_os = "android")]
         {
-            // Only serialize to 1 in-flight frame on actual low-RAM / PowerVR / Safe Mode devices.
-            // Normal & flagship phones (6 GB+) keep 2 (Fifo) or 3 (Mailbox/Immediate) frames in flight
-            // even with shaders ON, relying on swapchain backpressure instead of CPU-GPU stalls.
-            let max_in_flight = if low_ram_budget()
-                || crate::android_runtime::compatibility()
-                || is_budget_mobile_stall_gpu(
-                    &self.info.name,
-                    self.info.vendor,
-                    &self.info.driver,
-                    freedom_soc_unisoc(),
-                )
-            {
-                1
-            } else if self.config.present_mode != wgpu::PresentMode::Fifo {
-                3
-            } else {
-                2
-            };
+            // Fix C (v3.0.11): 1 in-flight frame ONLY for OOM emergency /
+            // crash-fallback Safe Mode (FREEDOM_OOM_EMERGENCY). Tier 2 Vulkan
+            // Compatibility (Mali-G57/Unisoc) and other budget phones keep 2
+            // (Fifo) or 3 (Mailbox/Immediate) so CPU meshing overlaps the GPU.
+            let max_in_flight =
+                max_in_flight_frames(oom_emergency(), self.config.present_mode);
             if self.in_flight.len() > max_in_flight {
                 let _ = self.device.poll(wgpu::PollType::Poll);
             }
@@ -10658,6 +10683,18 @@ mod tests {
             "Qualcomm driver"
         ));
         assert!(!is_powervr_adapter("Mali-G57 MC2", 0x13b5, "ARM"));
+    }
+    #[test]
+    fn max_in_flight_only_serializes_on_oom_emergency() {
+        use super::max_in_flight_frames;
+        // Fix C: budget Vulkan (Mali-G57/Unisoc, Fifo) keeps 2 in flight.
+        assert_eq!(max_in_flight_frames(false, wgpu::PresentMode::Fifo), 2);
+        assert_eq!(
+            max_in_flight_frames(false, wgpu::PresentMode::Mailbox),
+            3
+        );
+        assert_eq!(max_in_flight_frames(true, wgpu::PresentMode::Fifo), 1);
+        assert_eq!(max_in_flight_frames(true, wgpu::PresentMode::Mailbox), 1);
     }
     #[test]
     fn android_multi_draw_capability_policy() {

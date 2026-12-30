@@ -16,8 +16,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.10";
-pub const LAUNCHER_VERSION_CODE: u32 = 63;
+pub const LAUNCHER_VERSION: &str = "3.0.11";
+pub const LAUNCHER_VERSION_CODE: u32 = 64;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -58,7 +58,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 14] = [
+pub const PC_CHANGELOG: [&str; 15] = [
+    "v3.0.11 — Chisa AI: fastest-key auto-pick by live latency, 2.5-min idle auto-off with instant wake, on-demand web_search tool, live chat subtitles for Bedrock/other launchers, FINALLY no 1008 key-ban bug, no double-respawn flicker, real tool give/pickup/equip with in-hand 3D items, and Unisoc/Mali-G57 + PowerVR FPS fixes (Vulkan Compat routing, 2 frames in flight, zero-FBO).",
     "v3.0.10 — Zero-fail voice auto-connect (3x UDP retry, /voice fallback, receive-only mode), Unisoc/Mali-G57 multi-draw & stall fix, Android 8.0+ / 16 KB page-size support, and fresh CI libpumpkin_voice.so.",
     "v3.0.9 — Zero-lag voice (160ms pre-buffer, 20ms pacing, 80ms jitter + PLC, echo-proof barge-in), dynamic ON_POS 3D audio, expressive rigged/static gestures, and instant API key failover.",
     "v3.0.0 — Auto-LOD 3D .glb Avatars (Low/Med/High) + automatic 2D fallback skin + /3dskin sync & 3D Models Quality selector.",

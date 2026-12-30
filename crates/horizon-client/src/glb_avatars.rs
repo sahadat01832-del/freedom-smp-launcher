@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
-use glam::DVec3;
+use glam::{DVec3, Mat4};
 use horizon_client_render::glb_models::{
     self, AvatarDraw, Gesture, TIER_MAX_AVATARS, TIER_MAX_DISTANCE,
 };
@@ -338,6 +338,37 @@ fn push_common(
     });
     FRAME_AVATARS.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+/// Objective 4: when the rigged `.glb` exposed this hand bone last frame,
+/// move the held item to the real hand position. Vanilla rotation/scale
+/// (swing arc, display transform) is kept; only the translation follows the
+/// 3D hand. Unrigged models and first frames keep the vanilla side anchor.
+pub fn glb_hand_item_transform(
+    mob: &Mob,
+    alpha: f64,
+    camera: DVec3,
+    left: bool,
+    vanilla: Mat4,
+) -> Mat4 {
+    let Some(offset) = glb_models::global().hand_offset(mob.id, left) else {
+        return vanilla;
+    };
+    let at = DVec3::new(
+        mob.previous.x + (mob.position.x - mob.previous.x) * alpha,
+        mob.previous.y + (mob.position.y - mob.previous.y) * alpha,
+        mob.previous.z + (mob.position.z - mob.previous.z) * alpha,
+    );
+    let hand_rel = (at - camera)
+        + DVec3::new(
+            f64::from(offset[0]),
+            f64::from(offset[1]),
+            f64::from(offset[2]),
+        );
+    // Keep vanilla rotation/scale (swing arc + display), swap translation.
+    let mut cols = vanilla.to_cols_array_2d();
+    cols[3] = [0.0, 0.0, 0.0, 1.0];
+    Mat4::from_translation(hand_rel.as_vec3()) * Mat4::from_cols_array_2d(&cols)
 }
 
 /// Submits a remote player / mannequin / NPC as a 3D `.glb` avatar when ready.

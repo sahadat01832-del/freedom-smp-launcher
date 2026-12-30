@@ -84,6 +84,25 @@ struct GpuModel {
     last_frame: u64,
 }
 
+/// Objective 4: world-axis offset of a hand bone from the entity origin.
+/// Skin matrices are `global_pose * inverse_bind`, so the bone's world
+/// position is `(joint * inverse_bind)` applied to the bind origin, then the
+/// avatar world matrix. Returns `None` for unrigged models / missing bones
+/// (callers keep the vanilla side-anchor item transform as the fallback).
+fn hand_offset(
+    joints: &[Mat4],
+    inverse_bind: &[Mat4],
+    bone: Option<usize>,
+    world: Mat4,
+) -> Option<[f32; 3]> {
+    let idx = bone?;
+    let joint = joints.get(idx).copied()?;
+    let bind = inverse_bind.get(idx).copied().unwrap_or(Mat4::IDENTITY);
+    let hand_world = world.transform_point3((joint * bind).transform_point3(Vec3::ZERO));
+    let origin = world.transform_point3(Vec3::ZERO);
+    Some((hand_world - origin).to_array())
+}
+
 fn make_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -417,12 +436,14 @@ impl GlbRenderer {
         }
         // Zero-avatar fast path: skip uniform upload + mutex/vec clone when no GLB is queued.
         if store.avatar_count() == 0 {
+            store.store_hand_offsets(HashMap::new());
             if !self.models.is_empty() && self.frame % 60 == 0 {
                 self.evict_stale();
             }
             return;
         }
         let Some(tier) = store.effective_tier() else {
+            store.store_hand_offsets(HashMap::new());
             if !self.models.is_empty() && self.frame % 60 == 0 {
                 self.evict_stale();
             }
@@ -436,6 +457,8 @@ impl GlbRenderer {
         };
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
         let draws = store.current_avatars();
+        let mut frame_hand_offsets: HashMap<u32, (Option<[f32; 3]>, Option<[f32; 3]>)> =
+            HashMap::new();
         for (i, draw) in draws.iter().enumerate() {
             if i >= MAX_SLOTS {
                 break;
@@ -525,11 +548,29 @@ impl GlbRenderer {
                 * Mat4::from_scale(Vec3::splat(scale));
             uniform.model = world.to_cols_array_2d();
             queue.write_buffer(&self.slots[i].buffer, 0, bytemuck::bytes_of(&uniform));
+            if model.has_skin && !joints.is_empty() {
+                let right = hand_offset(
+                    &joints,
+                    &model.inverse_bind,
+                    model.bone_map.hand_r,
+                    world,
+                );
+                let left = hand_offset(
+                    &joints,
+                    &model.inverse_bind,
+                    model.bone_map.hand_l,
+                    world,
+                );
+                if right.is_some() || left.is_some() {
+                    frame_hand_offsets.insert(draw.entity_key, (right, left));
+                }
+            }
             if let Some(gpu) = self.models.get_mut(&key) {
                 gpu.last_frame = self.frame;
             }
             self.draws.push((i, key));
         }
+        store.store_hand_offsets(frame_hand_offsets);
         if !self.models.is_empty() && self.frame % 60 == 0 {
             self.evict_stale();
         }
@@ -591,7 +632,32 @@ impl GlbRenderer {
 
 #[cfg(test)]
 mod tests {
+    use glam::{Mat4, Vec3};
     use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use super::hand_offset;
+
+    #[test]
+    fn hand_offset_from_joint_and_inverse_bind() {
+        // Joint global pose at (1,2,3) in model space, identity bind & world
+        // offset by entity translation: offset from origin stays (1,2,3).
+        let joints = [Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0))];
+        let binds = [Mat4::IDENTITY];
+        let world = Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(
+            hand_offset(&joints, &binds, Some(0), world),
+            Some([1.0, 2.0, 3.0])
+        );
+        // Missing bone / unrigged model -> vanilla fallback upstream.
+        assert_eq!(hand_offset(&joints, &binds, None, world), None);
+        assert_eq!(hand_offset(&joints, &binds, Some(7), world), None);
+        // Non-identity inverse bind shifts the bone origin accordingly.
+        let binds2 = [Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0))];
+        assert_eq!(
+            hand_offset(&joints, &binds2, Some(0), world),
+            Some([0.0, 2.0, 3.0])
+        );
+    }
 
     /// Guarantees the GLB skin shader compiles to all launch backends:
     /// SPIR-V (Vulkan), HLSL (DX12), GLSL ES 300 (Android GLES3 / PowerVR / Mali).

@@ -325,7 +325,11 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 graphicsApi = "gles";
             } else if ("vulkan".equals(launcherRenderer) || "vulkan-compatibility".equals(launcherRenderer)) {
                 graphicsApi = isSafeMode ? "gles" : "vulkan";
-            } else if (isSafeMode || isUnisoc || freedomTier >= org.freedomsmp.client.FreedomGraphicsProbe.TIER_3_GLES_STANDARD) {
+            } else if (isSafeMode || freedomTier >= org.freedomsmp.client.FreedomGraphicsProbe.TIER_3_GLES_STANDARD) {
+                // Fix C (v3.0.11): Unisoc alone no longer forces GLES — Tier 2
+                // Unisoc/Mali-G57 uses Vulkan Compatibility ("auto" picks
+                // Vulkan first). FREEDOM_SOC_UNISOC above still disables
+                // multi-draw on the Rust side.
                 graphicsApi = "gles";
             }
             launchGraphicsApi = graphicsApi;
@@ -387,6 +391,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_PERF_BOOST", (initPbOn ? "1:" : "0:") + initPbFlags, true);
 
             int targetFps = org.freedomsmp.client.FreedomFloatingMenu.getTargetFpsPref(this);
+            // Fix C (v3.0.11): synchronous 1-frame-in-flight is an OOM/crash
+            // emergency only (<=3.5GB or Safe Mode) — budget Vulkan keeps 2.
+            boolean oomEmergency = isSafeMode || (totalRamMb > 0 && totalRamMb <= 3500L);
+            android.system.Os.setenv("FREEDOM_OOM_EMERGENCY", oomEmergency ? "1" : "0", true);
             if (isLowRam4Gb || isSafeMode) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
                 // Keep <=4.2GB/PowerVR phones within safe RSS thresholds (~500 MB)
