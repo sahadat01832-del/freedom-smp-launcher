@@ -1317,19 +1317,6 @@ async fn process_event(
             if message.is_empty() || player.eq_ignore_ascii_case(&agent.name) {
                 return (String::new(), false);
             }
-            let px = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.x));
-            let py = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.y));
-            let pz = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.z));
-            let dx = px - f64::from(rt.current_pos.x);
-            let dy = py - f64::from(rt.current_pos.y);
-            let dz = pz - f64::from(rt.current_pos.z);
-            let radius = f64::from(agent.effective_radius());
-            if dx * dx + dy * dy + dz * dz > radius * radius * 4.0 {
-                return (
-                    format!("[{npc_id}] event ON_CHAT from {player} ignored (out of range)"),
-                    false,
-                );
-            }
             let lc = message.to_ascii_lowercase();
             let addressed = lc.contains(&agent.name.to_ascii_lowercase())
                 || lc.contains(&agent.id.to_ascii_lowercase())
@@ -1340,15 +1327,29 @@ async fn process_event(
             if !addressed {
                 return (String::new(), false);
             }
+            let px = ev.get("x").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.x));
+            let py = ev.get("y").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.y));
+            let pz = ev.get("z").and_then(Value::as_f64).unwrap_or(f64::from(rt.current_pos.z));
+            let dx = px - f64::from(rt.current_pos.x);
+            let dy = py - f64::from(rt.current_pos.y);
+            let dz = pz - f64::from(rt.current_pos.z);
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let radius = f64::from(agent.effective_radius());
             let live_ready = rt.session_ready && rt.cmd_tx.is_some();
             rt.last_activity = Instant::now();
             rt.note_speaker(player, Instant::now(), true);
             let wants_build = crate::npc_text::asks_for_blueprint(message);
             let searchable = cfg.web_search_enabled
                 && crate::npc_text::is_question_for_search(message);
-            let desc = format!(
-                "Nearby player {player} said in chat: \"{message}\". Reply in your own words and choose any actions you freely want."
-            );
+            let desc = if dist > radius * 2.0 {
+                format!(
+                    "Player {player} called you in chat from {dist:.0} blocks away at ({px:.0}, {py:.0}, {pz:.0}): \"{message}\". Reply in your own words (and if they want you nearby, you can follow or move_to them)."
+                )
+            } else {
+                format!(
+                    "Nearby player {player} said in chat: \"{message}\". Reply in your own words and choose any actions you freely want."
+                )
+            };
             if wants_build && !cfg.text_providers().is_empty() {
                 let tx = reaction_tx.clone();
                 let cfg_c = cfg.clone();
@@ -1369,7 +1370,46 @@ async fn process_event(
                 if let Some(tx_cmd) = &rt.cmd_tx {
                     let _ = tx_cmd.try_send(SessionCmd::TextTurn(desc));
                     return (
-                        format!("[{npc_id}] event ON_CHAT from {player} -> live turn sent"),
+                        format!("[{npc_id}] event ON_CHAT from {player} (dist={dist:.1}m) -> live turn sent"),
+                        false,
+                    );
+                }
+            }
+            // Wake Gemini Live Audio when directly addressed in chat so she speaks & acts immediately!
+            let slots = live_slots(cfg);
+            if !slots.is_empty() {
+                rt.pending_live_turn = Some(desc.clone());
+                if rt.cmd_tx.is_none() {
+                    let now = Instant::now();
+                    let picked = {
+                        let mut g = health.lock().unwrap_or_else(|p| p.into_inner());
+                        g.prune(now);
+                        pick_healthy_live_slot(&slots, rt.live_slot, &g, now)
+                    };
+                    if let Some((slot, provider, key)) = picked {
+                        rt.live_slot = slot;
+                        rt.active_key = Some((provider.effective_vendor().to_string(), key.clone()));
+                        rt.active_provider = Some(provider.label());
+                        rt.session_ready = false;
+                        rt.connect_started = Some(now);
+                        let tx = spawn_gemini_session(
+                            rt.cfg.id.clone(),
+                            provider,
+                            rt.cfg.clone(),
+                            key,
+                            cfg.web_search_enabled,
+                            Arc::clone(&rt.playback),
+                            event_tx.clone(),
+                        );
+                        rt.cmd_tx = Some(tx);
+                        return (
+                            format!("[{npc_id}] event ON_CHAT from {player} (dist={dist:.1}m) -> waking Gemini Live voice (slot#{slot})"),
+                            false,
+                        );
+                    }
+                } else {
+                    return (
+                        format!("[{npc_id}] event ON_CHAT from {player} -> queued for connecting Live session"),
                         false,
                     );
                 }
