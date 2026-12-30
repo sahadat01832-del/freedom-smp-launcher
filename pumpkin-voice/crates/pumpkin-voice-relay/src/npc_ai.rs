@@ -431,6 +431,8 @@ struct NpcRuntime {
     last_turn_end_at: Option<Instant>,
     /// Throttles non-essential `ON_HAND_CONTACT` turns so melee swings don't block voice replies.
     last_contact_turn: Option<Instant>,
+    /// Prevents rapid back-to-back melee hits from piling up `ON_HURT` Live turns (first hit stays instant).
+    last_hurt_dispatch: Option<Instant>,
 }
 
 impl NpcRuntime {
@@ -463,6 +465,7 @@ impl NpcRuntime {
             had_live_voice_tx: false,
             last_turn_end_at: None,
             last_contact_turn: None,
+            last_hurt_dispatch: None,
         }
     }
 
@@ -814,6 +817,12 @@ async fn push_reply_payloads(
                 | "place_block"
                 | "craft_item"
                 | "eat_or_use"
+                | "scan_nearby"
+                | "chop_tree"
+                | "mine_nearest"
+                | "farm"
+                | "cook_item"
+                | "smelt_item"
                 | "respawn"
         );
         if !allowed {
@@ -886,6 +895,18 @@ fn normalize_live_action(
                 obj.insert("z".into(), json!(agent.position.z));
             }
         }
+        "smelt_item" | "cook" | "smelt" => {
+            cmd = "cook_item".to_string();
+        }
+        "chop" | "cut_tree" | "get_wood" => {
+            cmd = "chop_tree".to_string();
+        }
+        "harvest" => {
+            cmd = "farm".to_string();
+        }
+        "look_around" | "scan" => {
+            cmd = "scan_nearby".to_string();
+        }
         "move_to" => {
             let valid_xyz = payload.get("x").and_then(Value::as_f64).is_some_and(f64::is_finite)
                 && payload.get("y").and_then(Value::as_f64).is_some_and(f64::is_finite)
@@ -909,23 +930,41 @@ fn normalize_live_action(
     (cmd, payload)
 }
 
+async fn query_pumpkin_hook(addr: Option<SocketAddr>, payload: &Value) -> String {
+    let Some(dst) = addr else {
+        return "hook unavailable".to_string();
+    };
+    let Ok(sock) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+        return "udp bind failed".to_string();
+    };
+    let Ok(bytes) = serde_json::to_vec(payload) else {
+        return "encode failed".to_string();
+    };
+    if sock.send_to(&bytes, dst).await.is_err() {
+        return "send failed".to_string();
+    }
+    let mut buf = [0u8; 4096];
+    match tokio::time::timeout(Duration::from_millis(450), sock.recv_from(&mut buf)).await {
+        Ok(Ok((n, _))) => String::from_utf8_lossy(&buf[..n]).to_string(),
+        _ => "no response from server".to_string(),
+    }
+}
+
 async fn execute_live_action(
     hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     agent: &NpcEntry,
     args: &Value,
     last_speaker: Option<&str>,
-) {
-    let Some(raw_cmd) = args.get("cmd").and_then(Value::as_str) else {
-        return;
-    };
+) -> Option<String> {
+    let raw_cmd = args.get("cmd").and_then(Value::as_str)?;
     let check_cmd = raw_cmd.trim().to_ascii_lowercase();
     if !agent.free_will_actions
-        && !matches!(check_cmd.as_str(), "look_at" | "status" | "stop")
+        && !matches!(check_cmd.as_str(), "look_at" | "status" | "stop" | "scan_nearby")
     {
-        return;
+        return Some("disabled".to_string());
     }
-    let (cmd, payload) = normalize_live_action(raw_cmd, args, agent, last_speaker);
+    let (cmd, mut payload) = normalize_live_action(raw_cmd, args, agent, last_speaker);
     let target_p = payload.get("player").and_then(Value::as_str).unwrap_or("");
     let gesture = payload.get("gesture").and_then(Value::as_str).unwrap_or("");
     if cmd == "move_to" {
@@ -943,7 +982,17 @@ async fn execute_live_action(
             gesture
         );
     }
+    if matches!(
+        cmd.as_str(),
+        "scan_nearby" | "status" | "chop_tree" | "mine_nearest" | "farm" | "cook_item" | "craft_item"
+    ) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ack".into(), json!(true));
+        }
+        return Some(query_pumpkin_hook(hook_addr, &payload).await);
+    }
     send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
+    None
 }
 
 fn find_agent_by_event<'a>(
@@ -1602,8 +1651,19 @@ async fn run_npc_manager(
                     };
                     rt.pending_hurt = None;
                     // Never drop an active spoken reply mid-sentence on a melee hit
-                    // while already talking; still respond immediately when quiet.
+                    // while already talking; and prevent rapid melee spam from piling
+                    // up Gemini Live turns (first hit stays instant, burst gap >= 1.8s).
                     if rt.session_ready && rt.cmd_tx.is_some() && !rt.is_speaking() {
+                        let too_soon = rt
+                            .last_hurt_dispatch
+                            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1800));
+                        if too_soon {
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] ON_HURT x{hits} suppressed (combat burst < 1.8s)"
+                            );
+                            continue;
+                        }
+                        rt.last_hurt_dispatch = Some(now);
                         if let Some(tx) = &rt.cmd_tx {
                             let _ = tx.try_send(SessionCmd::TextTurn(desc));
                         }
@@ -1895,7 +1955,7 @@ async fn run_npc_manager(
                         } else {
                             let hook_addr =
                                 parse_hook_addr(&watcher.current().pumpkin_hook_addr);
-                            if name == "npc_action" {
+                            let result_str = if name == "npc_action" {
                                 execute_live_action(
                                     hook_sock,
                                     hook_addr,
@@ -1903,15 +1963,18 @@ async fn run_npc_manager(
                                     &args,
                                     rt.last_speaker_name(),
                                 )
-                                .await;
-                            }
+                                .await
+                                .unwrap_or_else(|| "ok".to_string())
+                            } else {
+                                "ok".to_string()
+                            };
                             if let Some(tx) = &rt.cmd_tx {
                                 let resp = json!({
                                     "toolResponse": {
                                         "functionResponses": [{
                                             "id": call_id,
                                             "name": name,
-                                            "response": {"result": "ok"}
+                                            "response": {"result": result_str}
                                         }]
                                     }
                                 });

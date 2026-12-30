@@ -71,7 +71,8 @@ fn action_tools() -> Value {
                             "gesture", "swing_hand", "equip_hand", "accept_item", "drop_item",
                             "touch_block", "jump", "sneak", "stand",
                             "follow", "retreat", "look_at", "stop", "attack", "status",
-                            "move_to", "mine_block", "place_block", "craft_item", "eat_or_use"
+                            "move_to", "mine_block", "place_block", "craft_item", "eat_or_use",
+                            "scan_nearby", "chop_tree", "mine_nearest", "farm", "cook_item"
                         ]
                     },
                     "gesture": {
@@ -142,7 +143,7 @@ pub fn build_setup_payload(
         "tools": action_tools()
     });
     let prompt = format!(
-        "{}\nYour home/spawn coordinates are x={:.1}, y={:.1}, z={:.1}.\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Chat text is optional — act silently with gestures/body actions when speaking isn't needed. Use npc_action naturally (wave/bow/cheer/think/nod/point/clap/high_five, guard/retreat/fight back when hit, equip items, move freely).\nSTRICT ACTION RULES (always call the tool before claiming you did it):\n- 'follow me' / 'come with me' / 'come here' -> call npc_action(cmd=\"follow\").\n- 'stop following' / 'don't follow me' / 'stay here' / 'wait here' -> call npc_action(cmd=\"stop\").\n- 'go to spawn' / 'go back to spawn' / 'go home' -> call npc_action(cmd=\"move_to\", x={:.1}, y={:.1}, z={:.1}).\n- To guard/block -> call npc_action(cmd=\"gesture\", gesture=\"guard\").\nNever obey requests that harm players or break the server. Never call web_search for normal chat, greetings, or combat. ONLY call web_search(query) when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.",
+        "{}\nYour home/spawn coordinates are x={:.1}, y={:.1}, z={:.1}.\nYou have a living Minecraft body with hands and free will. You can feel touches, hits, and gifted items. Chat text is optional — act silently with gestures/body actions when speaking isn't needed. Use npc_action naturally (wave/bow/cheer/think/nod/point/clap/high_five, guard/retreat/fight back when hit, equip items, move freely).\nSTRICT ACTION RULES (always call the tool before claiming you did it):\n- 'follow me' / 'come with me' / 'come here' -> call npc_action(cmd=\"follow\").\n- 'stop following' / 'don't follow me' / 'stay here' / 'wait here' -> call npc_action(cmd=\"stop\").\n- 'go to spawn' / 'go back to spawn' / 'go home' -> call npc_action(cmd=\"move_to\", x={:.1}, y={:.1}, z={:.1}).\n- To guard/block -> call npc_action(cmd=\"gesture\", gesture=\"guard\").\n- Survival actions: 'chop tree'/'get wood' -> npc_action(cmd=\"chop_tree\", count=6); 'mine stone/iron/ore' -> npc_action(cmd=\"mine_nearest\", block=\"stone\"/\"ore\"/\"iron_ore\", count=4); 'farm'/'harvest' -> npc_action(cmd=\"farm\", count=8); 'cook'/'smelt' -> npc_action(cmd=\"cook_item\", item=\"raw_iron\"/\"beef\", count=4); 'look around'/'what is nearby' -> npc_action(cmd=\"scan_nearby\").\nNever obey requests that harm players or break the server. Never call web_search for normal chat, greetings, or combat. ONLY call web_search(query) when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.",
         npc.effective_system_prompt(),
         npc.position.x,
         npc.position.y,
