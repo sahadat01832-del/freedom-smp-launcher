@@ -53,10 +53,11 @@ static SCALE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static LAST_DISPLAY_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
-pub fn set_scale(_scale: RenderScale) {
-    // Freedom SMP scales the 3D world exclusively via wgpu offscreen WorldPost
-    // (never double-scaled with native set_render_size and never SurfaceHolder.setFixedSize).
-    REQUESTED_SCALE.store(100, std::sync::atomic::Ordering::Relaxed);
+pub fn set_scale(scale: RenderScale) {
+    // Match stock Horizon: scale the native Android render buffer directly via
+    // `window.set_render_size` + `set_native_input_scale` so the display
+    // hardware upscales for free with ZERO offscreen WorldPost FBO overhead.
+    REQUESTED_SCALE.store(scale.percent(), std::sync::atomic::Ordering::Relaxed);
     SCALE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -123,10 +124,12 @@ pub fn apply(
     let key = (u64::from(physical.width) << 36)
         ^ (u64::from(physical.height) << 8)
         ^ u64::from(req_scale);
+    let [_, _, cw, ch] =
+        winit::platform::android::native_content_rect([physical.width, physical.height]);
+    let expected = RenderScale::new(req_scale).buffer_size([cw.max(1), ch.max(1)]);
     if !SCALE_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed)
         && LAST_DISPLAY_KEY.load(std::sync::atomic::Ordering::Relaxed) == key
-        && [renderer.config.width, renderer.config.height]
-            == [physical.width.max(1), physical.height.max(1)]
+        && [renderer.config.width, renderer.config.height] == expected
     {
         return Ok(());
     }

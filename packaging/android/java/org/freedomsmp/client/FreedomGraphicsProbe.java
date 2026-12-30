@@ -864,18 +864,23 @@ public final class FreedomGraphicsProbe {
     public static String applySlowFpsFallback(Context ctx, double avgFps, int currentPreset, String currentApi) {
         SharedPreferences sp = prefs(ctx);
         String gpu = sp.getString(KEY_LAST_GPU, "unknown");
+        String vendor = sp.getString(KEY_LAST_VENDOR, "unknown");
+        int vkVer = sp.getInt(KEY_LAST_VULKAN_VER, 0);
         String soc = getSocSummary();
         String nextAction;
-        if ("vulkan".equals(currentApi) && !"gles".equals(getBackendOverride(ctx))) {
-            setBackendOverride(ctx, "gles");
-            nextAction = "Switched next launch to OpenGL ES Safe";
-        } else if (currentPreset > PRESET_VERY_LOW) {
+        // Never trap modern Vulkan 1.1+ GPUs (Adreno 6xx/7xx, Mali-G52/G57/G6xx)
+        // on slower OpenGL ES on a transient FPS dip; step down preset first.
+        boolean legacyVulkan = vkVer < VULKAN_1_1 || isPowerVrGpu(gpu, vendor);
+        if (currentPreset > PRESET_VERY_LOW) {
             int safer = currentPreset > PRESET_LOW ? PRESET_LOW : PRESET_VERY_LOW;
             savePreset(ctx, safer);
             syncPresetPrefs(ctx, safer);
             nextAction = safer == PRESET_VERY_LOW
                     ? "Lowered next launch to Very Low preset"
                     : "Lowered next launch to Low preset";
+        } else if (legacyVulkan && "vulkan".equals(currentApi) && !"gles".equals(getBackendOverride(ctx))) {
+            setBackendOverride(ctx, "gles");
+            nextAction = "Switched next launch to OpenGL ES Safe";
         } else {
             sp.edit().putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true).apply();
             nextAction = "Enabled Safe Ultra-Low mode for next launch";

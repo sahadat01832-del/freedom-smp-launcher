@@ -256,7 +256,14 @@ impl ModelStore {
     /// * `high`: >= 12 GB RAM or PC x64
     pub fn set_device_profile(&self, total_ram_mb: u64, gpu_name: &str) {
         let gpu = gpu_name.to_ascii_lowercase();
-        let weak_gpu = gpu.contains("powervr") || gpu.contains("mali-g52") || gpu.contains("mali-g51");
+        let weak_gpu = gpu.contains("powervr")
+            || gpu.contains("mali-g52")
+            || gpu.contains("mali-g51")
+            || gpu.contains("mali-g57")
+            || gpu.contains("mali-g31")
+            || gpu.contains("mali-t")
+            || gpu.contains("adreno 61")
+            || gpu.contains("adreno (tm) 61");
         let tier = if weak_gpu || (total_ram_mb > 0 && total_ram_mb <= 4096) {
             TIER_LOW
         } else if cfg!(any(target_os = "android", target_os = "ios")) {

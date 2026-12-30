@@ -133,26 +133,26 @@ def prune_bones(max_bones):
                 obj.vertex_groups.remove(vg_old)
 
 
-def normalize_height(target_height=1.80):
-    """Scale + move root so total mesh height is target_height and feet sit at Y = 0."""
+def normalize_height(target_height=1.75):
+    """Scale + move root so total mesh height (Blender Z-up -> glTF Y-up) is target_height and feet sit at Z = 0."""
     meshes = mesh_objects()
     if not meshes:
         return
     bpy.context.view_layer.update()
-    min_y = float("inf")
-    max_y = float("-inf")
+    min_z = float("inf")
+    max_z = float("-inf")
     from mathutils import Vector
     for obj in meshes:
         for corner in obj.bound_box:
             co = obj.matrix_world @ Vector(corner)
-            min_y = min(min_y, co.y)
-            max_y = max(max_y, co.y)
-    if not math.isfinite(min_y) or max_y <= min_y:
+            min_z = min(min_z, co.z)
+            max_z = max(max_z, co.z)
+    if not math.isfinite(min_z) or max_z <= min_z:
         return
-    scale = target_height / (max_y - min_y)
+    scale = target_height / (max_z - min_z)
     for obj in bpy.data.objects:
         if obj.parent is None:
-            obj.location.y -= min_y * scale
+            obj.location.z -= min_z * scale
             obj.scale = tuple(s * scale for s in obj.scale)
     bpy.context.view_layer.update()
 
@@ -212,7 +212,7 @@ def export_tier(tier, tier_cfg, out_dir, model_id):
         filepath=out_path,
         export_format="GLB",
         export_yup=True,
-        export_apply=True,
+        export_apply=False,
         export_animations=True,
         export_skins=True,
         export_morph=False,
