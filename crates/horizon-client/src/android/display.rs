@@ -53,11 +53,12 @@ static SCALE_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static LAST_DISPLAY_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_os = "android")]
-pub fn set_scale(scale: RenderScale) {
-    // Match stock Horizon: scale the native Android render buffer directly via
-    // `window.set_render_size` + `set_native_input_scale` so the display
-    // hardware upscales for free with ZERO offscreen WorldPost FBO overhead.
-    REQUESTED_SCALE.store(scale.percent(), std::sync::atomic::Ordering::Relaxed);
+pub fn set_scale(_scale: RenderScale) {
+    // Keep the native Android window/swapchain at 100% scale: this repo's winit
+    // `set_render_size` only adjusts input scale (never ANativeWindow_setBuffersGeometry),
+    // so non-100% values caused mismatched surface sizes, startup ANRs on Huawei/Realme,
+    // and offset touch coordinates. In-game scaling uses WorldPost when < 99%.
+    REQUESTED_SCALE.store(100, std::sync::atomic::Ordering::Relaxed);
     SCALE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 

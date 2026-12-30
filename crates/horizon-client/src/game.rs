@@ -23191,11 +23191,10 @@ fn freedom_auto_fps_tuner_tick(
     changed_rd
 }
 
-/// Applies resolution scaling (50%..200%):
-/// - On Android (`<= 100%`): uses stock Horizon's native buffer scaling
-///   (`display::set_scale` -> `window.set_render_size` + `set_native_input_scale`)
-///   and keeps `WorldPost` at `1.0` (Zero-FBO, zero double-scaling, hardware upscale).
-/// - On Android (`> 100%`) or Desktop: uses `WorldPost` scaling.
+/// Applies resolution scaling (50%..200%) via `WorldPost` (keeping Android's
+/// native window/swapchain at 100% so winit input coords and Vulkan surface
+/// dimensions always match). At >= 99% with shaders OFF, Android drops the
+/// offscreen FBO completely (Zero-FBO fast path).
 pub(crate) fn freedom_apply_resolution_scale(
     scale_pct: u32,
     fxaa: bool,
@@ -23207,14 +23206,7 @@ pub(crate) fn freedom_apply_resolution_scale(
     let clamped_pct = scale_pct.clamp(50, 200);
     horizon_client::freedom_bridge::set_live_render_scale_pct(clamped_pct);
     #[cfg(target_os = "android")]
-    let raw_scale = if clamped_pct <= 100 {
-        crate::display::set_scale(crate::display::RenderScale::new(clamped_pct));
-        1.0
-    } else {
-        crate::display::set_scale(crate::display::RenderScale::default());
-        (clamped_pct as f32 / 100.0).clamp(1.0, 2.0)
-    };
-    #[cfg(not(target_os = "android"))]
+    crate::display::set_scale(crate::display::RenderScale::default());
     let raw_scale = (clamped_pct as f32 / 100.0).clamp(0.50, 2.0);
     // Phase 4 target budget: TAA keeps two Rgba16Float history textures at the
     // output size (16 B/px). On Android below the High preset it stays off.

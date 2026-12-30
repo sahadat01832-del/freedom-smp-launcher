@@ -258,7 +258,6 @@ impl Launcher {
                 if let Ok(render_scale) = crate::display::RenderScale::parse(&scale.to_string()) {
                     catalog.config.render_scale = render_scale;
                     let _ = catalog.config.save(&home);
-                    crate::display::set_scale(render_scale);
                 }
             }
             horizon_client::freedom_bridge::queue_graphics_preset(preset);
@@ -431,12 +430,9 @@ impl Launcher {
         self.configure_screen();
         horizon_client::ui_theme::set_android_dpi(crate::platform::display_density());
         horizon_client::ui_theme::set_ui_scale_percent(self.catalog.config.ui_scale_percent);
-        crate::display::set_scale(self.catalog.config.render_scale);
+        crate::display::set_scale(crate::display::RenderScale::default());
         horizon_client::android_runtime::configure_gpu(false);
         if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
-            if let Some(size) = crate::display::prepare(window)? {
-                renderer.resize(size[0], size[1]);
-            }
             renderer.recreate_surface()?;
             let size = window.inner_size();
             renderer.resize(size.width, size.height);
@@ -445,7 +441,6 @@ impl Launcher {
         let window = Arc::new(
             events.create_window(Window::default_attributes().with_title("Freedom SMP"))?,
         );
-        crate::display::prepare(&window)?;
         let vanilla_dir = self
             .home
             .join(".local/horizon-client")

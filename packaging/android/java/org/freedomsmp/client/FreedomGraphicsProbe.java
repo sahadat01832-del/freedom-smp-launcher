@@ -329,7 +329,7 @@ public final class FreedomGraphicsProbe {
         if (is32Bit
                 || vulkanVersion < VULKAN_1_1
                 || r.contains("powervr") || v.contains("imagination")
-                || r.contains("mali-t") || r.contains("mali-g31")
+                || r.contains("mali-t") || r.contains("mali-g31") || r.contains("mali-g51")
                 || (adrenoOld && sdkInt <= 30)) {
             return TIER_3_GLES_STANDARD;
         }

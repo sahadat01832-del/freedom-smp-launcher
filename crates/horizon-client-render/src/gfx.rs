@@ -1514,6 +1514,7 @@ pub(crate) fn is_legacy_mobile_adapter(name: &str, vendor: u32, driver: &str) ->
         || n.contains("mali-450")
         || n.contains("mali-t")
         || n.contains("mali-g31")
+        || n.contains("mali-g51")
         || n.contains("unisoc")
         || n.contains("spreadtrum")
         || d.contains("unisoc")
@@ -1555,18 +1556,16 @@ pub(crate) fn is_budget_mobile_stall_gpu(
 }
 
 /// Pure testable core for `android_supports_multi_draw`.
-/// Native Vulkan `INDIRECT_FIRST_INSTANCE` multi-draw is the #1 CPU draw-call
-/// win on mobile GPUs and is safe in default `Vulkan Safe` (`compatibility == true`)
-/// for whitelisted modern Vulkan GPUs (Adreno 6xx+, Mali-G52+/G57+, Immortalis,
-/// Xclipse). It remains disabled on OpenGL ES, Unisoc SoCs, PowerVR, and legacy
-/// Mali/Adreno adapters.
+/// Keeps `INDIRECT_FIRST_INSTANCE` multi-draw OFF in `Vulkan Safe` (`compatibility == true`),
+/// on Unisoc SoCs, on OpenGL ES, and on legacy/stall-prone GPUs (PowerVR, Mali-G31/G51/T,
+/// Adreno 3-5xx) to prevent driver hangs/ANRs on startup.
 #[allow(dead_code)]
 pub(crate) fn android_supports_multi_draw_for(
     info: &wgpu::AdapterInfo,
-    _compatibility: bool,
+    compatibility: bool,
     unisoc_soc: bool,
 ) -> bool {
-    if unisoc_soc {
+    if compatibility || unisoc_soc {
         return false;
     }
     if info.backend != wgpu::Backend::Vulkan {
@@ -11664,16 +11663,19 @@ mod shader_compat_tests {
 
     #[test]
     fn multi_draw_disabled_on_compat_unisoc_and_single_core_mali_g57() {
-        use super::{android_supports_multi_draw_for, is_single_core_mali_g57};
+        use super::{android_supports_multi_draw_for, is_legacy_mobile_adapter, is_single_core_mali_g57};
         let g57_single = mock_adapter("Mali-G57", 0x13B5, "Mali r49p0", wgpu::Backend::Vulkan);
         assert!(is_single_core_mali_g57(&g57_single.name));
-        // Unisoc SoC (e.g. TECNO KL4) stays conservative (multi_draw OFF);
-        // non-Unisoc Mali-G57 (e.g. MediaTek vivo V2507) gets multi_draw ON.
         assert!(!android_supports_multi_draw_for(&g57_single, false, true));
-        assert!(android_supports_multi_draw_for(&g57_single, true, false));
+        assert!(!android_supports_multi_draw_for(&g57_single, true, false));
+
+        // Huawei Kirin 710 Mali-G51 must never use indirect multi-draw.
+        let g51 = mock_adapter("Mali-G51", 0x13B5, "ARM", wgpu::Backend::Vulkan);
+        assert!(is_legacy_mobile_adapter(&g51.name, g51.vendor, &g51.driver));
+        assert!(!android_supports_multi_draw_for(&g51, false, false));
 
         let g78 = mock_adapter("Mali-G78", 0x13B5, "ARM", wgpu::Backend::Vulkan);
-        assert!(android_supports_multi_draw_for(&g78, true, false)); // Vulkan Safe keeps multi_draw
+        assert!(!android_supports_multi_draw_for(&g78, true, false)); // Vulkan Safe keeps multi_draw OFF
         assert!(!android_supports_multi_draw_for(&g78, false, true)); // FREEDOM_SOC_UNISOC=1
         assert!(android_supports_multi_draw_for(&g78, false, false));
     }
@@ -11684,7 +11686,7 @@ mod shader_compat_tests {
         let g57_mc2 = mock_adapter("Mali-G57 MC2", 0x13B5, "ARM", wgpu::Backend::Vulkan);
         assert!(!is_single_core_mali_g57(&g57_mc2.name));
         assert!(android_supports_multi_draw_for(&g57_mc2, false, false));
-        assert!(android_supports_multi_draw_for(&g57_mc2, true, false));
+        assert!(!android_supports_multi_draw_for(&g57_mc2, true, false));
         assert!(!android_supports_multi_draw_for(&g57_mc2, false, true)); // Unisoc still disabled
 
         let g57_mc4 = mock_adapter("Mali-G57 MC4", 0x13B5, "ARM", wgpu::Backend::Vulkan);
@@ -11693,7 +11695,7 @@ mod shader_compat_tests {
 
         let adreno_619 = mock_adapter("Adreno (TM) 619", 0x5143, "Qualcomm", wgpu::Backend::Vulkan);
         assert!(android_supports_multi_draw_for(&adreno_619, false, false));
-        assert!(android_supports_multi_draw_for(&adreno_619, true, false));
+        assert!(!android_supports_multi_draw_for(&adreno_619, true, false));
 
         let g57_gles = mock_adapter("Mali-G57 MC2", 0x13B5, "ARM", wgpu::Backend::Gl);
         assert!(!android_supports_multi_draw_for(&g57_gles, false, false));
