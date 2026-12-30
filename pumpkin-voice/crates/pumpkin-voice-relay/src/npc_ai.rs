@@ -36,10 +36,10 @@ use crate::npc_text::{BrainReply, brain_reply, grounded_web_search, plan_bluepri
 const INBOUND_CHANNEL_CAP: usize = 96;
 const FRAME_INTERVAL_MS: u64 = 20;
 const RELOAD_POLL_SECS: u64 = 3;
-const PREBUFFER_MAX_SAMPLES: usize = 16_000 / 2;
+const PREBUFFER_MAX_SAMPLES: usize = 16_000 * 2; // 2.0s cold-wake speech buffer
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
-const RATE_LIMIT_COOLDOWN_SECS: u64 = 60; // short backoff on 429/quota
+const RATE_LIMIT_COOLDOWN_SECS: u64 = 60; // short backoff on 429/quota/1011
 const HURT_COALESCE_WINDOW: Duration = Duration::from_millis(0);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
@@ -971,8 +971,9 @@ async fn process_event(
             )
         }
         "ON_DEATH" => {
-            rt.close_session();
-            rt.live_slot = 0;
+            // Keep the Live audio session alive across respawns so Chisa
+            // never goes deaf or stalls on a 1.5s cold reconnect mid-conversation.
+            rt.last_activity = Instant::now();
             let model_tag = format!("glb_{}", agent.effective_model_3d());
             send_pumpkin_hook(
                 hook_sock,
@@ -1375,12 +1376,20 @@ async fn run_npc_manager(
                         continue;
                     };
                     rt.pending_hurt = None;
-                    if rt.session_ready && rt.cmd_tx.is_some() {
+                    // Never drop an active spoken reply mid-sentence on a melee hit
+                    // while already talking; still respond immediately when quiet.
+                    if rt.session_ready && rt.cmd_tx.is_some() && !rt.is_speaking() {
                         if let Some(tx) = &rt.cmd_tx {
                             let _ = tx.try_send(SessionCmd::TextTurn(desc));
                         }
                         eprintln!(
                             "[NPC_AI] [{npc_id}] ON_HURT x{hits} coalesced -> live turn sent"
+                        );
+                        continue;
+                    }
+                    if rt.session_ready && rt.is_speaking() {
+                        eprintln!(
+                            "[NPC_AI] [{npc_id}] ON_HURT x{hits} skipped live interrupt (already speaking)"
                         );
                         continue;
                     }
@@ -1712,6 +1721,34 @@ async fn run_npc_manager(
                                 rt.backoff_until = Some(now + ERROR_BACKOFF);
                             }
                             last_error = format!("{npc_id} {masked} rate-limited 60s: {reason}");
+                        } else if reason.contains("1011") {
+                            let masked = failed_key
+                                .as_ref()
+                                .map(|(_, k)| mask_key_slot(failed_slot, k))
+                                .unwrap_or_else(|| format!("slot#{failed_slot}"));
+                            if let Some((vendor, key)) = &failed_key {
+                                if let Ok(mut g) = key_health.lock() {
+                                    g.mark_cooldown(
+                                        vendor,
+                                        key,
+                                        Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS),
+                                    );
+                                }
+                            }
+                            eprintln!(
+                                "[NPC_AI] [{npc_id}] key {masked} returned 1011 (60s cooldown); rotating immediately"
+                            );
+                            let now = Instant::now();
+                            let has_healthy = {
+                                let g = key_health.lock().unwrap_or_else(|p| p.into_inner());
+                                pick_healthy_live_slot(&slots, next_slot, &g, now).is_some()
+                            };
+                            rt.backoff_until = if has_healthy {
+                                None
+                            } else {
+                                Some(now + ERROR_BACKOFF)
+                            };
+                            last_error = format!("{npc_id} {masked} 1011 (60s cooldown): {reason}");
                         } else {
                             eprintln!("[NPC_AI] [{npc_id}] session closed: {reason}");
                             rt.backoff_until = Some(Instant::now() + ERROR_BACKOFF);
