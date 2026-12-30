@@ -311,6 +311,7 @@ fn push_common(
     let sky = (packed_light & 0xFF) as f32 / 240.0;
     let light = (0.18 + 0.62 * block + 0.20 * sky).clamp(0.05, 1.0);
     glb_models::push_avatar(AvatarDraw {
+        entity_key: mob.id,
         model_id: model_id.trim().to_ascii_lowercase(),
         position: [
             (at.x - camera.x) as f32,

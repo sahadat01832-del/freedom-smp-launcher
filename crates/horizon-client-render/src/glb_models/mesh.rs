@@ -8,6 +8,7 @@ use glam::{Mat4, Vec3};
 use gltf::animation::util::ReadOutputs;
 
 pub const MAX_JOINTS: usize = 64;
+pub const MAX_SECONDARY_BONES: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -58,6 +59,32 @@ pub struct BoneMap {
     pub shin_r: Option<usize>,
     pub foot_l: Option<usize>,
     pub foot_r: Option<usize>,
+    /// Secondary flow bones (kept within `MAX_JOINTS = 64`) for zero-alloc
+    /// damped spring hair & skirt physics.
+    pub hair: [Option<usize>; MAX_SECONDARY_BONES],
+    pub hair_count: u8,
+    pub skirt: [Option<usize>; MAX_SECONDARY_BONES],
+    pub skirt_count: u8,
+}
+
+impl BoneMap {
+    #[inline]
+    #[must_use]
+    pub fn hair_bones(&self) -> &[Option<usize>] {
+        &self.hair[..(self.hair_count as usize).min(MAX_SECONDARY_BONES)]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn skirt_bones(&self) -> &[Option<usize>] {
+        &self.skirt[..(self.skirt_count as usize).min(MAX_SECONDARY_BONES)]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn has_secondary_flow(&self) -> bool {
+        self.hair_count > 0 || self.skirt_count > 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +187,79 @@ fn node_globals(doc: &gltf::Document) -> Vec<Mat4> {
     globals
 }
 
+fn is_secondary_flow_bone(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    if l.contains("eyebrow")
+        || l.contains("eyelash")
+        || l.contains("eyelid")
+        || l.contains("_ik")
+        || l.contains(".ik")
+        || l.ends_with("_end")
+        || l.ends_with(".end")
+    {
+        return false;
+    }
+    const KEYS: &[&str] = &[
+        "hair", "ponytail", "twintail", "bangs", "ahoge", "braid", "skirt", "dress", "ribbon",
+        "cape", "cloth", "frill", "tail",
+    ];
+    if KEYS.iter().any(|k| l.contains(k)) {
+        return true;
+    }
+    const JP_KEYS: &[&str] = &[
+        "髪", "前髪", "後髪", "横髪", "ツインテ", "ポニテ", "アホ毛", "スカート", "リボン",
+        "マント", "フリル", "裾", "尻尾",
+    ];
+    JP_KEYS.iter().any(|k| name.contains(k))
+}
+
+fn classify_secondary_bone(raw: &str, tokens: &[String]) -> Option<bool> {
+    // Returns Some(true) for hair, Some(false) for skirt/cloth/ribbon, None otherwise.
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("ik")
+        || tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "eyebrow" | "eyelash" | "eyelid" | "ik" | "end" | "tip" | "target" | "pole"))
+    {
+        return None;
+    }
+    const HAIR_JP: &[&str] = &["髪", "前髪", "後髪", "横髪", "ツインテ", "ポニテ", "アホ毛"];
+    const SKIRT_JP: &[&str] = &["スカート", "リボン", "マント", "フリル", "裾", "尻尾"];
+    if HAIR_JP.iter().any(|k| raw.contains(k))
+        || tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "hair" | "ponytail" | "twintail" | "bang" | "bangs" | "ahoge" | "braid"
+            )
+        })
+        || lower.contains("hair")
+    {
+        return Some(true);
+    }
+    if SKIRT_JP.iter().any(|k| raw.contains(k))
+        || tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "skirt" | "dress" | "ribbon" | "cape" | "cloth" | "frill" | "tail"
+            )
+        })
+        || lower.contains("skirt")
+        || lower.contains("ribbon")
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn push_secondary(slots: &mut [Option<usize>; MAX_SECONDARY_BONES], count: &mut u8, idx: usize) {
+    let len = *count as usize;
+    if len >= MAX_SECONDARY_BONES || slots[..len].contains(&Some(idx)) {
+        return;
+    }
+    slots[len] = Some(idx);
+    *count += 1;
+}
+
 fn choose_kept_joints(doc: &gltf::Document, old_joints: &[usize]) -> Vec<usize> {
     if old_joints.len() <= MAX_JOINTS {
         return old_joints.to_vec();
@@ -173,7 +273,12 @@ fn choose_kept_joints(doc: &gltf::Document, old_joints: &[usize]) -> Vec<usize> 
     let joint_set: HashSet<usize> = old_joints.iter().copied().collect();
     let mut keep: HashSet<usize> = HashSet::new();
     for &j in old_joints {
-        if is_core_bone(doc.nodes().nth(j).and_then(|n| n.name().map(str::to_string)).as_deref().unwrap_or("")) {
+        let name = doc
+            .nodes()
+            .nth(j)
+            .and_then(|n| n.name().map(str::to_string))
+            .unwrap_or_default();
+        if is_core_bone(&name) {
             // Keep this core bone and its joint ancestors.
             let mut cur = j;
             let mut guard = 0;
@@ -187,7 +292,25 @@ fn choose_kept_joints(doc: &gltf::Document, old_joints: &[usize]) -> Vec<usize> 
     if keep.is_empty() {
         return old_joints[..MAX_JOINTS].to_vec();
     }
-    // Fill remaining slots with parents-then-children (keeps flexible hair/skirt first).
+    // Prioritize secondary flow bones (hair / skirt / ribbon) before generic extras
+    // so rigs > 64 joints keep natural cloth/hair motion within MAX_JOINTS.
+    for &j in old_joints {
+        if keep.len() >= MAX_JOINTS {
+            break;
+        }
+        if keep.contains(&j) {
+            continue;
+        }
+        let name = doc
+            .nodes()
+            .nth(j)
+            .and_then(|n| n.name().map(str::to_string))
+            .unwrap_or_default();
+        if is_secondary_flow_bone(&name) {
+            keep.insert(j);
+        }
+    }
+    // Fill remaining slots with parents-then-children.
     let mut changed = true;
     while changed && keep.len() < MAX_JOINTS {
         changed = false;
@@ -411,6 +534,18 @@ pub fn fuzzy_bone_map(names: &[String]) -> BoneMap {
     for (i, name) in names.iter().enumerate() {
         let lower = name.to_ascii_lowercase();
         let tokens = tokenize_bone(name);
+        // Capture secondary hair / skirt / ribbon bones for damped spring flow.
+        match classify_secondary_bone(name, &tokens) {
+            Some(true) => {
+                push_secondary(&mut map.hair, &mut map.hair_count, i);
+                continue;
+            }
+            Some(false) => {
+                push_secondary(&mut map.skirt, &mut map.skirt_count, i);
+                continue;
+            }
+            None => {}
+        }
         if is_ignored_accessory_bone(name, &tokens) {
             continue;
         }
@@ -1094,5 +1229,30 @@ mod tests {
         assert!(mp.arm_l.is_none());
         assert!(mp.forearm_l.is_none());
         assert!(mp.hand_l.is_none());
+        assert_eq!(mp.hair_bones(), &[Some(1), Some(2)]);
+        assert_eq!(mp.skirt_bones(), &[Some(3)]);
+    }
+
+    #[test]
+    fn bone_map_collects_hair_and_skirt_secondary_bones() {
+        let names = s(&[
+            "J_Bip_C_Hips",
+            "J_Bip_C_Head",
+            "J_Sec_Hair1_01",
+            "J_Sec_Hair2_01",
+            "Ponytail.L",
+            "eyebrow.L",
+            "hair_IK",
+            "J_Sec_Skirt_L_01",
+            "ribbon.R",
+            "スカート_前",
+            "前髪",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(0));
+        assert_eq!(m.head, Some(1));
+        assert_eq!(m.hair_bones(), &[Some(2), Some(3), Some(4), Some(10)]);
+        assert_eq!(m.skirt_bones(), &[Some(7), Some(8), Some(9)]);
+        assert!(m.has_secondary_flow());
     }
 }

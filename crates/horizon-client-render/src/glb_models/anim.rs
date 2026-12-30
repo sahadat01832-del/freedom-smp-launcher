@@ -47,6 +47,9 @@ pub enum Gesture {
     ShakeHead,
     PunchL,
     PunchR,
+    Bow,
+    Cheer,
+    Think,
 }
 
 impl Gesture {
@@ -65,6 +68,9 @@ impl Gesture {
             "shake_head" | "shakehead" | "shake" | "no" | "disagree" => Some(Self::ShakeHead),
             "punch_l" | "punch_left" | "attack_l" | "jab_l" => Some(Self::PunchL),
             "punch_r" | "punch_right" | "attack_r" | "jab_r" | "punch" => Some(Self::PunchR),
+            "bow" | "greet_bow" | "respect" | "apologize" => Some(Self::Bow),
+            "cheer" | "celebrate" | "hooray" | "yay" | "victory" => Some(Self::Cheer),
+            "think" | "thinking" | "ponder" | "hmm" | "wonder" => Some(Self::Think),
             _ => None,
         }
     }
@@ -99,6 +105,9 @@ impl Gesture {
             Self::ShakeHead => "shake_head",
             Self::PunchL => "punch_l",
             Self::PunchR => "punch_r",
+            Self::Bow => "bow",
+            Self::Cheer => "cheer",
+            Self::Think => "think",
         }
     }
 
@@ -116,6 +125,9 @@ impl Gesture {
             Self::ShakeHead => Some("shake_head"),
             Self::PunchL => Some("punch_l"),
             Self::PunchR => Some("punch_r"),
+            Self::Bow => Some("bow"),
+            Self::Cheer => Some("cheer"),
+            Self::Think => Some("think"),
         }
     }
 }
@@ -259,6 +271,21 @@ pub fn static_model_motion(input: &AnimInput) -> StaticMotion {
             let env = (gt * 6.0).sin().max(0.0);
             pitch_x += env * 0.06;
             yaw_y += env * 0.16;
+        }
+        Gesture::Bow => {
+            pitch_x += 0.11;
+            bob_y -= 0.03;
+        }
+        Gesture::Cheer => {
+            let bounce = (gt * 8.5).sin().abs();
+            bob_y += bounce * 0.045;
+            roll_z += (gt * 4.25).sin() * 0.04;
+            breathe_scale *= 1.0 + bounce * 0.012;
+        }
+        Gesture::Think => {
+            pitch_x += 0.03;
+            roll_z += 0.045 + (gt * 1.4).sin() * 0.015;
+            yaw_y += (gt * 0.9).sin() * 0.05;
         }
     }
 
@@ -583,6 +610,179 @@ fn apply_gesture_overlay(model: &GltfModel, locals: &mut [Mat4], input: &AnimInp
             rotate_bone(locals, bones.arm_l, -0.55 * p, 0.0, 0.0);
             rotate_bone(locals, bones.forearm_l, -0.95 * p, 0.0, 0.0);
         }
+        Gesture::Bow => {
+            // Polite forward bow from hips/spine/chest with lowered head.
+            let hold = (gt * 1.8).min(1.0);
+            let env = hold * (2.0 - hold);
+            rotate_bone(locals, bones.hips, 0.22 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.spine, 0.30 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.chest, 0.26 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.neck, 0.14 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.head, 0.22 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.arm_l, 0.18 * env, -0.12 * env, 0.0);
+            rotate_bone(locals, bones.arm_r, 0.18 * env, 0.12 * env, 0.0);
+            rotate_bone(locals, bones.forearm_l, -0.18 * env, 0.0, 0.0);
+            rotate_bone(locals, bones.forearm_r, -0.18 * env, 0.0, 0.0);
+        }
+        Gesture::Cheer => {
+            // Energetic double-arm cheer pump with gentle bounce.
+            let pump = (gt * 8.5).sin();
+            let bounce = pump.abs();
+            rotate_bone(locals, bones.shoulder_l, -0.14, 0.0, 0.24);
+            rotate_bone(locals, bones.shoulder_r, -0.14, 0.0, -0.24);
+            rotate_bone(locals, bones.arm_l, -0.35 - bounce * 0.18, 0.0, 1.95 + pump * 0.18);
+            rotate_bone(locals, bones.arm_r, -0.35 - bounce * 0.18, 0.0, -1.95 - pump * 0.18);
+            rotate_bone(locals, bones.forearm_l, -0.38 - bounce * 0.32, 0.0, 0.18);
+            rotate_bone(locals, bones.forearm_r, -0.38 - bounce * 0.32, 0.0, -0.18);
+            rotate_bone(locals, bones.hand_l, 0.22, 0.0, pump * 0.18);
+            rotate_bone(locals, bones.hand_r, 0.22, 0.0, -pump * 0.18);
+            rotate_bone(locals, bones.chest, -0.10 - bounce * 0.05, 0.0, 0.0);
+            rotate_bone(locals, bones.head, -0.12, 0.0, (gt * 4.25).sin() * 0.08);
+            rotate_bone(locals, bones.shin_l, bounce * 0.18, 0.0, 0.0);
+            rotate_bone(locals, bones.shin_r, bounce * 0.18, 0.0, 0.0);
+        }
+        Gesture::Think => {
+            // Right hand raised thoughtfully to chin, left arm supporting elbow, tilted head.
+            let sway = (gt * 1.4).sin() * 0.04;
+            rotate_bone(locals, bones.shoulder_r, -0.10, -0.12, 0.0);
+            rotate_bone(locals, bones.arm_r, -1.05, 0.35, -0.28);
+            rotate_bone(locals, bones.forearm_r, -1.48, 0.0, -0.18);
+            rotate_bone(locals, bones.hand_r, -0.22, 0.18, 0.12);
+            rotate_bone(locals, bones.arm_l, -0.62, -0.45, 0.24);
+            rotate_bone(locals, bones.forearm_l, -1.05, -0.22, 0.0);
+            rotate_bone(locals, bones.chest, 0.04, -0.08, sway);
+            rotate_bone(locals, bones.neck, 0.08, 0.0, 0.12 + sway * 0.5);
+            rotate_bone(locals, bones.head, 0.12, -0.14 + sway, 0.18);
+        }
+    }
+}
+
+/// Zero-alloc 2-axis damped spring state for secondary hair & skirt flow.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spring2 {
+    pub pitch: f32,
+    pub roll: f32,
+    pub v_pitch: f32,
+    pub v_roll: f32,
+}
+
+impl Spring2 {
+    #[inline]
+    fn step(&mut self, target_pitch: f32, target_roll: f32, stiffness: f32, damping: f32, dt: f32, max_angle: f32) {
+        let sub_dt = dt.clamp(0.0, 0.05) * 0.5;
+        if sub_dt <= 1e-6 {
+            return;
+        }
+        // Two semi-implicit Euler sub-steps keep low-FPS ARMv7 devices rock-stable.
+        for _ in 0..2 {
+            let ap = (target_pitch - self.pitch) * stiffness - self.v_pitch * damping;
+            let ar = (target_roll - self.roll) * stiffness - self.v_roll * damping;
+            self.v_pitch += ap * sub_dt;
+            self.v_roll += ar * sub_dt;
+            self.pitch = (self.pitch + self.v_pitch * sub_dt).clamp(-max_angle, max_angle);
+            self.roll = (self.roll + self.v_roll * sub_dt).clamp(-max_angle, max_angle);
+        }
+        if !self.pitch.is_finite() || !self.v_pitch.is_finite() {
+            self.pitch = 0.0;
+            self.v_pitch = 0.0;
+        }
+        if !self.roll.is_finite() || !self.v_roll.is_finite() {
+            self.roll = 0.0;
+            self.v_roll = 0.0;
+        }
+    }
+}
+
+/// Per-entity secondary physics state (hair flow + skirt flow). Zero heap allocs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SecondaryFlowState {
+    pub hair: Spring2,
+    pub skirt: Spring2,
+    pub last_time: f32,
+    pub initialized: bool,
+}
+
+fn secondary_targets(input: &AnimInput) -> ((f32, f32), (f32, f32)) {
+    let t = if input.time.is_finite() { input.time } else { 0.0 };
+    let speed = if input.speed.is_finite() {
+        input.speed.clamp(0.0, 12.0)
+    } else {
+        0.0
+    };
+    let turn = if input.turn_rate.is_finite() {
+        input.turn_rate.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    };
+    let hurt = if input.hurt.is_finite() {
+        input.hurt.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let speed_amt = (speed / 4.3).clamp(0.0, 1.5);
+    let air_lift = if input.airborne { 0.22 } else { 0.0 };
+    let sneak_drape = if input.sneaking { -0.10 } else { 0.0 };
+    let wind_p = (t * 2.1).sin() * 0.045 + (t * 3.7).sin() * 0.015;
+    let wind_r = (t * 1.65).cos() * 0.04;
+
+    let hair_pitch = (speed_amt * 0.28 + air_lift + sneak_drape + wind_p + hurt * 0.16).clamp(-0.52, 0.52);
+    let hair_roll = (-turn * 0.0011 + wind_r).clamp(-0.42, 0.42);
+    let skirt_pitch = (speed_amt * 0.22 + air_lift * 0.8 + sneak_drape * 0.6 + (t * 1.9 - 0.5).sin() * 0.035 + hurt * 0.12).clamp(-0.42, 0.42);
+    let skirt_roll = (-turn * 0.0009 + (t * 1.5 - 0.4).cos() * 0.03).clamp(-0.36, 0.36);
+    ((hair_pitch, hair_roll), (skirt_pitch, skirt_roll))
+}
+
+/// Steps the damped spring solver for hair flow and skirt flow.
+pub fn step_secondary_flow(state: &mut SecondaryFlowState, input: &AnimInput) {
+    let t = if input.time.is_finite() { input.time } else { 0.0 };
+    let ((hp, hr), (sp, sr)) = secondary_targets(input);
+    if !state.initialized || t < state.last_time || (t - state.last_time) > 1.0 {
+        state.hair = Spring2 {
+            pitch: hp,
+            roll: hr,
+            v_pitch: 0.0,
+            v_roll: 0.0,
+        };
+        state.skirt = Spring2 {
+            pitch: sp,
+            roll: sr,
+            v_pitch: 0.0,
+            v_roll: 0.0,
+        };
+        state.last_time = t;
+        state.initialized = true;
+        return;
+    }
+    let dt = (t - state.last_time).clamp(0.0, 0.05);
+    state.last_time = t;
+    state.hair.step(hp, hr, 42.0, 7.2, dt, 0.52);
+    state.skirt.step(sp, sr, 34.0, 6.4, dt, 0.42);
+}
+
+fn apply_secondary_flow(
+    model: &GltfModel,
+    locals: &mut [Mat4],
+    input: &AnimInput,
+    flow: Option<&SecondaryFlowState>,
+) {
+    if !model.bone_map.has_secondary_flow() {
+        return;
+    }
+    let ((def_hp, def_hr), (def_sp, def_sr)) = secondary_targets(input);
+    let (hp, hr, sp, sr) = match flow {
+        Some(f) if f.initialized => (f.hair.pitch, f.hair.roll, f.skirt.pitch, f.skirt.roll),
+        _ => (def_hp, def_hr, def_sp, def_sr),
+    };
+    let t = if input.time.is_finite() { input.time } else { 0.0 };
+    for (slot, bone) in model.bone_map.hair_bones().iter().enumerate() {
+        let gain = 0.72 + (slot as f32) * 0.10;
+        let flutter = (t * 2.8 + slot as f32 * 0.9).sin() * 0.025;
+        rotate_bone(locals, *bone, hp * gain + flutter, 0.0, hr * gain);
+    }
+    for (slot, bone) in model.bone_map.skirt_bones().iter().enumerate() {
+        let gain = 0.68 + (slot as f32) * 0.09;
+        let flutter = (t * 2.4 + slot as f32 * 1.1).sin() * 0.022;
+        rotate_bone(locals, *bone, sp * gain + flutter, 0.0, sr * gain);
     }
 }
 
@@ -590,6 +790,17 @@ fn apply_gesture_overlay(model: &GltfModel, locals: &mut [Mat4], input: &AnimInp
 /// model-space skin matrix per kept joint (`global_pose * inverse_bind`).
 #[must_use]
 pub fn sample_joint_matrices(model: &GltfModel, input: &AnimInput) -> Vec<Mat4> {
+    sample_joint_matrices_with_flow(model, input, None)
+}
+
+/// Samples animation clips / procedural pose with optional per-entity damped
+/// spring `SecondaryFlowState` for zero-alloc hair & skirt flow.
+#[must_use]
+pub fn sample_joint_matrices_with_flow(
+    model: &GltfModel,
+    input: &AnimInput,
+    flow: Option<&SecondaryFlowState>,
+) -> Vec<Mat4> {
     let n = model.joint_nodes.len().min(MAX_JOINTS);
     if n == 0 || !model.has_skin {
         return Vec::new();
@@ -656,6 +867,7 @@ pub fn sample_joint_matrices(model: &GltfModel, input: &AnimInput) -> Vec<Mat4> 
             if input.swing > 0.0 || input.swing_left > 0.0 {
                 apply_arm_swings(model, &mut locals, input.swing, input.swing_left);
             }
+            apply_secondary_flow(model, &mut locals, input, flow);
             return skin_matrices(model, &locals);
         }
     }
@@ -763,6 +975,9 @@ pub fn sample_joint_matrices(model: &GltfModel, input: &AnimInput) -> Vec<Mat4> 
     if input.swing > 0.0 || input.swing_left > 0.0 {
         apply_arm_swings(model, &mut locals, input.swing, input.swing_left);
     }
+
+    // 9. Secondary hair & skirt flow (zero-alloc damped spring/inertia).
+    apply_secondary_flow(model, &mut locals, input, flow);
 
     skin_matrices(model, &locals)
 }
@@ -972,6 +1187,67 @@ mod tests {
         check(Gesture::ShakeHead, 0.15, &[b.neck, b.head]);
         check(Gesture::PunchL, 0.07, &[b.arm_l, b.forearm_l, b.chest]);
         check(Gesture::PunchR, 0.07, &[b.arm_r, b.forearm_r, b.chest]);
+        check(Gesture::Bow, 0.4, &[b.hips, b.spine, b.chest, b.head]);
+        check(Gesture::Cheer, 0.12, &[b.arm_l, b.arm_r, b.forearm_l, b.forearm_r, b.head]);
+        check(Gesture::Think, 0.25, &[b.arm_r, b.forearm_r, b.arm_l, b.forearm_l, b.head]);
+    }
+
+    #[test]
+    fn secondary_hair_and_skirt_spring_flow_stays_finite_and_reactive() {
+        let joint_names: Vec<String> = [
+            "Hips",
+            "Spine",
+            "Chest",
+            "Head",
+            "Hair_01",
+            "Hair_02",
+            "Skirt_01",
+            "Ribbon_01",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let n = joint_names.len();
+        let model = GltfModel {
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            texture: TextureData::white(),
+            joint_nodes: (0..n).collect(),
+            joint_parent: vec![-1, 0, 1, 2, 3, 4, 0, 0],
+            rest_local: vec![Mat4::IDENTITY; n],
+            inverse_bind: vec![Mat4::IDENTITY; n],
+            bone_map: fuzzy_bone_map(&joint_names),
+            joint_names,
+            clips: Vec::new(),
+            has_skin: true,
+        };
+        assert!(model.bone_map.has_secondary_flow());
+        let mut state = SecondaryFlowState::default();
+        let idle = AnimInput {
+            time: 0.0,
+            ..Default::default()
+        };
+        step_secondary_flow(&mut state, &idle);
+        let m_idle = sample_joint_matrices_with_flow(&model, &idle, Some(&state));
+
+        let mut run_input = AnimInput {
+            speed: 5.5,
+            turn_rate: 180.0,
+            airborne: true,
+            time: 0.04,
+            ..Default::default()
+        };
+        for step in 1..=10 {
+            run_input.time = step as f32 * 0.04;
+            step_secondary_flow(&mut state, &run_input);
+        }
+        assert!(state.hair.pitch.is_finite() && state.hair.roll.is_finite());
+        assert!(state.skirt.pitch.is_finite() && state.skirt.roll.is_finite());
+        assert!(state.hair.pitch.abs() <= 0.52 + 1e-5);
+        assert!(state.skirt.pitch.abs() <= 0.42 + 1e-5);
+        let m_run = sample_joint_matrices_with_flow(&model, &run_input, Some(&state));
+        assert!(mat_diff(m_run[4], m_idle[4]) > 0.08, "hair did not flow");
+        assert!(mat_diff(m_run[6], m_idle[6]) > 0.06, "skirt did not flow");
     }
 
     #[test]
@@ -981,6 +1257,9 @@ mod tests {
         assert_eq!(Gesture::parse_wire("none:22"), Some((Gesture::None, Some(22))));
         assert_eq!(Gesture::parse_wire("block"), Some((Gesture::Guard, None)));
         assert_eq!(Gesture::parse_wire("hands-up:3"), Some((Gesture::Surrender, Some(3))));
+        assert_eq!(Gesture::parse_wire("bow:4"), Some((Gesture::Bow, Some(4))));
+        assert_eq!(Gesture::parse_wire("cheer:5"), Some((Gesture::Cheer, Some(5))));
+        assert_eq!(Gesture::parse_wire("think:6"), Some((Gesture::Think, Some(6))));
         assert_eq!(Gesture::parse_wire("unknown_move:1"), None);
     }
 
@@ -1027,6 +1306,9 @@ mod tests {
             Gesture::ShakeHead,
             Gesture::PunchL,
             Gesture::PunchR,
+            Gesture::Bow,
+            Gesture::Cheer,
+            Gesture::Think,
         ] {
             let m = static_model_motion(&AnimInput {
                 speed: 999.0,

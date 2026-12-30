@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use glam::{Mat4, Vec3};
 
-use super::anim::{AnimInput, Gesture, sample_joint_matrices, static_model_motion};
+use super::anim::{
+    AnimInput, Gesture, SecondaryFlowState, sample_joint_matrices, sample_joint_matrices_with_flow,
+    static_model_motion, step_secondary_flow,
+};
 use super::mesh::GltfModel;
 use super::{MAX_JOINTS, global};
 
@@ -16,6 +19,7 @@ pub const MAX_SLOTS: usize = 16;
 /// One avatar submitted by the game runtime for this frame.
 #[derive(Clone, Debug)]
 pub struct AvatarDraw {
+    pub entity_key: u32,
     pub model_id: String,
     pub position: [f32; 3],
     /// Body yaw in degrees (Minecraft yaw).
@@ -231,6 +235,7 @@ pub struct GlbRenderer {
     texture_layout: wgpu::BindGroupLayout,
     slots: Vec<Slot>,
     models: HashMap<String, GpuModel>,
+    flow_states: HashMap<u32, (SecondaryFlowState, u64)>,
     draws: Vec<(usize, String)>,
     key_buf: String,
     frame: u64,
@@ -385,6 +390,7 @@ impl GlbRenderer {
             texture_layout,
             slots,
             models: HashMap::new(),
+            flow_states: HashMap::new(),
             draws: Vec::new(),
             key_buf: String::with_capacity(64),
             frame: 0,
@@ -469,7 +475,17 @@ impl GlbRenderer {
                 time: draw.time,
             };
             let joints = if model.has_skin {
-                sample_joint_matrices(&model, &anim_input)
+                if model.bone_map.has_secondary_flow() {
+                    let entry = self
+                        .flow_states
+                        .entry(draw.entity_key)
+                        .or_insert_with(|| (SecondaryFlowState::default(), self.frame));
+                    step_secondary_flow(&mut entry.0, &anim_input);
+                    entry.1 = self.frame;
+                    sample_joint_matrices_with_flow(&model, &anim_input, Some(&entry.0))
+                } else {
+                    sample_joint_matrices(&model, &anim_input)
+                }
             } else {
                 Vec::new()
             };
@@ -524,6 +540,8 @@ impl GlbRenderer {
         // Evict ALL unused GPU models (rigged and unrigged) to prevent permanent VRAM leaks.
         self.models
             .retain(|_, gpu| frame.saturating_sub(gpu.last_frame) < 300);
+        self.flow_states
+            .retain(|_, (_, last)| frame.saturating_sub(*last) < 300);
     }
 
     /// Drops cached GPU buffers/textures (called from `trim_gpu_memory()` and
@@ -532,12 +550,15 @@ impl GlbRenderer {
         if aggressive {
             let current = self.frame;
             self.models.retain(|_, gpu| gpu.last_frame == current);
+            self.flow_states.retain(|_, (_, last)| *last == current);
             self.draws.clear();
             self.draws.shrink_to_fit();
         } else {
             let frame = self.frame;
             self.models
                 .retain(|_, gpu| frame.saturating_sub(gpu.last_frame) < 60);
+            self.flow_states
+                .retain(|_, (_, last)| frame.saturating_sub(*last) < 60);
         }
     }
 

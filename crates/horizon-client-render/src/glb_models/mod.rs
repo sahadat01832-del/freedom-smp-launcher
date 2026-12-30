@@ -19,7 +19,7 @@ pub mod manifest;
 pub mod mesh;
 pub mod renderer;
 
-pub use anim::{Gesture, StaticMotion};
+pub use anim::{Gesture, SecondaryFlowState, StaticMotion};
 pub use manifest::{LodSpec, Manifest, ManifestAnimations, ManifestLod, ModelEntry};
 pub use mesh::{BoneMap, GltfModel, Vertex};
 pub use renderer::{AvatarDraw, GlbRenderer};
