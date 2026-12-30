@@ -769,15 +769,51 @@ fn is_bip001_rig(model: &GltfModel) -> bool {
         .any(|n| n.to_ascii_lowercase().contains("bip001"))
 }
 
+/// Applies a character-space Euler delta (`x`=pitch, `y`=yaw, `z`=roll) to bone `idx`
+/// by conjugating through its rest global orientation: `r^-1 * q_char * r`.
+/// Works cleanly on Blender/Mixamo/VRM AND 3ds Max `Bip001` (WuWa) rigs.
+fn rotate_bone_char(
+    locals: &mut [Mat4],
+    rest_rots: &[Quat],
+    idx: Option<usize>,
+    x: f32,
+    y: f32,
+    z: f32,
+) {
+    if let Some(i) = idx
+        && i < locals.len()
+    {
+        let q_char = Quat::from_euler(EulerRot::XYZ, x, y, z);
+        let q_local = if let Some(&r) = rest_rots.get(i) {
+            r.inverse() * q_char * r
+        } else {
+            q_char
+        };
+        locals[i] *= Mat4::from_quat(q_local);
+    }
+}
+
+fn rest_global_rotations(model: &GltfModel) -> Vec<Quat> {
+    compute_globals(model, &model.rest_local)
+        .into_iter()
+        .map(|m| {
+            let (_, rot, _) = m.to_scale_rotation_translation();
+            if rot.is_finite() && rot.length_squared() > 1e-8 {
+                rot.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        })
+        .collect()
+}
+
 fn apply_secondary_flow(
     model: &GltfModel,
     locals: &mut [Mat4],
     input: &AnimInput,
     flow: Option<&SecondaryFlowState>,
 ) {
-    if !model.bone_map.has_secondary_flow() || is_bip001_rig(model) {
-        // Bip001 (3ds Max / WuWa) secondary Bone_Piao*/Bone_Skirt* chains use
-        // non-uniform local axes; raw local Euler X/Z bends strips into the sky.
+    if !model.bone_map.has_secondary_flow() {
         return;
     }
     let ((def_hp, def_hr), (def_sp, def_sr)) = secondary_targets(input);
@@ -786,15 +822,30 @@ fn apply_secondary_flow(
         _ => (def_hp, def_hr, def_sp, def_sr),
     };
     let t = if input.time.is_finite() { input.time } else { 0.0 };
+    let bip = is_bip001_rig(model);
+    let rest_rots = if bip {
+        Some(rest_global_rotations(model))
+    } else {
+        None
+    };
+    let scale = if bip { 0.42 } else { 1.0 };
     for (slot, bone) in model.bone_map.hair_bones().iter().enumerate() {
-        let gain = (0.72 + (slot as f32) * 0.04).min(1.0);
-        let flutter = (t * 2.8 + slot as f32 * 0.9).sin() * 0.025;
-        rotate_bone(locals, *bone, hp * gain + flutter, 0.0, hr * gain);
+        let gain = (0.72 + (slot as f32) * 0.04).min(1.0) * scale;
+        let flutter = (t * 2.8 + slot as f32 * 0.9).sin() * 0.025 * scale;
+        if let Some(rr) = &rest_rots {
+            rotate_bone_char(locals, rr, *bone, hp * gain + flutter, 0.0, hr * gain);
+        } else {
+            rotate_bone(locals, *bone, hp * gain + flutter, 0.0, hr * gain);
+        }
     }
     for (slot, bone) in model.bone_map.skirt_bones().iter().enumerate() {
-        let gain = (0.68 + (slot as f32) * 0.04).min(1.0);
-        let flutter = (t * 2.4 + slot as f32 * 1.1).sin() * 0.022;
-        rotate_bone(locals, *bone, sp * gain + flutter, 0.0, sr * gain);
+        let gain = (0.68 + (slot as f32) * 0.04).min(1.0) * scale;
+        let flutter = (t * 2.4 + slot as f32 * 1.1).sin() * 0.022 * scale;
+        if let Some(rr) = &rest_rots {
+            rotate_bone_char(locals, rr, *bone, sp * gain + flutter, 0.0, sr * gain);
+        } else {
+            rotate_bone(locals, *bone, sp * gain + flutter, 0.0, sr * gain);
+        }
     }
 }
 
@@ -898,8 +949,36 @@ pub fn sample_joint_matrices_with_flow(
 
     let bip001 = is_bip001_rig(model);
     if bip001 {
-        // Bip001 (3ds Max / WuWa) limbs/head/ribbons use non-Blender local axes
-        // (X-down); keep exact authored rest pose so nothing twists or stretches.
+        // Character-space retargeting for Bip001 (3ds Max / WuWa) rigs so
+        // walking leg swing, arm swing, sword sweep, head look & hair/skirt
+        // flow rotate around true world axes without twisting or folding legs.
+        let rr = rest_global_rotations(model);
+        let knee_l = stride.max(0.0) * 0.55;
+        let knee_r = (-stride).max(0.0) * 0.55;
+        rotate_bone_char(&mut locals, &rr, bones.leg_l, stride * 0.85, 0.0, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.leg_r, -stride * 0.85, 0.0, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.shin_l, knee_l, 0.0, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.shin_r, knee_r, 0.0, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.arm_l, -arm_swing * 0.85, 0.0, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.arm_r, arm_swing * 0.85, 0.0, 0.0);
+        if input.swing > 0.0 {
+            let s = (input.swing.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+            // Crisp sword sweep across character space (forward raise + cross-body swing).
+            rotate_bone_char(&mut locals, &rr, bones.chest, 0.0, -s * 0.35, 0.0);
+            rotate_bone_char(&mut locals, &rr, bones.arm_r, -s * 1.35, -s * 0.32, 0.0);
+            rotate_bone_char(&mut locals, &rr, bones.forearm_r, -s * 0.45, 0.0, 0.0);
+        }
+        if input.swing_left > 0.0 {
+            let s = (input.swing_left.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+            rotate_bone_char(&mut locals, &rr, bones.arm_l, -s * 1.25, s * 0.28, 0.0);
+            rotate_bone_char(&mut locals, &rr, bones.forearm_l, -s * 0.40, 0.0, 0.0);
+        }
+        let yaw = input.head_yaw.clamp(-65.0, 65.0).to_radians();
+        let pitch = input.head_pitch.clamp(-45.0, 45.0).to_radians();
+        rotate_bone_char(&mut locals, &rr, bones.neck, -pitch * 0.20, yaw * 0.30, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.head, -pitch * 0.35, yaw * 0.50, 0.0);
+        rotate_bone_char(&mut locals, &rr, bones.spine, breathe * 0.6, torso_twist * 0.4, 0.0);
+        apply_secondary_flow(model, &mut locals, input, flow);
         return skin_matrices(model, &locals);
     }
 
