@@ -421,6 +421,8 @@ struct NpcRuntime {
     pending_hurt: Option<(String, Instant, u32)>,
     /// Fix D: accumulated `outputTranscription` for the current spoken turn.
     transcript_buf: String,
+    /// Queued Live turn (e.g. portal welcome) flushed as soon as `SessionEvent::Ready` arrives.
+    pending_live_turn: Option<String>,
 }
 
 impl NpcRuntime {
@@ -448,6 +450,7 @@ impl NpcRuntime {
             connect_started: None,
             pending_hurt: None,
             transcript_buf: String::new(),
+            pending_live_turn: None,
         }
     }
 
@@ -855,6 +858,7 @@ async fn process_event(
     hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
     reaction_tx: &mpsc::Sender<ReactionMsg>,
+    event_tx: &mpsc::Sender<(String, SessionEvent)>,
     cache_path: &Path,
     health: &Arc<Mutex<KeyHealth>>,
 ) -> (String, bool) {
@@ -911,6 +915,97 @@ async fn process_event(
                 update_live_pos(&npc_id, rt.cfg.effective_tag(), pos, targets, pump_agents);
             }
             (String::new(), false)
+        }
+        "ON_PORTAL_ARRIVE" => {
+            let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
+            let first = ev.get("first_visit").and_then(Value::as_bool).unwrap_or(false);
+            rt.last_activity = Instant::now();
+            let desc = if first {
+                format!(
+                    "Body event ON_PORTAL_ARRIVE: new player {player} just stepped out of the Sky Spawn portal for the FIRST time! Greet {player} warmly in 1 short cheerful spoken sentence and wave (gesture=wave)."
+                )
+            } else {
+                format!(
+                    "Body event ON_PORTAL_ARRIVE: returning player {player} just arrived through the Sky Spawn portal! Welcome {player} back in 1 short friendly spoken sentence and wave (gesture=wave)."
+                )
+            };
+            // Always send a quick wave immediately even while Live wakes up.
+            send_pumpkin_hook(
+                hook_sock,
+                hook_addr,
+                &json!({"cmd":"gesture","tag":agent.effective_tag(),"gesture":"wave"}),
+            )
+            .await;
+            if rt.session_ready {
+                if let Some(tx) = &rt.cmd_tx {
+                    let _ = tx.try_send(SessionCmd::TextTurn(desc));
+                    return (
+                        format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}, first={first}) -> live voice greeting sent"),
+                        false,
+                    );
+                }
+            }
+            // Wake Gemini Live Audio so the welcome is spoken out loud, not just text!
+            let slots = live_slots(cfg);
+            if !slots.is_empty() {
+                rt.pending_live_turn = Some(desc.clone());
+                let wake_now = rt.cmd_tx.is_none();
+                if wake_now {
+                    let now = Instant::now();
+                    let picked = {
+                        let mut g = health.lock().unwrap_or_else(|p| p.into_inner());
+                        g.prune(now);
+                        pick_healthy_live_slot(&slots, rt.live_slot, &g, now)
+                    };
+                    if let Some((slot, provider, key)) = picked {
+                        rt.live_slot = slot;
+                        rt.active_key = Some((provider.effective_vendor().to_string(), key.clone()));
+                        rt.active_provider = Some(provider.label());
+                        rt.session_ready = false;
+                        rt.connect_started = Some(now);
+                        let tx = spawn_gemini_session(
+                            rt.cfg.id.clone(),
+                            provider,
+                            rt.cfg.clone(),
+                            key,
+                            cfg.web_search_enabled,
+                            Arc::clone(&rt.playback),
+                            event_tx.clone(),
+                        );
+                        rt.cmd_tx = Some(tx);
+                        return (
+                            format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}, first={first}) -> waking Gemini Live voice (slot#{slot})"),
+                            false,
+                        );
+                    }
+                } else {
+                    return (
+                        format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}, first={first}) -> queued for connecting Live session"),
+                        false,
+                    );
+                }
+            }
+            // Fallback to text brain only if no healthy Live Audio slot exists.
+            if cfg.text_providers().is_empty() {
+                return (
+                    format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}) dropped: no live or text provider"),
+                    false,
+                );
+            }
+            let tx = reaction_tx.clone();
+            let cfg_c = cfg.clone();
+            let agent_c = agent.clone();
+            let cache = cache_path.to_path_buf();
+            let id_c = npc_id.clone();
+            let health_c = Arc::clone(health);
+            tokio::spawn(async move {
+                let res = brain_reply(&cfg_c, &agent_c, &desc, None, &cache, Some(health_c)).await;
+                let _ = tx.send(ReactionMsg { npc_id: id_c, result: res }).await;
+            });
+            (
+                format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}, first={first}) -> text fallback dispatched"),
+                false,
+            )
         }
         "ON_PLAYER_INTERACT" => {
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
@@ -1534,6 +1629,12 @@ async fn run_npc_manager(
                                 let _ = tx.try_send(SessionCmd::Audio16(pre));
                             }
                         }
+                        if let Some(turn) = rt.pending_live_turn.take() {
+                            if let Some(tx) = &rt.cmd_tx {
+                                let _ = tx.try_send(SessionCmd::TextTurn(turn));
+                                eprintln!("[NPC_AI] [{npc_id}] flushed queued Live greeting turn");
+                            }
+                        }
                         write_status(
                             watcher.current(),
                             &runtimes,
@@ -1810,7 +1911,7 @@ async fn run_npc_manager(
                         let cur = watcher.current().clone();
                         let hook_addr = parse_hook_addr(&cur.pumpkin_hook_addr);
                         let (err, _spawned) = process_event(
-                            &ev, &cur, &mut runtimes, &targets, &pump_agents, hook_sock, hook_addr, &reaction_tx, &cache_path, &key_health
+                            &ev, &cur, &mut runtimes, &targets, &pump_agents, hook_sock, hook_addr, &reaction_tx, &event_tx, &cache_path, &key_health
                         ).await;
                         if !err.is_empty() {
                             eprintln!("[NPC_AI] {err}");
