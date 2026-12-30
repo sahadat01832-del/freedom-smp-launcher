@@ -489,173 +489,189 @@ fn apply_arm_swings(model: &GltfModel, locals: &mut [Mat4], swing_r: f32, swing_
     }
 }
 
-fn apply_gesture_overlay(model: &GltfModel, locals: &mut [Mat4], input: &AnimInput) {
+#[inline]
+fn rot_bone_opt(
+    locals: &mut [Mat4],
+    rest_rots: Option<&[Quat]>,
+    idx: Option<usize>,
+    x: f32,
+    y: f32,
+    z: f32,
+) {
+    if let Some(rr) = rest_rots {
+        rotate_bone_char(locals, rr, idx, x, y, z);
+    } else {
+        rotate_bone(locals, idx, x, y, z);
+    }
+}
+
+fn apply_gesture_overlay(
+    model: &GltfModel,
+    locals: &mut [Mat4],
+    input: &AnimInput,
+    rest_rots: Option<&[Quat]>,
+) {
     let bones = model.bone_map;
     let gt = input.gesture_time.max(0.0);
     let look_yaw = input.head_yaw.clamp(-60.0, 60.0).to_radians();
     let look_pitch = input.head_pitch.clamp(-45.0, 45.0).to_radians();
+    let mut r = |idx: Option<usize>, x: f32, y: f32, z: f32| {
+        rot_bone_opt(locals, rest_rots, idx, x, y, z);
+    };
 
     match input.gesture {
         Gesture::None => {}
         Gesture::Wave => {
             // Raise right arm & forearm high and wave side-to-side.
             let sway = (gt * 8.0).sin();
-            rotate_bone(locals, bones.shoulder_r, -0.10, 0.0, -0.22);
-            rotate_bone(locals, bones.arm_r, -0.35, 0.15, -1.75);
-            rotate_bone(locals, bones.forearm_r, -0.95, 0.0, sway * 0.42);
-            rotate_bone(locals, bones.hand_r, -0.15, 0.0, sway * 0.38);
-            rotate_bone(locals, bones.chest, -0.04, -0.10, 0.0);
-            rotate_bone(locals, bones.head, -0.04, 0.0, 0.10);
+            r(bones.shoulder_r, -0.10, 0.0, -0.22);
+            r(bones.arm_r, -0.35, 0.15, -1.75);
+            r(bones.forearm_r, -0.95, 0.0, sway * 0.42);
+            r(bones.hand_r, -0.15, 0.0, sway * 0.38);
+            r(bones.chest, -0.04, -0.10, 0.0);
+            r(bones.head, -0.04, 0.0, 0.10);
         }
         Gesture::Point => {
             // Extend right arm & forearm forward toward look target.
-            rotate_bone(locals, bones.shoulder_r, -0.12, -look_yaw * 0.2, -0.10);
-            rotate_bone(
-                locals,
-                bones.arm_r,
-                -1.48 + look_pitch * 0.55,
-                look_yaw * 0.55,
-                -0.68,
-            );
-            rotate_bone(locals, bones.forearm_r, 0.18, 0.0, 0.0);
-            rotate_bone(locals, bones.hand_r, 0.08, 0.0, 0.0);
-            rotate_bone(locals, bones.chest, 0.04, look_yaw * 0.25, 0.0);
+            r(bones.shoulder_r, -0.12, -look_yaw * 0.2, -0.10);
+            r(bones.arm_r, -1.48 + look_pitch * 0.55, look_yaw * 0.55, -0.68);
+            r(bones.forearm_r, 0.18, 0.0, 0.0);
+            r(bones.hand_r, 0.08, 0.0, 0.0);
+            r(bones.chest, 0.04, look_yaw * 0.25, 0.0);
         }
         Gesture::Guard => {
             // Both forearms raised defensively in front of the chest.
-            rotate_bone(locals, bones.hips, 0.10, 0.0, 0.0);
-            rotate_bone(locals, bones.spine, 0.10, 0.0, 0.0);
-            rotate_bone(locals, bones.chest, 0.08, -0.12, 0.0);
-            rotate_bone(locals, bones.shoulder_l, -0.12, 0.12, 0.0);
-            rotate_bone(locals, bones.shoulder_r, -0.12, -0.12, 0.0);
-            rotate_bone(locals, bones.arm_l, -0.92, -0.45, 0.28);
-            rotate_bone(locals, bones.arm_r, -0.98, 0.48, -0.28);
-            rotate_bone(locals, bones.forearm_l, -1.25, 0.0, 0.45);
-            rotate_bone(locals, bones.forearm_r, -1.30, 0.0, -0.45);
-            rotate_bone(locals, bones.hand_l, -0.25, 0.0, 0.18);
-            rotate_bone(locals, bones.hand_r, -0.25, 0.0, -0.18);
-            rotate_bone(locals, bones.shin_l, 0.18, 0.0, 0.0);
-            rotate_bone(locals, bones.shin_r, 0.22, 0.0, 0.0);
+            r(bones.hips, 0.10, 0.0, 0.0);
+            r(bones.spine, 0.10, 0.0, 0.0);
+            r(bones.chest, 0.08, -0.12, 0.0);
+            r(bones.shoulder_l, -0.12, 0.12, 0.0);
+            r(bones.shoulder_r, -0.12, -0.12, 0.0);
+            r(bones.arm_l, -0.92, -0.45, 0.28);
+            r(bones.arm_r, -0.98, 0.48, -0.28);
+            r(bones.forearm_l, -1.25, 0.0, 0.45);
+            r(bones.forearm_r, -1.30, 0.0, -0.45);
+            r(bones.hand_l, -0.25, 0.0, 0.18);
+            r(bones.hand_r, -0.25, 0.0, -0.18);
+            r(bones.shin_l, 0.18, 0.0, 0.0);
+            r(bones.shin_r, 0.22, 0.0, 0.0);
         }
         Gesture::Surrender => {
             // Both arms raised high overhead while retreating.
             let tremor = (gt * 5.2).sin() * 0.06;
-            rotate_bone(locals, bones.shoulder_l, -0.15, 0.0, 0.26);
-            rotate_bone(locals, bones.shoulder_r, -0.15, 0.0, -0.26);
-            rotate_bone(locals, bones.arm_l, -0.40, 0.0, 2.05 + tremor);
-            rotate_bone(locals, bones.arm_r, -0.40, 0.0, -2.05 - tremor);
-            rotate_bone(locals, bones.forearm_l, -0.45, 0.0, 0.18);
-            rotate_bone(locals, bones.forearm_r, -0.45, 0.0, -0.18);
-            rotate_bone(locals, bones.hand_l, 0.20, 0.0, 0.0);
-            rotate_bone(locals, bones.hand_r, 0.20, 0.0, 0.0);
-            rotate_bone(locals, bones.spine, -0.06, 0.0, tremor * 0.4);
+            r(bones.shoulder_l, -0.15, 0.0, 0.26);
+            r(bones.shoulder_r, -0.15, 0.0, -0.26);
+            r(bones.arm_l, -0.40, 0.0, 2.05 + tremor);
+            r(bones.arm_r, -0.40, 0.0, -2.05 - tremor);
+            r(bones.forearm_l, -0.45, 0.0, 0.18);
+            r(bones.forearm_r, -0.45, 0.0, -0.18);
+            r(bones.hand_l, 0.20, 0.0, 0.0);
+            r(bones.hand_r, 0.20, 0.0, 0.0);
+            r(bones.spine, -0.06, 0.0, tremor * 0.4);
         }
         Gesture::Clap => {
             // Rhythmic dual-forearm clap in front of chest.
             let clap = ((gt * TAU * 2.2).sin() * 0.5 + 0.5).powi(2);
-            rotate_bone(locals, bones.shoulder_l, -0.10, 0.16, 0.0);
-            rotate_bone(locals, bones.shoulder_r, -0.10, -0.16, 0.0);
-            rotate_bone(locals, bones.arm_l, -0.98, -0.42 - clap * 0.22, 0.35);
-            rotate_bone(locals, bones.arm_r, -0.98, 0.42 + clap * 0.22, -0.35);
-            rotate_bone(locals, bones.forearm_l, -0.82, -0.38 - clap * 0.40, 0.0);
-            rotate_bone(locals, bones.forearm_r, -0.82, 0.38 + clap * 0.40, 0.0);
-            rotate_bone(locals, bones.hand_l, 0.0, -0.22 - clap * 0.18, 0.0);
-            rotate_bone(locals, bones.hand_r, 0.0, 0.22 + clap * 0.18, 0.0);
-            rotate_bone(locals, bones.chest, 0.04 + clap * 0.03, 0.0, 0.0);
+            r(bones.shoulder_l, -0.10, 0.16, 0.0);
+            r(bones.shoulder_r, -0.10, -0.16, 0.0);
+            r(bones.arm_l, -0.98, -0.42 - clap * 0.22, 0.35);
+            r(bones.arm_r, -0.98, 0.42 + clap * 0.22, -0.35);
+            r(bones.forearm_l, -0.82, -0.38 - clap * 0.40, 0.0);
+            r(bones.forearm_r, -0.82, 0.38 + clap * 0.40, 0.0);
+            r(bones.hand_l, 0.0, -0.22 - clap * 0.18, 0.0);
+            r(bones.hand_r, 0.0, 0.22 + clap * 0.18, 0.0);
+            r(bones.chest, 0.04 + clap * 0.03, 0.0, 0.0);
         }
         Gesture::HighFive => {
             // Right hand raised forward-high toward interacting player.
             let bounce = (gt * 6.0).sin().max(0.0) * 0.08;
-            rotate_bone(locals, bones.shoulder_r, -0.16, 0.0, -0.18);
-            rotate_bone(locals, bones.arm_r, -1.65 - bounce, 0.12, -1.05);
-            rotate_bone(locals, bones.forearm_r, -0.68, 0.0, -0.15);
-            rotate_bone(locals, bones.hand_r, 0.32, 0.0, 0.0);
-            rotate_bone(locals, bones.chest, 0.06, -0.16, 0.0);
-            rotate_bone(locals, bones.head, -0.08, 0.0, 0.05);
+            r(bones.shoulder_r, -0.16, 0.0, -0.18);
+            r(bones.arm_r, -1.65 - bounce, 0.12, -1.05);
+            r(bones.forearm_r, -0.68, 0.0, -0.15);
+            r(bones.hand_r, 0.32, 0.0, 0.0);
+            r(bones.chest, 0.06, -0.16, 0.0);
+            r(bones.head, -0.08, 0.0, 0.05);
         }
         Gesture::Nod => {
             // Expressive affirmative double-nod on neck & head.
             let wave = (gt * 9.5).sin();
-            rotate_bone(locals, bones.neck, 0.12 + wave * 0.18, 0.0, 0.0);
-            rotate_bone(locals, bones.head, 0.10 + wave * 0.30, 0.0, 0.0);
+            r(bones.neck, 0.12 + wave * 0.18, 0.0, 0.0);
+            r(bones.head, 0.10 + wave * 0.30, 0.0, 0.0);
         }
         Gesture::ShakeHead => {
             // Expressive horizontal head shake.
             let wave = (gt * 10.5).sin();
-            rotate_bone(locals, bones.neck, 0.0, wave * 0.22, 0.0);
-            rotate_bone(locals, bones.head, 0.0, wave * 0.44, 0.0);
+            r(bones.neck, 0.0, wave * 0.22, 0.0);
+            r(bones.head, 0.0, wave * 0.44, 0.0);
         }
         Gesture::PunchL => {
             // Crisp left punch with torso counter-twist.
             let p = ((gt * 7.0) % 1.0 * PI).sin();
-            rotate_bone(locals, bones.hips, 0.05, -p * 0.22, 0.0);
-            rotate_bone(locals, bones.spine, 0.08, -p * 0.22, 0.0);
-            rotate_bone(locals, bones.chest, 0.06, -p * 0.35, 0.0);
-            rotate_bone(locals, bones.shoulder_l, -p * 0.24, p * 0.18, 0.0);
-            rotate_bone(locals, bones.arm_l, -1.45 * p, p * 0.22, 0.55 * p);
-            rotate_bone(locals, bones.forearm_l, -0.15 - (1.0 - p) * 0.95, 0.0, 0.0);
-            rotate_bone(locals, bones.hand_l, -p * 0.20, 0.0, 0.0);
-            // Opposite guard tuck on right arm.
-            rotate_bone(locals, bones.arm_r, -0.55 * p, 0.0, 0.0);
-            rotate_bone(locals, bones.forearm_r, -0.95 * p, 0.0, 0.0);
+            r(bones.hips, 0.05, -p * 0.22, 0.0);
+            r(bones.spine, 0.08, -p * 0.22, 0.0);
+            r(bones.chest, 0.06, -p * 0.35, 0.0);
+            r(bones.shoulder_l, -p * 0.24, p * 0.18, 0.0);
+            r(bones.arm_l, -1.45 * p, p * 0.22, 0.55 * p);
+            r(bones.forearm_l, -0.15 - (1.0 - p) * 0.95, 0.0, 0.0);
+            r(bones.hand_l, -p * 0.20, 0.0, 0.0);
+            r(bones.arm_r, -0.55 * p, 0.0, 0.0);
+            r(bones.forearm_r, -0.95 * p, 0.0, 0.0);
         }
         Gesture::PunchR => {
             // Crisp right punch with torso counter-twist.
             let p = ((gt * 7.0) % 1.0 * PI).sin();
-            rotate_bone(locals, bones.hips, 0.05, p * 0.22, 0.0);
-            rotate_bone(locals, bones.spine, 0.08, p * 0.22, 0.0);
-            rotate_bone(locals, bones.chest, 0.06, p * 0.35, 0.0);
-            rotate_bone(locals, bones.shoulder_r, -p * 0.24, -p * 0.18, 0.0);
-            rotate_bone(locals, bones.arm_r, -1.45 * p, -p * 0.22, -0.55 * p);
-            rotate_bone(locals, bones.forearm_r, -0.15 - (1.0 - p) * 0.95, 0.0, 0.0);
-            rotate_bone(locals, bones.hand_r, -p * 0.20, 0.0, 0.0);
-            // Opposite guard tuck on left arm.
-            rotate_bone(locals, bones.arm_l, -0.55 * p, 0.0, 0.0);
-            rotate_bone(locals, bones.forearm_l, -0.95 * p, 0.0, 0.0);
+            r(bones.hips, 0.05, p * 0.22, 0.0);
+            r(bones.spine, 0.08, p * 0.22, 0.0);
+            r(bones.chest, 0.06, p * 0.35, 0.0);
+            r(bones.shoulder_r, -p * 0.24, -p * 0.18, 0.0);
+            r(bones.arm_r, -1.45 * p, -p * 0.22, -0.55 * p);
+            r(bones.forearm_r, -0.15 - (1.0 - p) * 0.95, 0.0, 0.0);
+            r(bones.hand_r, -p * 0.20, 0.0, 0.0);
+            r(bones.arm_l, -0.55 * p, 0.0, 0.0);
+            r(bones.forearm_l, -0.95 * p, 0.0, 0.0);
         }
         Gesture::Bow => {
             // Polite forward bow from hips/spine/chest with lowered head.
             let hold = (gt * 1.8).min(1.0);
             let env = hold * (2.0 - hold);
-            rotate_bone(locals, bones.hips, 0.22 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.spine, 0.30 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.chest, 0.26 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.neck, 0.14 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.head, 0.22 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.arm_l, 0.18 * env, -0.12 * env, 0.0);
-            rotate_bone(locals, bones.arm_r, 0.18 * env, 0.12 * env, 0.0);
-            rotate_bone(locals, bones.forearm_l, -0.18 * env, 0.0, 0.0);
-            rotate_bone(locals, bones.forearm_r, -0.18 * env, 0.0, 0.0);
+            r(bones.hips, 0.22 * env, 0.0, 0.0);
+            r(bones.spine, 0.30 * env, 0.0, 0.0);
+            r(bones.chest, 0.26 * env, 0.0, 0.0);
+            r(bones.neck, 0.14 * env, 0.0, 0.0);
+            r(bones.head, 0.22 * env, 0.0, 0.0);
+            r(bones.arm_l, 0.18 * env, -0.12 * env, 0.0);
+            r(bones.arm_r, 0.18 * env, 0.12 * env, 0.0);
+            r(bones.forearm_l, -0.18 * env, 0.0, 0.0);
+            r(bones.forearm_r, -0.18 * env, 0.0, 0.0);
         }
         Gesture::Cheer => {
             // Energetic double-arm cheer pump with gentle bounce.
             let pump = (gt * 8.5).sin();
             let bounce = pump.abs();
-            rotate_bone(locals, bones.shoulder_l, -0.14, 0.0, 0.24);
-            rotate_bone(locals, bones.shoulder_r, -0.14, 0.0, -0.24);
-            rotate_bone(locals, bones.arm_l, -0.35 - bounce * 0.18, 0.0, 1.95 + pump * 0.18);
-            rotate_bone(locals, bones.arm_r, -0.35 - bounce * 0.18, 0.0, -1.95 - pump * 0.18);
-            rotate_bone(locals, bones.forearm_l, -0.38 - bounce * 0.32, 0.0, 0.18);
-            rotate_bone(locals, bones.forearm_r, -0.38 - bounce * 0.32, 0.0, -0.18);
-            rotate_bone(locals, bones.hand_l, 0.22, 0.0, pump * 0.18);
-            rotate_bone(locals, bones.hand_r, 0.22, 0.0, -pump * 0.18);
-            rotate_bone(locals, bones.chest, -0.10 - bounce * 0.05, 0.0, 0.0);
-            rotate_bone(locals, bones.head, -0.12, 0.0, (gt * 4.25).sin() * 0.08);
-            rotate_bone(locals, bones.shin_l, bounce * 0.18, 0.0, 0.0);
-            rotate_bone(locals, bones.shin_r, bounce * 0.18, 0.0, 0.0);
+            r(bones.shoulder_l, -0.14, 0.0, 0.24);
+            r(bones.shoulder_r, -0.14, 0.0, -0.24);
+            r(bones.arm_l, -0.35 - bounce * 0.18, 0.0, 1.95 + pump * 0.18);
+            r(bones.arm_r, -0.35 - bounce * 0.18, 0.0, -1.95 - pump * 0.18);
+            r(bones.forearm_l, -0.38 - bounce * 0.32, 0.0, 0.18);
+            r(bones.forearm_r, -0.38 - bounce * 0.32, 0.0, -0.18);
+            r(bones.hand_l, 0.22, 0.0, pump * 0.18);
+            r(bones.hand_r, 0.22, 0.0, -pump * 0.18);
+            r(bones.chest, -0.10 - bounce * 0.05, 0.0, 0.0);
+            r(bones.head, -0.12, 0.0, (gt * 4.25).sin() * 0.08);
+            r(bones.shin_l, bounce * 0.18, 0.0, 0.0);
+            r(bones.shin_r, bounce * 0.18, 0.0, 0.0);
         }
         Gesture::Think => {
             // Right hand raised thoughtfully to chin, left arm supporting elbow, tilted head.
             let sway = (gt * 1.4).sin() * 0.04;
-            rotate_bone(locals, bones.shoulder_r, -0.10, -0.12, 0.0);
-            rotate_bone(locals, bones.arm_r, -1.05, 0.35, -0.28);
-            rotate_bone(locals, bones.forearm_r, -1.48, 0.0, -0.18);
-            rotate_bone(locals, bones.hand_r, -0.22, 0.18, 0.12);
-            rotate_bone(locals, bones.arm_l, -0.62, -0.45, 0.24);
-            rotate_bone(locals, bones.forearm_l, -1.05, -0.22, 0.0);
-            rotate_bone(locals, bones.chest, 0.04, -0.08, sway);
-            rotate_bone(locals, bones.neck, 0.08, 0.0, 0.12 + sway * 0.5);
-            rotate_bone(locals, bones.head, 0.12, -0.14 + sway, 0.18);
+            r(bones.shoulder_r, -0.10, -0.12, 0.0);
+            r(bones.arm_r, -1.05, 0.35, -0.28);
+            r(bones.forearm_r, -1.48, 0.0, -0.18);
+            r(bones.hand_r, -0.22, 0.18, 0.12);
+            r(bones.arm_l, -0.62, -0.45, 0.24);
+            r(bones.forearm_l, -1.05, -0.22, 0.0);
+            r(bones.chest, 0.04, -0.08, sway);
+            r(bones.neck, 0.08, 0.0, 0.12 + sway * 0.5);
+            r(bones.head, 0.12, -0.14 + sway, 0.18);
         }
     }
 }
@@ -925,7 +941,8 @@ pub fn sample_joint_matrices_with_flow(
             }
             apply_head_look(model, &mut locals, input.head_yaw, input.head_pitch);
             if !matched_gesture_clip && input.gesture != Gesture::None {
-                apply_gesture_overlay(model, &mut locals, input);
+                let rr = is_bip001_rig(model).then(|| rest_global_rotations(model));
+                apply_gesture_overlay(model, &mut locals, input, rr.as_deref());
             }
             if input.swing > 0.0 || input.swing_left > 0.0 {
                 apply_arm_swings(model, &mut locals, input.swing, input.swing_left);
@@ -978,6 +995,9 @@ pub fn sample_joint_matrices_with_flow(
         rotate_bone_char(&mut locals, &rr, bones.neck, -pitch * 0.20, yaw * 0.30, 0.0);
         rotate_bone_char(&mut locals, &rr, bones.head, -pitch * 0.35, yaw * 0.50, 0.0);
         rotate_bone_char(&mut locals, &rr, bones.spine, breathe * 0.6, torso_twist * 0.4, 0.0);
+        if input.gesture != Gesture::None {
+            apply_gesture_overlay(model, &mut locals, input, Some(&rr));
+        }
         apply_secondary_flow(model, &mut locals, input, flow);
         return skin_matrices(model, &locals);
     }
@@ -1066,7 +1086,7 @@ pub fn sample_joint_matrices_with_flow(
 
     // 7. Expressive gesture overlay.
     if input.gesture != Gesture::None {
-        apply_gesture_overlay(model, &mut locals, input);
+        apply_gesture_overlay(model, &mut locals, input, None);
     }
 
     // 8. Dual-arm swing (right mainhand & left offhand).
@@ -1430,6 +1450,72 @@ mod tests {
             assert!(m.roll_z.abs() <= STATIC_MAX_ROLL_RAD + 1e-6);
             assert!(m.yaw_y.abs() <= STATIC_MAX_YAW_RAD + 1e-6);
             assert!((0.97..=1.03).contains(&m.breathe_scale));
+        }
+    }
+
+    #[test]
+    fn bip001_rig_applies_all_gestures_and_stays_finite() {
+        let mut model = make_humanoid_rig();
+        model.joint_names = vec![
+            "Bip001Pelvis_0115",
+            "Bip001Spine_0223",
+            "Bip001Spine2_0321",
+            "Bip001Neck_0332",
+            "Bip001Head_0343",
+            "Bip001LClavicle_067",
+            "Bip001LUpperArm_068",
+            "Bip001LForearm_069",
+            "Bip001LHand_070",
+            "Bip001RClavicle_0119",
+            "Bip001RUpperArm_0120",
+            "Bip001RForearm_0121",
+            "Bip001RHand_0122",
+            "Bip001LThigh_0278",
+            "Bip001LCalf_0280",
+            "Bip001LFoot_0281",
+            "Bip001RThigh_0293",
+            "Bip001RCalf_0294",
+            "Bip001RFoot_0295",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        // Rotate rest poses to simulate 3ds Max Bip001 X-down local bone axes.
+        for m in &mut model.rest_local {
+            *m = Mat4::from_quat(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2));
+        }
+        model.bone_map = fuzzy_bone_map(&model.joint_names);
+        let base = sample_joint_matrices(&model, &AnimInput::default());
+        for g in [
+            Gesture::Wave,
+            Gesture::Point,
+            Gesture::Guard,
+            Gesture::Surrender,
+            Gesture::Clap,
+            Gesture::HighFive,
+            Gesture::Nod,
+            Gesture::ShakeHead,
+            Gesture::PunchL,
+            Gesture::PunchR,
+            Gesture::Bow,
+            Gesture::Cheer,
+            Gesture::Think,
+        ] {
+            let mats = sample_joint_matrices(
+                &model,
+                &AnimInput {
+                    gesture: g,
+                    gesture_time: 0.35,
+                    time: 0.35,
+                    ..AnimInput::default()
+                },
+            );
+            assert_eq!(mats.len(), base.len());
+            assert!(mats.iter().all(|m| m.is_finite()), "non-finite matrix for {g:?}");
+            assert!(
+                mats.iter().zip(base.iter()).any(|(a, b)| !a.abs_diff_eq(*b, 1e-3)),
+                "gesture {g:?} did not move any Bip001 bone"
+            );
         }
     }
 
