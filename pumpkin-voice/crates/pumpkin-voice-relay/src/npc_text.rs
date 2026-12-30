@@ -81,11 +81,19 @@ fn redact_all(text: &str, keys: &[String]) -> String {
     out
 }
 
-fn build_gemini_text_body(model: &str, system: &str, user: &str, use_web: bool) -> Value {
+fn build_gemini_text_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    use_web: bool,
+    include_thinking: bool,
+) -> Value {
     let mut generation_config = json!({"temperature": 0.85, "maxOutputTokens": 420});
     // Objective 1: flash-lite text brain skips hidden thinking so replies
     // land crisp and fast instead of burning latency on thought tokens.
-    if model.contains("flash-lite") {
+    // Some API deployments reject thinkingConfig with HTTP 400 (verified
+    // live on A6+); callers retry once with `include_thinking=false`.
+    if include_thinking && model.contains("flash-lite") {
         generation_config["thinkingConfig"] = json!({"thinkingBudget": 0});
     }
     let mut body = json!({
@@ -108,9 +116,10 @@ async fn gemini_generate_with_model(
     system: &str,
     user: &str,
     use_web: bool,
+    include_thinking: bool,
 ) -> Result<String, (u16, String)> {
     let url = format!("{base}/models/{model}:generateContent");
-    let body = build_gemini_text_body(model, system, user, use_web);
+    let body = build_gemini_text_body(model, system, user, use_web, include_thinking);
     let (status, resp) = request(
         "POST",
         &url,
@@ -167,7 +176,9 @@ async fn gemini_generate(
             .to_string()
     };
     let mut model = provider.effective_model();
-    let mut res = gemini_generate_with_model(&base, &model, key, system, user, use_web).await;
+    let mut thinking = true;
+    let mut res =
+        gemini_generate_with_model(&base, &model, key, system, user, use_web, thinking).await;
 
     // Auto-fallback for deprecated Gemini 2.5 models returning 404 for newer keys.
     if let Err((404, ref msg)) = res {
@@ -181,7 +192,19 @@ async fn gemini_generate(
                 redact_all(msg, &[key.to_string()])
             );
             model = DEFAULT_GEMINI_TEXT_MODEL.to_string();
-            res = gemini_generate_with_model(&base, &model, key, system, user, use_web).await;
+            res = gemini_generate_with_model(&base, &model, key, system, user, use_web, thinking)
+                .await;
+        }
+    }
+
+    // Live-verified: some deployments reject thinkingConfig (HTTP 400).
+    // Retry once without it so the text brain never hard-fails on this.
+    if thinking && model.contains("flash-lite") {
+        if let Err((400, _)) = res {
+            eprintln!("[NPC_AI] WARN model={model} thinkingConfig HTTP 400; retrying without thinking");
+            thinking = false;
+            res = gemini_generate_with_model(&base, &model, key, system, user, use_web, thinking)
+                .await;
         }
     }
 
@@ -190,7 +213,8 @@ async fn gemini_generate(
         if let Err((code, _)) = res {
             if matches!(code, 400 | 403 | 429) {
                 eprintln!("[NPC_AI] WARN model={model} google_search HTTP {code}; retrying without search");
-                res = gemini_generate_with_model(&base, &model, key, system, user, false).await;
+                res = gemini_generate_with_model(&base, &model, key, system, user, false, thinking)
+                    .await;
             }
         }
     }
@@ -784,12 +808,17 @@ mod tests {
 
     #[test]
     fn flash_lite_text_body_disables_thinking() {
-        let body = build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false);
+        let body = build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false, true);
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             json!(0)
         );
-        let other = build_gemini_text_body("gemini-2.5-flash", "sys", "hi", false);
+        let no_thinking =
+            build_gemini_text_body("gemini-3.5-flash-lite", "sys", "hi", false, false);
+        assert!(no_thinking["generationConfig"]
+            .get("thinkingConfig")
+            .is_none());
+        let other = build_gemini_text_body("gemini-2.5-flash", "sys", "hi", false, true);
         assert!(other["generationConfig"].get("thinkingConfig").is_none());
     }
 
