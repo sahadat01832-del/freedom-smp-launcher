@@ -860,6 +860,55 @@ fn resolve_action_player(cmd: &str, payload: &mut Value, last_speaker: Option<&s
     }
 }
 
+fn normalize_live_action(
+    raw_cmd: &str,
+    args: &Value,
+    agent: &NpcEntry,
+    last_speaker: Option<&str>,
+) -> (String, Value) {
+    let mut cmd = raw_cmd.trim().to_ascii_lowercase();
+    let mut payload = args.clone();
+    if !payload.is_object() {
+        payload = json!({});
+    }
+    match cmd.as_str() {
+        "guard" | "block" | "defend" => {
+            cmd = "gesture".to_string();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("gesture".into(), json!("guard"));
+            }
+        }
+        "go_home" | "go_spawn" | "return_home" | "return_spawn" | "home" => {
+            cmd = "move_to".to_string();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("x".into(), json!(agent.position.x));
+                obj.insert("y".into(), json!(agent.position.y));
+                obj.insert("z".into(), json!(agent.position.z));
+            }
+        }
+        "move_to" => {
+            let valid_xyz = payload.get("x").and_then(Value::as_f64).is_some_and(f64::is_finite)
+                && payload.get("y").and_then(Value::as_f64).is_some_and(f64::is_finite)
+                && payload.get("z").and_then(Value::as_f64).is_some_and(f64::is_finite);
+            if !valid_xyz {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("x".into(), json!(agent.position.x));
+                    obj.insert("y".into(), json!(agent.position.y));
+                    obj.insert("z".into(), json!(agent.position.z));
+                }
+            }
+        }
+        _ => {}
+    }
+    resolve_action_player(&cmd, &mut payload, last_speaker);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("cmd".into(), json!(cmd));
+        obj.insert("tag".into(), json!(agent.effective_tag()));
+        obj.insert("name".into(), json!(agent.name));
+    }
+    (cmd, payload)
+}
+
 async fn execute_live_action(
     hook_sock: Option<&tokio::net::UdpSocket>,
     hook_addr: Option<SocketAddr>,
@@ -867,32 +916,33 @@ async fn execute_live_action(
     args: &Value,
     last_speaker: Option<&str>,
 ) {
-    let Some(cmd) = args.get("cmd").and_then(Value::as_str) else {
+    let Some(raw_cmd) = args.get("cmd").and_then(Value::as_str) else {
         return;
     };
-    let cmd = cmd.trim().to_ascii_lowercase();
+    let check_cmd = raw_cmd.trim().to_ascii_lowercase();
     if !agent.free_will_actions
-        && !matches!(cmd.as_str(), "look_at" | "status" | "stop")
+        && !matches!(check_cmd.as_str(), "look_at" | "status" | "stop")
     {
         return;
     }
-    let mut payload = args.clone();
-    resolve_action_player(&cmd, &mut payload, last_speaker);
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("cmd".into(), json!(cmd));
-        obj.insert("tag".into(), json!(agent.effective_tag()));
-        obj.insert("name".into(), json!(agent.name));
+    let (cmd, payload) = normalize_live_action(raw_cmd, args, agent, last_speaker);
+    let target_p = payload.get("player").and_then(Value::as_str).unwrap_or("");
+    let gesture = payload.get("gesture").and_then(Value::as_str).unwrap_or("");
+    if cmd == "move_to" {
+        let x = payload.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = payload.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+        let z = payload.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+        eprintln!("[NPC_AI] [{}] action cmd=move_to ({x:.1},{y:.1},{z:.1})", agent.id);
+    } else {
+        eprintln!(
+            "[NPC_AI] [{}] action cmd={cmd}{}{}{}{}",
+            agent.id,
+            if target_p.is_empty() { "" } else { " player=" },
+            target_p,
+            if gesture.is_empty() { "" } else { " gesture=" },
+            gesture
+        );
     }
-    let target_p = payload
-        .get("player")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    eprintln!(
-        "[NPC_AI] [{}] action cmd={cmd}{}{}",
-        agent.id,
-        if target_p.is_empty() { "" } else { " player=" },
-        target_p
-    );
     send_pumpkin_hook(hook_sock, hook_addr, &payload).await;
 }
 
@@ -2155,6 +2205,36 @@ mod tests {
         let mut d = json!({"cmd": "gesture", "gesture": "wave"});
         resolve_action_player("gesture", &mut d, Some("DON_GAMER"));
         assert!(d.get("player").is_none());
+    }
+
+    #[test]
+    fn normalize_live_action_handles_guard_spawn_and_missing_coords() {
+        let cfg = crate::npc_config::parse_config(
+            r#"{"enabled":true,"agents":[{"id":"chisa","name":"Chisa","position":{"x":3.5,"y":65.0,"z":43.5,"dim":0}}]}"#,
+        )
+        .unwrap();
+        let agent = &cfg.agents[0];
+
+        let (c1, p1) = normalize_live_action("guard", &json!({"cmd":"guard"}), agent, None);
+        assert_eq!(c1, "gesture");
+        assert_eq!(p1["gesture"], "guard");
+
+        let (c2, p2) = normalize_live_action("go_spawn", &json!({"cmd":"go_spawn"}), agent, None);
+        assert_eq!(c2, "move_to");
+        assert_eq!(p2["x"], 3.5);
+        assert_eq!(p2["y"], 65.0);
+        assert_eq!(p2["z"], 43.5);
+
+        let (c3, p3) = normalize_live_action("move_to", &json!({"cmd":"move_to"}), agent, None);
+        assert_eq!(c3, "move_to");
+        assert_eq!(p3["x"], 3.5);
+        assert_eq!(p3["y"], 65.0);
+        assert_eq!(p3["z"], 43.5);
+
+        let (c4, p4) = normalize_live_action("move_to", &json!({"cmd":"move_to","x":10.0,"y":64.0,"z":20.0}), agent, None);
+        assert_eq!(c4, "move_to");
+        assert_eq!(p4["x"], 10.0);
+        assert_eq!(p4["z"], 20.0);
     }
 
     #[test]
