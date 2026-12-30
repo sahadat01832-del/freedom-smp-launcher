@@ -8,7 +8,7 @@ use glam::{Mat4, Vec3};
 use gltf::animation::util::ReadOutputs;
 
 pub const MAX_JOINTS: usize = 64;
-pub const MAX_SECONDARY_BONES: usize = 8;
+pub const MAX_SECONDARY_BONES: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -201,7 +201,7 @@ fn is_secondary_flow_bone(name: &str) -> bool {
     }
     const KEYS: &[&str] = &[
         "hair", "ponytail", "twintail", "bangs", "ahoge", "braid", "skirt", "dress", "ribbon",
-        "cape", "cloth", "frill", "tail",
+        "cape", "cloth", "frill", "tail", "piao",
     ];
     if KEYS.iter().any(|k| l.contains(k)) {
         return true;
@@ -214,7 +214,7 @@ fn is_secondary_flow_bone(name: &str) -> bool {
 }
 
 fn classify_secondary_bone(raw: &str, tokens: &[String]) -> Option<bool> {
-    // Returns Some(true) for hair, Some(false) for skirt/cloth/ribbon, None otherwise.
+    // Returns Some(true) for hair, Some(false) for skirt/cloth/ribbon/piao, None otherwise.
     let lower = raw.to_ascii_lowercase();
     if lower.contains("ik")
         || tokens
@@ -240,11 +240,12 @@ fn classify_secondary_bone(raw: &str, tokens: &[String]) -> Option<bool> {
         || tokens.iter().any(|t| {
             matches!(
                 t.as_str(),
-                "skirt" | "dress" | "ribbon" | "cape" | "cloth" | "frill" | "tail"
+                "skirt" | "dress" | "ribbon" | "cape" | "cloth" | "frill" | "tail" | "piao"
             )
         })
         || lower.contains("skirt")
         || lower.contains("ribbon")
+        || lower.contains("piao")
     {
         return Some(false);
     }
@@ -270,16 +271,44 @@ fn choose_kept_joints(doc: &gltf::Document, old_joints: &[usize]) -> Vec<usize> 
             parent[child.index()] = node.index();
         }
     }
+    let joint_names: Vec<String> = old_joints
+        .iter()
+        .map(|&j| {
+            doc.nodes()
+                .nth(j)
+                .and_then(|n| n.name().map(str::to_string))
+                .unwrap_or_default()
+        })
+        .collect();
     let joint_set: HashSet<usize> = old_joints.iter().copied().collect();
     let mut keep: HashSet<usize> = HashSet::new();
-    for &j in old_joints {
-        let name = doc
-            .nodes()
-            .nth(j)
-            .and_then(|n| n.name().map(str::to_string))
-            .unwrap_or_default();
-        if is_core_bone(&name) {
-            // Keep this core bone and its joint ancestors.
+
+    // 1. Always keep every matched primary humanoid bone + its joint ancestors first
+    //    so fingers/twists/muscle helpers can never crowd out limbs or head.
+    let pre_map = fuzzy_bone_map(&joint_names);
+    let primary_indices: [Option<usize>; 19] = [
+        pre_map.hips,
+        pre_map.spine,
+        pre_map.chest,
+        pre_map.neck,
+        pre_map.head,
+        pre_map.shoulder_l,
+        pre_map.shoulder_r,
+        pre_map.arm_l,
+        pre_map.arm_r,
+        pre_map.forearm_l,
+        pre_map.forearm_r,
+        pre_map.hand_l,
+        pre_map.hand_r,
+        pre_map.leg_l,
+        pre_map.leg_r,
+        pre_map.shin_l,
+        pre_map.shin_r,
+        pre_map.foot_l,
+        pre_map.foot_r,
+    ];
+    for pos in primary_indices.into_iter().flatten() {
+        if let Some(&j) = old_joints.get(pos) {
             let mut cur = j;
             let mut guard = 0;
             while cur != usize::MAX && guard < 1024 && joint_set.contains(&cur) {
@@ -289,28 +318,88 @@ fn choose_kept_joints(doc: &gltf::Document, old_joints: &[usize]) -> Vec<usize> 
             }
         }
     }
+
+    // Fallback to keyword match if the rig didn't map cleanly via fuzzy_bone_map.
+    if keep.is_empty() {
+        for (pos, &j) in old_joints.iter().enumerate() {
+            if is_core_bone(&joint_names[pos]) {
+                let mut cur = j;
+                let mut guard = 0;
+                while cur != usize::MAX && guard < 1024 && joint_set.contains(&cur) {
+                    keep.insert(cur);
+                    cur = parent[cur];
+                    guard += 1;
+                }
+            }
+        }
+    }
     if keep.is_empty() {
         return old_joints[..MAX_JOINTS].to_vec();
     }
-    // Prioritize secondary flow bones (hair / skirt / ribbon) before generic extras
-    // so rigs > 64 joints keep natural cloth/hair motion within MAX_JOINTS.
-    for &j in old_joints {
-        if keep.len() >= MAX_JOINTS {
-            break;
-        }
+
+    // 2. Prioritize secondary flow root bones (hair / skirt / piao / ribbon) attached
+    //    directly under a kept core bone, evenly balanced between skirt, hair, and piao.
+    let mut skirt_roots = Vec::new();
+    let mut hair_roots = Vec::new();
+    let mut piao_roots = Vec::new();
+    for (pos, &j) in old_joints.iter().enumerate() {
         if keep.contains(&j) {
             continue;
         }
-        let name = doc
-            .nodes()
-            .nth(j)
-            .and_then(|n| n.name().map(str::to_string))
-            .unwrap_or_default();
-        if is_secondary_flow_bone(&name) {
-            keep.insert(j);
+        let nm = &joint_names[pos];
+        if !is_secondary_flow_bone(nm) {
+            continue;
+        }
+        let p = parent[j];
+        if p == usize::MAX || !keep.contains(&p) {
+            continue;
+        }
+        let l = nm.to_ascii_lowercase();
+        if l.contains("skirt") || l.contains("dress") || nm.contains("スカート") {
+            skirt_roots.push(j);
+        } else if l.contains("hair") || l.contains("ponytail") || l.contains("twintail") || nm.contains("髪") {
+            hair_roots.push(j);
+        } else {
+            piao_roots.push(j);
         }
     }
-    // Fill remaining slots with parents-then-children.
+    for j in skirt_roots.into_iter().take(12) {
+        if keep.len() >= MAX_JOINTS {
+            break;
+        }
+        keep.insert(j);
+    }
+    for j in hair_roots.into_iter().take(16) {
+        if keep.len() >= MAX_JOINTS {
+            break;
+        }
+        keep.insert(j);
+    }
+    for j in piao_roots.into_iter().take(16) {
+        if keep.len() >= MAX_JOINTS {
+            break;
+        }
+        keep.insert(j);
+    }
+    // 3. Any remaining secondary flow bones (2nd-level chain joints under kept roots).
+    let mut changed = true;
+    while changed && keep.len() < MAX_JOINTS {
+        changed = false;
+        for (pos, &j) in old_joints.iter().enumerate() {
+            if keep.len() >= MAX_JOINTS {
+                break;
+            }
+            if keep.contains(&j) || !is_secondary_flow_bone(&joint_names[pos]) {
+                continue;
+            }
+            let p = parent[j];
+            if p != usize::MAX && keep.contains(&p) {
+                keep.insert(j);
+                changed = true;
+            }
+        }
+    }
+    // 4. Fill remaining slots with parents-then-children.
     let mut changed = true;
     while changed && keep.len() < MAX_JOINTS {
         changed = false;
@@ -454,6 +543,25 @@ fn is_ignored_accessory_bone(raw: &str, tokens: &[String]) -> bool {
     ];
     let lower = raw.to_ascii_lowercase();
     if IGNORED_JP.iter().any(|k| raw.contains(k) || lower.contains(k)) {
+        return true;
+    }
+    // Skip Bip001/UE/WuWa twist & corrective helper bones (e.g. `Bip001LForeTwist`,
+    // `Bip001_L_Elbow_F`, `Bip001_R_Knee_B`, `Bip001_Leg_L_M`, `Bip001_L_Calf_0285`).
+    if lower.contains("twist")
+        || lower.contains("elbow_f")
+        || lower.contains("elbow_b")
+        || lower.contains("knee_f")
+        || lower.contains("knee_b")
+        || lower.contains("leg_l_m")
+        || lower.contains("leg_l_f")
+        || lower.contains("leg_l_b")
+        || lower.contains("leg_r_m")
+        || lower.contains("leg_r_f")
+        || lower.contains("leg_r_b")
+        || lower.contains("_l_calf")
+        || lower.contains("_r_calf")
+        || lower.contains("bone_chest")
+    {
         return true;
     }
     tokens.iter().any(|t| {
@@ -913,11 +1021,20 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
                     let jold = joints_old[i];
                     let mut mapped = [0u32; 4];
                     let mut wt = [0f32; 4];
+                    let mut used = 0usize;
                     for k in 0..4 {
-                        let old = jold[k] as usize;
+                        let w = weights.get(i).map_or(0.0, |ww| ww[k]).max(0.0);
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        // glTF JOINTS_0 indexes into `skin.joints()`, NOT raw node indices.
+                        let old_node = old_joints
+                            .get(jold[k] as usize)
+                            .copied()
+                            .unwrap_or(usize::MAX);
                         // Extra bone remapped to nearest kept ancestor joint.
-                        let new_idx = old_to_new.get(&old).copied().unwrap_or_else(|| {
-                            let mut cur = old;
+                        let new_idx = old_to_new.get(&old_node).copied().unwrap_or_else(|| {
+                            let mut cur = old_node;
                             let mut guard = 0usize;
                             while cur != usize::MAX && guard < 1024 {
                                 if let Some(&idx) = old_to_new.get(&cur) {
@@ -927,9 +1044,14 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfModel, String> {
                                 guard += 1;
                             }
                             0
-                        });
-                        mapped[k] = new_idx as u32;
-                        wt[k] = weights.get(i).map_or(0.0, |w| w[k]);
+                        }) as u32;
+                        if let Some(pos) = (0..used).find(|&u| mapped[u] == new_idx) {
+                            wt[pos] += w;
+                        } else if used < 4 {
+                            mapped[used] = new_idx;
+                            wt[used] = w;
+                            used += 1;
+                        }
                     }
                     (mapped, normalize_weights(wt))
                 } else {
@@ -1254,5 +1376,185 @@ mod tests {
         assert_eq!(m.hair_bones(), &[Some(2), Some(3), Some(4), Some(10)]);
         assert_eq!(m.skirt_bones(), &[Some(7), Some(8), Some(9)]);
         assert!(m.has_secondary_flow());
+    }
+
+    #[test]
+    fn bone_map_matches_bip001_numbered_and_piao_names() {
+        let names = s(&[
+            "Bip001_04",
+            "Bip001Pelvis_0115",
+            "Bip001Spine_0223",
+            "Bip001Spine1_0310",
+            "Bip001Spine2_0321",
+            "Bip001LClavicle_067",
+            "Bip001LUpperArm_068",
+            "Bip001LForearm_069",
+            "Bip001LHand_070",
+            "Bip001LForeTwist_088",
+            "Bip001_L_Elbow_F_091",
+            "Bip001RClavicle_0119",
+            "Bip001RUpperArm_0120",
+            "Bip001RForearm_0121",
+            "Bip001RHand_0122",
+            "Bip001Neck_0332",
+            "Bip001Head_0343",
+            "Bip001LThigh_0278",
+            "Bip001LCalf_0280",
+            "Bip001LFoot_0281",
+            "Bip001_L_Calf_0285",
+            "Bip001_Leg_L_M_0289",
+            "Bip001RThigh_0293",
+            "Bip001RCalf_0294",
+            "Bip001RFoot_0295",
+            "Bone_Skirt021_L_0243",
+            "Bone_Piao026_R_0240",
+            "Bone_Hair001_M_093",
+        ]);
+        let m = fuzzy_bone_map(&names);
+        assert_eq!(m.hips, Some(1));
+        assert_eq!(m.spine, Some(2));
+        assert_eq!(m.chest, Some(4));
+        assert_eq!(m.shoulder_l, Some(5));
+        assert_eq!(m.arm_l, Some(6));
+        assert_eq!(m.forearm_l, Some(7));
+        assert_eq!(m.hand_l, Some(8));
+        assert_eq!(m.shoulder_r, Some(11));
+        assert_eq!(m.arm_r, Some(12));
+        assert_eq!(m.forearm_r, Some(13));
+        assert_eq!(m.hand_r, Some(14));
+        assert_eq!(m.neck, Some(15));
+        assert_eq!(m.head, Some(16));
+        assert_eq!(m.leg_l, Some(17));
+        assert_eq!(m.shin_l, Some(18));
+        assert_eq!(m.foot_l, Some(19));
+        assert_eq!(m.leg_r, Some(22));
+        assert_eq!(m.shin_r, Some(23));
+        assert_eq!(m.foot_r, Some(24));
+        assert_eq!(m.hair_bones(), &[Some(27)]);
+        assert_eq!(m.skirt_bones(), &[Some(25), Some(26)]);
+    }
+
+    #[test]
+    fn real_rigged_chisa_glb_loads_cleanly_when_present() {
+        use crate::glb_models::anim::{
+            AnimInput, Gesture, SecondaryFlowState, sample_joint_matrices_with_flow,
+            step_secondary_flow,
+        };
+        let path = std::path::Path::new("/tmp/chisa-check/chisa_alt.glb");
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(path).expect("read chisa_alt.glb");
+        let model = parse_glb(&bytes).expect("parse chisa_alt.glb");
+        assert!(model.has_skin);
+        assert!(model.joint_count() <= MAX_JOINTS);
+        assert!(model.joint_count() > 30);
+        let b = model.bone_map;
+        let name_of = |o: Option<usize>| o.map(|i| model.joint_names[i].as_str()).unwrap_or("NONE");
+        eprintln!(
+            "CHISA joints={} verts={} tris={} tex={}x{} hair={} skirt={}",
+            model.joint_count(),
+            model.vertices.len(),
+            model.triangle_count(),
+            model.texture.width,
+            model.texture.height,
+            b.hair_count,
+            b.skirt_count
+        );
+        eprintln!(
+            "BONES hips={} spine={} chest={} neck={} head={} shL={} armL={} foreL={} handL={} shR={} armR={} foreR={} handR={} legL={} shinL={} footL={} legR={} shinR={} footR={}",
+            name_of(b.hips),
+            name_of(b.spine),
+            name_of(b.chest),
+            name_of(b.neck),
+            name_of(b.head),
+            name_of(b.shoulder_l),
+            name_of(b.arm_l),
+            name_of(b.forearm_l),
+            name_of(b.hand_l),
+            name_of(b.shoulder_r),
+            name_of(b.arm_r),
+            name_of(b.forearm_r),
+            name_of(b.hand_r),
+            name_of(b.leg_l),
+            name_of(b.shin_l),
+            name_of(b.foot_l),
+            name_of(b.leg_r),
+            name_of(b.shin_r),
+            name_of(b.foot_r),
+        );
+        for (slot, label) in [
+            (b.hips, "hips"),
+            (b.spine, "spine"),
+            (b.chest, "chest"),
+            (b.neck, "neck"),
+            (b.head, "head"),
+            (b.shoulder_l, "shoulder_l"),
+            (b.arm_l, "arm_l"),
+            (b.forearm_l, "forearm_l"),
+            (b.hand_l, "hand_l"),
+            (b.shoulder_r, "shoulder_r"),
+            (b.arm_r, "arm_r"),
+            (b.forearm_r, "forearm_r"),
+            (b.hand_r, "hand_r"),
+            (b.leg_l, "leg_l"),
+            (b.shin_l, "shin_l"),
+            (b.foot_l, "foot_l"),
+            (b.leg_r, "leg_r"),
+            (b.shin_r, "shin_r"),
+            (b.foot_r, "foot_r"),
+        ] {
+            assert!(slot.is_some(), "missing core bone {label}");
+        }
+        assert!(b.hair_count > 0, "expected hair secondary bones");
+        assert!(b.skirt_count > 0, "expected skirt/piao secondary bones");
+
+        // Verify vertex joint indices & weights are strictly valid and normalized.
+        let jc = model.joint_count() as u32;
+        let mut bad_idx = 0usize;
+        let mut bad_wt = 0usize;
+        for v in &model.vertices {
+            let sum: f32 = v.weights.iter().sum();
+            if (sum - 1.0).abs() > 1e-3 || !sum.is_finite() {
+                bad_wt += 1;
+            }
+            if v.joints.iter().any(|&j| j >= jc) {
+                bad_idx += 1;
+            }
+        }
+        assert_eq!(bad_idx, 0, "out-of-range joint index");
+        assert_eq!(bad_wt, 0, "unnormalized vertex weight");
+
+        // Verify secondary flow + all gestures produce finite matrices.
+        let mut flow = SecondaryFlowState::default();
+        for g in [
+            Gesture::None,
+            Gesture::Wave,
+            Gesture::Point,
+            Gesture::Guard,
+            Gesture::Surrender,
+            Gesture::Clap,
+            Gesture::HighFive,
+            Gesture::Nod,
+            Gesture::ShakeHead,
+            Gesture::PunchL,
+            Gesture::PunchR,
+            Gesture::Bow,
+            Gesture::Cheer,
+            Gesture::Think,
+        ] {
+            let input = AnimInput {
+                speed: 3.0,
+                turn_rate: 90.0,
+                gesture: g,
+                gesture_time: 0.25,
+                time: 0.5,
+                ..Default::default()
+            };
+            step_secondary_flow(&mut flow, &input);
+            let mats = sample_joint_matrices_with_flow(&model, &input, Some(&flow));
+            assert_eq!(mats.len(), model.joint_count());
+            assert!(mats.iter().all(Mat4::is_finite), "non-finite matrix for {g:?}");
+        }
     }
 }
