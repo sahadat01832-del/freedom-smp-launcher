@@ -138,6 +138,12 @@ fn low_ram_budget() -> bool {
     *CACHED.get_or_init(|| std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1"))
 }
 
+/// Cached `FREEDOM_SOC_UNISOC` env flag set by Android Java hardware probe.
+fn freedom_soc_unisoc() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var("FREEDOM_SOC_UNISOC").as_deref() == Ok("1"))
+}
+
 /// Whether the renderer should initialize its GPU occlusion pass.
 ///
 /// Software adapters spend more time running the culling pass than drawing
@@ -1493,14 +1499,58 @@ pub(crate) fn is_legacy_mobile_adapter(name: &str, vendor: u32, driver: &str) ->
         || d.contains("unisoc")
         || d.contains("spreadtrum")
 }
-/// Returns true when an Android adapter is safe for native Vulkan
-/// `multi_draw_indexed_indirect` (Mali-G52+, Adreno 6xx/7xx/8xx, Immortalis, Xclipse).
+/// Returns true for single-core Mali-G57 (`mali-g57` without `mc2`/`mc4`+ or `mp2`+
+/// multi-core suffix), which stalls on indirect multi-draw & heavy FBO post passes
+/// on Unisoc / budget r49p0 drivers.
 #[allow(dead_code)]
-pub(crate) fn android_supports_multi_draw(info: &wgpu::AdapterInfo) -> bool {
+pub(crate) fn is_single_core_mali_g57(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if !n.contains("mali-g57") {
+        return false;
+    }
+    for tag in ["mc", "mp"] {
+        if let Some(rest) = n.split(tag).nth(1) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(cores) = digits.parse::<u32>()
+                && cores >= 2
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns true when a mobile adapter should stay on the ultra-light budget path
+/// (no indirect multi-draw, no OIT/TAA, Zero-FBO post bypass when shaders are OFF,
+/// capped per-frame chunk uploads).
+#[allow(dead_code)]
+pub(crate) fn is_budget_mobile_stall_gpu(
+    name: &str,
+    vendor: u32,
+    driver: &str,
+    unisoc_soc: bool,
+) -> bool {
+    unisoc_soc || is_legacy_mobile_adapter(name, vendor, driver) || is_single_core_mali_g57(name)
+}
+
+/// Pure testable core for `android_supports_multi_draw`.
+#[allow(dead_code)]
+pub(crate) fn android_supports_multi_draw_for(
+    info: &wgpu::AdapterInfo,
+    compatibility: bool,
+    unisoc_soc: bool,
+) -> bool {
+    if compatibility || unisoc_soc {
+        return false;
+    }
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
     if is_legacy_mobile_adapter(&info.name, info.vendor, &info.driver) {
+        return false;
+    }
+    if is_single_core_mali_g57(&info.name) {
         return false;
     }
     let n = info.name.to_ascii_lowercase();
@@ -1520,6 +1570,18 @@ pub(crate) fn android_supports_multi_draw(info: &wgpu::AdapterInfo) -> bool {
         .any(|p| n.contains(p));
     }
     false
+}
+
+/// Returns true when an Android adapter is safe for native Vulkan
+/// `multi_draw_indexed_indirect` (Mali-G52+/multi-core G57+, Adreno 6xx/7xx/8xx,
+/// Immortalis, Xclipse; never in compatibility mode, on Unisoc, or single-core Mali-G57).
+#[allow(dead_code)]
+pub(crate) fn android_supports_multi_draw(info: &wgpu::AdapterInfo) -> bool {
+    android_supports_multi_draw_for(
+        info,
+        crate::android_runtime::compatibility(),
+        freedom_soc_unisoc(),
+    )
 }
 #[cfg(target_os = "android")]
 fn is_powervr(info: &wgpu::AdapterInfo) -> bool {
@@ -5946,11 +6008,41 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     }
     /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
     pub fn set_world_post(&mut self, scale: f32, antialias: bool, taa: bool, upscale: f32) {
-        let taa = taa && self.world_post.supports_taa();
+        let budget_mobile = cfg!(target_os = "android")
+            && (low_ram_budget()
+                || crate::android_runtime::compatibility()
+                || is_budget_mobile_stall_gpu(
+                    &self.info.name,
+                    self.info.vendor,
+                    &self.info.driver,
+                    freedom_soc_unisoc(),
+                ));
+        let taa = taa && !budget_mobile && self.world_post.supports_taa();
+        let antialias = antialias && !taa && !budget_mobile;
         self.world_post.scale = scale.clamp(0.25, 2.0);
-        self.world_post.antialias = antialias && !taa;
+        self.world_post.antialias = antialias;
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
+    }
+
+    /// Recommended per-frame chunk mesh upload cap on this GPU (`2` on Unisoc /
+    /// single-core Mali-G57 / low-RAM Android to eliminate frame stalls).
+    #[must_use]
+    pub fn android_chunk_upload_cap(&self) -> usize {
+        if cfg!(target_os = "android")
+            && (low_ram_budget()
+                || crate::android_runtime::compatibility()
+                || is_budget_mobile_stall_gpu(
+                    &self.info.name,
+                    self.info.vendor,
+                    &self.info.driver,
+                    freedom_soc_unisoc(),
+                ))
+        {
+            2
+        } else {
+            usize::MAX
+        }
     }
     pub fn world_render_size(&self) -> [u32; 2] {
         [self.config.width, self.config.height]
@@ -6610,7 +6702,15 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             // Only serialize to 1 in-flight frame on actual low-RAM / PowerVR / Safe Mode devices.
             // Normal & flagship phones (6 GB+) keep 2 (Fifo) or 3 (Mailbox/Immediate) frames in flight
             // even with shaders ON, relying on swapchain backpressure instead of CPU-GPU stalls.
-            let max_in_flight = if low_ram_budget() {
+            let max_in_flight = if low_ram_budget()
+                || crate::android_runtime::compatibility()
+                || is_budget_mobile_stall_gpu(
+                    &self.info.name,
+                    self.info.vendor,
+                    &self.info.driver,
+                    freedom_soc_unisoc(),
+                )
+            {
                 1
             } else if self.config.present_mode != wgpu::PresentMode::Fifo {
                 3
@@ -7769,7 +7869,14 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         // path.
         let freedom_skip_oit = cfg!(target_os = "android")
             && (std::env::var("FREEDOM_SAFE_MODE").as_deref() == Ok("1")
-                || std::env::var("FREEDOM_LOW_RAM_BUDGET").as_deref() == Ok("1"));
+                || low_ram_budget()
+                || crate::android_runtime::compatibility()
+                || is_budget_mobile_stall_gpu(
+                    &self.info.name,
+                    self.info.vendor,
+                    &self.info.driver,
+                    freedom_soc_unisoc(),
+                ));
         let oit_on = self.improved_transparency
             && !freedom_skip_oit
             && !frame.title
@@ -11497,5 +11604,68 @@ mod shader_compat_tests {
             );
         }
         assert_compute_entries("gfx/flatten.wgsl", include_str!("gfx/flatten.wgsl"), &["flatten", "flatten_seen"]);
+    }
+
+    fn mock_adapter(name: &str, vendor: u32, driver: &str, backend: wgpu::Backend) -> wgpu::AdapterInfo {
+        wgpu::AdapterInfo {
+            name: name.to_string(),
+            vendor,
+            device: 0,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            driver: driver.to_string(),
+            driver_info: String::new(),
+            backend,
+            device_pci_bus_id: String::new(),
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        }
+    }
+
+    #[test]
+    fn multi_draw_disabled_on_compat_unisoc_and_single_core_mali_g57() {
+        use super::{android_supports_multi_draw_for, is_single_core_mali_g57};
+        let g57_single = mock_adapter("Mali-G57", 0x13B5, "Mali r49p0", wgpu::Backend::Vulkan);
+        assert!(is_single_core_mali_g57(&g57_single.name));
+        assert!(!android_supports_multi_draw_for(&g57_single, false, false));
+
+        let g57_r49 = mock_adapter("Mali-G57 r49p0", 0x13B5, "ARM", wgpu::Backend::Vulkan);
+        assert!(is_single_core_mali_g57(&g57_r49.name));
+        assert!(!android_supports_multi_draw_for(&g57_r49, false, false));
+
+        let g78 = mock_adapter("Mali-G78", 0x13B5, "ARM", wgpu::Backend::Vulkan);
+        assert!(!android_supports_multi_draw_for(&g78, true, false)); // compatibility == true
+        assert!(!android_supports_multi_draw_for(&g78, false, true)); // FREEDOM_SOC_UNISOC=1
+        assert!(android_supports_multi_draw_for(&g78, false, false));
+    }
+
+    #[test]
+    fn multi_draw_allowed_on_mali_g57_mc2_mc4_and_adreno_6xx() {
+        use super::{android_supports_multi_draw_for, is_single_core_mali_g57};
+        let g57_mc2 = mock_adapter("Mali-G57 MC2", 0x13B5, "ARM", wgpu::Backend::Vulkan);
+        assert!(!is_single_core_mali_g57(&g57_mc2.name));
+        assert!(android_supports_multi_draw_for(&g57_mc2, false, false));
+        assert!(!android_supports_multi_draw_for(&g57_mc2, false, true)); // Unisoc still disabled
+
+        let g57_mc4 = mock_adapter("Mali-G57 MC4", 0x13B5, "ARM", wgpu::Backend::Vulkan);
+        assert!(!is_single_core_mali_g57(&g57_mc4.name));
+        assert!(android_supports_multi_draw_for(&g57_mc4, false, false));
+
+        let adreno_619 = mock_adapter("Adreno (TM) 619", 0x5143, "Qualcomm", wgpu::Backend::Vulkan);
+        assert!(android_supports_multi_draw_for(&adreno_619, false, false));
+        assert!(!android_supports_multi_draw_for(&adreno_619, true, false));
+
+        let g57_gles = mock_adapter("Mali-G57 MC2", 0x13B5, "ARM", wgpu::Backend::Gl);
+        assert!(!android_supports_multi_draw_for(&g57_gles, false, false));
+    }
+
+    #[test]
+    fn budget_mobile_stall_gpu_flags_unisoc_and_single_core_mali_g57() {
+        use super::is_budget_mobile_stall_gpu;
+        assert!(is_budget_mobile_stall_gpu("Mali-G57", 0x13B5, "Mali", false));
+        assert!(is_budget_mobile_stall_gpu("Mali-G57 MC2", 0x13B5, "Mali", true));
+        assert!(!is_budget_mobile_stall_gpu("Mali-G57 MC2", 0x13B5, "Mali", false));
+        assert!(!is_budget_mobile_stall_gpu("Adreno (TM) 740", 0x5143, "Qualcomm", false));
     }
 }

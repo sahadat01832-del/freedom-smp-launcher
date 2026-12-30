@@ -40,10 +40,50 @@ const STATE_AUTHENTICATING: u8 = 2;
 const STATE_CONNECTED: u8 = 3;
 const STATE_NEEDS_REPAIR: u8 = 4;
 
-const PAIR_RETRY_INTERVAL: Duration = Duration::from_millis(1200);
+pub const DEFAULT_RELAY_HOST: &str = "stalling-malaria.tun.ply.gg";
+pub const DEFAULT_RELAY_PORT: u16 = 47740;
+
+/// UDP pair retry backoff offsets from initial send (`t = 0s`): `1.5s`, then `3.5s` (3 total sends).
+pub const PAIR_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(1500),
+    Duration::from_millis(3500),
+];
+const PAIR_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 const AUTH_RETRY_INTERVAL: Duration = Duration::from_millis(1000);
-const MAX_PAIR_RETRIES: u8 = 3;
 const MAX_AUTH_RETRIES: u8 = 4;
+
+/// Resolves a voice relay endpoint with fallback to configured then default relay.
+#[must_use]
+pub fn resolve_relay_endpoint(
+    preferred_host: &str,
+    preferred_port: u16,
+    cfg_host: &str,
+    cfg_port: u16,
+) -> (String, u16) {
+    let host = if !preferred_host.trim().is_empty() {
+        preferred_host.trim()
+    } else if !cfg_host.trim().is_empty() {
+        cfg_host.trim()
+    } else {
+        DEFAULT_RELAY_HOST
+    };
+    let port = if preferred_port != 0 {
+        preferred_port
+    } else if cfg_port != 0 {
+        cfg_port
+    } else {
+        DEFAULT_RELAY_PORT
+    };
+    (host.to_owned(), port)
+}
+
+/// Returns true when the next `PKT_PAIR_REQ` retry should be sent (`0s`, `1.5s`, `3.5s`).
+#[must_use]
+pub fn pair_retry_due(elapsed: Duration, retries_sent: u8) -> bool {
+    PAIR_RETRY_DELAYS
+        .get(retries_sent as usize)
+        .is_some_and(|delay| elapsed >= *delay)
+}
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
@@ -446,6 +486,7 @@ struct SharedState {
     open_mic: AtomicBool,
     ptt_held: AtomicBool,
     speaking: AtomicBool,
+    mic_available: AtomicBool,
     range_mode: AtomicU8,
     mic_gain_x100: AtomicU32,
     noise_gate_x1000: AtomicU32,
@@ -472,6 +513,7 @@ impl SharedState {
             open_mic: AtomicBool::new(false),
             ptt_held: AtomicBool::new(false),
             speaking: AtomicBool::new(false),
+            mic_available: AtomicBool::new(false),
             range_mode: AtomicU8::new(1),
             mic_gain_x100: AtomicU32::new(100),
             noise_gate_x1000: AtomicU32::new(20),
@@ -587,6 +629,11 @@ impl VoiceEngine {
     /// True if the relay returned a pairing rate-limit error (do not auto-spam `/voice`).
     pub fn is_rate_limited(&self) -> bool {
         self.shared.rate_limited.load(Ordering::Acquire)
+    }
+
+    /// True when an input microphone stream opened cleanly (false = receive-only playback).
+    pub fn has_mic(&self) -> bool {
+        self.shared.mic_available.load(Ordering::Acquire)
     }
 
     /// Checks whether we hold an in-memory session token matching this relay endpoint & player.
@@ -1186,6 +1233,7 @@ fn recv_loop(
 ) {
     let mut buf = [0u8; 1500];
     let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+    let pair_started = Instant::now();
     let mut last_retry = Instant::now();
     let mut pair_retries = 0u8;
     let mut auth_retries = 0u8;
@@ -1389,16 +1437,19 @@ fn recv_loop(
                             let auth = encode_auth(token, name);
                             let _ = sock.send_to(&auth, addr);
                         }
-                    } else if last_retry.elapsed() >= PAIR_RETRY_INTERVAL {
-                        last_retry = Instant::now();
+                    } else {
                         match &retry_mode {
-                            RetryMode::External { room, user } => {
+                            RetryMode::External { room, user }
+                                if last_retry.elapsed() >= PAIR_RETRY_INTERVAL =>
+                            {
+                                last_retry = Instant::now();
                                 let retry = encode_ext_join(room, user, 0, 0.0, 64.0, 0.0);
                                 let _ = sock.send_to(&retry, addr);
                             }
                             RetryMode::Pair { code, user, .. }
-                                if pair_retries < MAX_PAIR_RETRIES =>
+                                if pair_retry_due(pair_started.elapsed(), pair_retries) =>
                             {
+                                last_retry = Instant::now();
                                 pair_retries += 1;
                                 let retry = encode_pair_req(code, user);
                                 let _ = sock.send_to(&retry, addr);
@@ -1554,6 +1605,11 @@ fn start_audio_streams(
         stream.play().ok()?;
         Some(stream)
     });
+    let mic_ok = input.is_some();
+    shared.mic_available.store(mic_ok, Ordering::Release);
+    if !mic_ok {
+        log::info!("[FreedomVoice] mic unavailable/denied — running receive-only audio");
+    }
 
     // Playback stream supports F32, I16, I32, U16 (covers Windows WASAPI/DirectSound & Linux ALSA).
     let output = host.default_output_device().and_then(|dev| {
@@ -1899,5 +1955,30 @@ mod tests {
         eng.shared.needs_repair.store(true, Ordering::Release);
         assert!(eng.take_needs_repair());
         assert!(!eng.take_needs_repair());
+    }
+
+    #[test]
+    fn relay_endpoint_fallback_and_pair_retry_backoff() {
+        assert_eq!(
+            resolve_relay_endpoint("", 0, "", 0),
+            (DEFAULT_RELAY_HOST.to_owned(), DEFAULT_RELAY_PORT)
+        );
+        assert_eq!(
+            resolve_relay_endpoint("", 0, "custom.relay.example", 24455),
+            ("custom.relay.example".to_owned(), 24455)
+        );
+        assert_eq!(
+            resolve_relay_endpoint("auth.relay.example", 30000, "custom.relay.example", 24455),
+            ("auth.relay.example".to_owned(), 30000)
+        );
+
+        assert!(!pair_retry_due(Duration::from_millis(1499), 0));
+        assert!(pair_retry_due(Duration::from_millis(1500), 0));
+        assert!(!pair_retry_due(Duration::from_millis(3499), 1));
+        assert!(pair_retry_due(Duration::from_millis(3500), 1));
+        assert!(!pair_retry_due(Duration::from_secs(10), 2));
+
+        assert_eq!(JITTER_TARGET_FRAMES, 4);
+        assert_eq!(JITTER_MAX_FRAMES, 12);
     }
 }

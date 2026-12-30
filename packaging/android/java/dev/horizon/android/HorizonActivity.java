@@ -299,15 +299,36 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 workerThreads = 4;
             }
             android.system.Os.setenv("HORIZON_WORKER_THREADS", String.valueOf(workerThreads), true);
-            // Wire explicit graphics backend API to Rust.
+            // Wire explicit graphics backend API to Rust (unified with Launcher UI Rendering mode
+            // stored in android-launcher.json: "open-gl" | "vulkan" | "vulkan-compatibility").
+            boolean isUnisoc = org.freedomsmp.client.FreedomGraphicsProbe.isUnisocSoc();
+            android.system.Os.setenv("FREEDOM_SOC_UNISOC", isUnisoc ? "1" : "0", true);
+            String launcherRenderer = "";
+            try {
+                java.io.File cfgFile = new java.io.File(getFilesDir(), "android-launcher.json");
+                if (cfgFile.isFile() && cfgFile.length() < 65536L) {
+                    String rawCfg = new String(
+                            java.nio.file.Files.readAllBytes(cfgFile.toPath()),
+                            java.nio.charset.StandardCharsets.UTF_8);
+                    org.json.JSONObject obj = new org.json.JSONObject(rawCfg);
+                    if (obj.has("renderer") && !obj.isNull("renderer")) {
+                        launcherRenderer = obj.optString("renderer", "").trim().toLowerCase(java.util.Locale.ROOT);
+                    }
+                }
+            } catch (Throwable ignored) {}
             String graphicsApi = "auto";
             if ("gles".equals(backendOverride)) {
                 graphicsApi = "gles";
             } else if ("vulkan".equals(backendOverride)) {
                 graphicsApi = "vulkan";
-            } else if (isSafeMode || freedomTier >= org.freedomsmp.client.FreedomGraphicsProbe.TIER_3_GLES_STANDARD) {
+            } else if ("open-gl".equals(launcherRenderer)) {
+                graphicsApi = "gles";
+            } else if ("vulkan".equals(launcherRenderer) || "vulkan-compatibility".equals(launcherRenderer)) {
+                graphicsApi = isSafeMode ? "gles" : "vulkan";
+            } else if (isSafeMode || isUnisoc || freedomTier >= org.freedomsmp.client.FreedomGraphicsProbe.TIER_3_GLES_STANDARD) {
                 graphicsApi = "gles";
             }
+            launchGraphicsApi = graphicsApi;
             android.system.Os.setenv("HORIZON_GRAPHICS_API", graphicsApi, true);
 
             int maxHz = org.freedomsmp.client.FreedomGraphicsProbe.getMaxRefreshHz(this);
@@ -396,7 +417,15 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 String rName = it.getStringExtra("freedom_remote_server_name");
                 String rAddr = it.getStringExtra("freedom_remote_server_addr");
                 String rJson = it.getStringExtra("freedom_remote_servers_json");
+                String vHost = it.getStringExtra("freedom_voice_host");
+                int vPort = it.getIntExtra("freedom_voice_port", 0);
                 boolean mOffline = it.getBooleanExtra("freedom_maintenance_offline", false);
+                if (vHost != null && !vHost.trim().isEmpty()) {
+                    try { new org.pumpkinvoice.app.VoicePrefs(this).setHost(vHost.trim()); } catch (Throwable ignored) {}
+                }
+                if (vPort > 0) {
+                    try { new org.pumpkinvoice.app.VoicePrefs(this).setPort(vPort); } catch (Throwable ignored) {}
+                }
                 if (rName != null && !rName.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVER_NAME", rName, true);
                 if (rAddr != null && !rAddr.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVER_ADDR", rAddr, true);
                 if (rJson != null && !rJson.isEmpty()) android.system.Os.setenv("FREEDOM_REMOTE_SERVERS_JSON", rJson, true);
@@ -877,6 +906,12 @@ public final class HorizonActivity extends android.app.NativeActivity {
         }
     }
 
+    private volatile String launchGraphicsApi = "auto";
+    private volatile long fpsWindowStartMs = 0L;
+    private volatile int fpsWindowFrames = 0;
+    private volatile long slowFpsSinceMs = 0L;
+    private volatile boolean slowFpsFallbackApplied = false;
+
     public void onNativeFrameRendered(int frameNum) {
         if (frameNum >= 10 && !bootMarked) {
             bootMarked = true;
@@ -889,6 +924,49 @@ public final class HorizonActivity extends android.app.NativeActivity {
         if (frameNum >= 60 && !sessionHealthyMarked) {
             sessionHealthyMarked = true;
             org.freedomsmp.client.FreedomGraphicsProbe.markSessionHealthy(this);
+        }
+        // Slow-FPS Auto-Watchdog: after boot settles, if FPS < 10 continuously for 8+ s
+        // while Shader is OFF, record diagnostics and step down next launch safely.
+        if (frameNum >= 90 && !slowFpsFallbackApplied) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (fpsWindowStartMs == 0L) {
+                fpsWindowStartMs = now;
+                fpsWindowFrames = 1;
+            } else {
+                fpsWindowFrames++;
+                long elapsed = now - fpsWindowStartMs;
+                if (elapsed >= 1000L) {
+                    final double fps = (fpsWindowFrames * 1000.0) / elapsed;
+                    fpsWindowStartMs = now;
+                    fpsWindowFrames = 0;
+                    String shader = "";
+                    try { shader = org.freedomsmp.client.FreedomGraphicsProbe.getActiveShader(this); } catch (Throwable ignored) {}
+                    boolean shaderOff = (shader == null || shader.trim().isEmpty());
+                    if (shaderOff && fps > 0.1 && fps < 10.0) {
+                        if (slowFpsSinceMs == 0L) {
+                            slowFpsSinceMs = now;
+                        } else if ((now - slowFpsSinceMs) >= 8000L) {
+                            slowFpsFallbackApplied = true;
+                            final String action = org.freedomsmp.client.FreedomGraphicsProbe
+                                    .applySlowFpsFallback(this, fps, freedomPreset, launchGraphicsApi);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    try {
+                                        if (!isFinishing() && !isDestroyed()) {
+                                            android.widget.Toast.makeText(
+                                                    HorizonActivity.this,
+                                                    "Low FPS detected (" + Math.round(fps) + " FPS) — " + action,
+                                                    android.widget.Toast.LENGTH_LONG).show();
+                                        }
+                                    } catch (Throwable ignored) {}
+                                }
+                            });
+                        }
+                    } else {
+                        slowFpsSinceMs = 0L;
+                    }
+                }
+            }
         }
     }
 

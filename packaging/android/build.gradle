@@ -51,10 +51,10 @@ android {
     }
     defaultConfig {
         applicationId providers.gradleProperty('appId').getOrElse('org.freedomsmp.client')
-        minSdk providers.gradleProperty('minSdk').getOrElse('28').toInteger()
+        minSdk providers.gradleProperty('minSdk').getOrElse('26').toInteger()
         targetSdk 35
-        versionCode providers.gradleProperty('devVersionCode').getOrElse('62').toInteger()
-        versionName '3.0.9' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
+        versionCode providers.gradleProperty('devVersionCode').getOrElse('63').toInteger()
+        versionName '3.0.10' + (providers.gradleProperty('devVersionCode').isPresent() ? '-dev.' + providers.gradleProperty('devBuild').get() : '')
         buildConfigField "String", "PRIMARY_CONFIG_URL", '"' + providers.gradleProperty('primaryConfigUrl').getOrElse('https://sahadat01832-del.github.io/freedom-smp-config/config.json') + '"'
         buildConfigField "String", "BACKUP_GITHUB_CONFIG_URL", '"https://sahadat01832-del.github.io/freedom-smp-config/config.json"'
         buildConfigField "String", "GITHUB_UPDATE_REPO", '"sahadat01832-del/freedom-smp-config"'
@@ -70,6 +70,9 @@ android {
                 storePassword signingStorePassword
                 keyAlias signingKeyAlias
                 keyPassword signingKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }
@@ -101,6 +104,6 @@ android {
         assets.srcDirs = ['../../.local/android/gradle-assets']
         res.srcDirs = ['res']
     }
-    packaging { jniLibs { useLegacyPackaging = true } }
+    packaging { jniLibs { useLegacyPackaging = false } }
 }
 layout.buildDirectory = file('../../.local/android/gradle-build')

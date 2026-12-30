@@ -16,8 +16,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.9";
-pub const LAUNCHER_VERSION_CODE: u32 = 62;
+pub const LAUNCHER_VERSION: &str = "3.0.10";
+pub const LAUNCHER_VERSION_CODE: u32 = 63;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -58,7 +58,8 @@ pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
 pub const SHADER_TIERS: [&str; 3] = ["Fast", "Balanced", "Ultra"];
 pub const SHADER_STYLES: [&str; 3] = ["Reimagined", "Unbound", "Spooky"];
 
-pub const PC_CHANGELOG: [&str; 13] = [
+pub const PC_CHANGELOG: [&str; 14] = [
+    "v3.0.10 — Zero-fail voice auto-connect (3x UDP retry, /voice fallback, receive-only mode), Unisoc/Mali-G57 multi-draw & stall fix, Android 8.0+ / 16 KB page-size support, and fresh CI libpumpkin_voice.so.",
     "v3.0.9 — Zero-lag voice (160ms pre-buffer, 20ms pacing, 80ms jitter + PLC, echo-proof barge-in), dynamic ON_POS 3D audio, expressive rigged/static gestures, and instant API key failover.",
     "v3.0.0 — Auto-LOD 3D .glb Avatars (Low/Med/High) + automatic 2D fallback skin + /3dskin sync & 3D Models Quality selector.",
     "v2.9.2 — Android Freedom Midnight UI: new in-game Hub and launcher theme, smooth open/tab animations, bug fixes.",

@@ -837,6 +837,18 @@ pub fn freedom_tick_callbacks() {
             Ok(())
         });
     }
+    if let Some(user) = horizon_client::freedom_bridge::take_server_joined() {
+        let _ = crate::platform::with_context(|env, activity| {
+            let u = env.new_string(&user)?;
+            env.call_method(
+                activity,
+                "onFreedomServerJoined",
+                "(Ljava/lang/String;)V",
+                &[jni::objects::JValue::Object(&u)],
+            )?;
+            Ok(())
+        });
+    }
     if let Some(auth) = horizon_client::freedom_bridge::take_voice_auth() {
         let _ = crate::platform::with_context(|env, activity| {
             let u = env.new_string(&auth.username)?;
@@ -892,18 +904,6 @@ pub fn freedom_tick_callbacks() {
                     (&js).into(),
                     jni::objects::JValue::Int(ev.elapsed_secs as i32),
                 ],
-            )?;
-            Ok(())
-        });
-    }
-    if let Some(user) = horizon_client::freedom_bridge::take_server_joined() {
-        let _ = crate::platform::with_context(|env, activity| {
-            let u = env.new_string(&user)?;
-            env.call_method(
-                activity,
-                "onFreedomServerJoined",
-                "(Ljava/lang/String;)V",
-                &[jni::objects::JValue::Object(&u)],
             )?;
             Ok(())
         });

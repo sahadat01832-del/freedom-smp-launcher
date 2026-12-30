@@ -1,7 +1,7 @@
-Freedom SMP Launcher — PC Edition v3.0.9 (Linux x64 / ARM64)
+Freedom SMP Launcher — PC Edition v3.0.10 (Linux x64 / ARM64)
 =================================================================
 
-Remote upgrades & diagnostics (v3.0.9):
+Remote upgrades & diagnostics (v3.0.10):
   - Updates tab checks config.json and installs updates in one click
     (HTTPS download + SHA-256 verification + automatic restart).
   - Graphics tab has Auto / 2 GB Lite + Shader / Balanced 8 GB / 12 GB+ Ultra

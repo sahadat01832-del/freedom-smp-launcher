@@ -134,8 +134,10 @@ public final class FreedomGraphicsProbe {
         // An app update starts the boot guard fresh once: a stale crash guard
         // from an older build must not pin the new build to Safe Ultra-Low.
         try {
-            long version = ctx.getApplicationContext().getPackageManager()
-                    .getPackageInfo(ctx.getPackageName(), 0).getLongVersionCode();
+            android.content.pm.PackageInfo pi = ctx.getApplicationContext().getPackageManager()
+                    .getPackageInfo(ctx.getPackageName(), 0);
+            @SuppressWarnings("deprecation")
+            long version = Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : (long) pi.versionCode;
             int lastVersion = sp.getInt(KEY_LAST_SEEN_VERSION, 0);
             int blVersion = sp.getInt(KEY_BLACKLIST_APP_VERSION, 0);
             if (lastVersion != (int) version || blVersion != (int) version) {
@@ -319,6 +321,7 @@ public final class FreedomGraphicsProbe {
         boolean adrenoOld = (r.contains("adreno") && (r.contains("50") || r.contains("51")
                 || r.contains("53") || r.contains("54") || r.contains("610")));
         if (is32Bit
+                || isUnisocSoc()
                 || vulkanVersion < VULKAN_1_1
                 || r.contains("powervr") || v.contains("imagination")
                 || r.contains("spreadtrum") || r.contains("unisoc")
@@ -701,6 +704,7 @@ public final class FreedomGraphicsProbe {
         sb.append("Device: ").append(Build.MANUFACTURER).append(" ").append(Build.MODEL).append("\n");
         sb.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("ABI: ").append(Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown").append("\n");
+        sb.append("SoC: ").append(getSocSummary()).append(isUnisocSoc() ? " (UNISOC)" : "").append("\n");
         sb.append("Total RAM: ").append(sp.getLong(KEY_LAST_RAM_MB, getTotalRamMb(ctx))).append(" MB\n");
         sb.append("Display Max Refresh: ").append(hz).append(" Hz\n");
         sb.append("Vulkan Hardware: ").append(formatVulkanVersion(vk)).append("\n");
@@ -767,6 +771,42 @@ public final class FreedomGraphicsProbe {
         return new String[]{renderer, vendor};
     }
 
+    private static final String[] UNISOC_TOKENS = {
+            "unisoc", "sprd", "ums", "t606", "t612", "t615", "t616", "t620", "t700", "sp9863"
+    };
+
+    /** Safe Unisoc/Spreadtrum SoC detection guarded across OEM Android versions. */
+    public static boolean isUnisocSoc() {
+        StringBuilder sb = new StringBuilder();
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { if (Build.SOC_MANUFACTURER != null) sb.append(Build.SOC_MANUFACTURER).append(' '); } catch (Throwable ignored) {}
+            try { if (Build.SOC_MODEL != null) sb.append(Build.SOC_MODEL).append(' '); } catch (Throwable ignored) {}
+        }
+        try { if (Build.HARDWARE != null) sb.append(Build.HARDWARE).append(' '); } catch (Throwable ignored) {}
+        try { if (Build.BOARD != null) sb.append(Build.BOARD).append(' '); } catch (Throwable ignored) {}
+        String combined = sb.toString().toLowerCase(Locale.ROOT);
+        for (String tok : UNISOC_TOKENS) {
+            if (combined.contains(tok)) return true;
+        }
+        return false;
+    }
+
+    public static String getSocSummary() {
+        String m = "";
+        String model = "";
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { if (Build.SOC_MANUFACTURER != null) m = Build.SOC_MANUFACTURER.trim(); } catch (Throwable ignored) {}
+            try { if (Build.SOC_MODEL != null) model = Build.SOC_MODEL.trim(); } catch (Throwable ignored) {}
+        }
+        String hw = "";
+        String board = "";
+        try { if (Build.HARDWARE != null) hw = Build.HARDWARE.trim(); } catch (Throwable ignored) {}
+        try { if (Build.BOARD != null) board = Build.BOARD.trim(); } catch (Throwable ignored) {}
+        String out = (m + " " + model).trim();
+        if (out.isEmpty()) out = (hw + " " + board).trim();
+        return out.isEmpty() ? "unknown" : out;
+    }
+
     public static boolean isPowerVrGpu(String renderer, String vendor) {
         String r = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
         String v = vendor != null ? vendor.toLowerCase(Locale.ROOT) : "";
@@ -802,13 +842,49 @@ public final class FreedomGraphicsProbe {
                 || r.contains("adreno 619") || r.contains("adreno (tm) 619")
                 || r.contains("adreno 5") || r.contains("adreno (tm) 5")
                 || r.contains("adreno 4") || r.contains("adreno 3")
-                || r.contains("unisoc") || r.contains("spreadtrum");
+                || r.contains("unisoc") || r.contains("spreadtrum")
+                || isUnisocSoc();
     }
 
     public static String getBackendOverride(Context ctx) {
         String v = prefs(ctx).getString(KEY_BACKEND_OVERRIDE, "auto");
         if ("vulkan".equals(v) || "gles".equals(v)) return v;
         return "auto";
+    }
+
+    /**
+     * Records a slow-FPS watchdog event and selects a safer backend/preset for the
+     * next launch without overriding shaders (caller guards shader OFF).
+     * Returns a short human-readable action string for the one-tap notice.
+     */
+    public static String applySlowFpsFallback(Context ctx, double avgFps, int currentPreset, String currentApi) {
+        SharedPreferences sp = prefs(ctx);
+        String gpu = sp.getString(KEY_LAST_GPU, "unknown");
+        String soc = getSocSummary();
+        String nextAction;
+        if ("vulkan".equals(currentApi) && !"gles".equals(getBackendOverride(ctx))) {
+            setBackendOverride(ctx, "gles");
+            nextAction = "Switched next launch to OpenGL ES Safe";
+        } else if (currentPreset > PRESET_VERY_LOW) {
+            int safer = currentPreset > PRESET_LOW ? PRESET_LOW : PRESET_VERY_LOW;
+            savePreset(ctx, safer);
+            syncPresetPrefs(ctx, safer);
+            nextAction = safer == PRESET_VERY_LOW
+                    ? "Lowered next launch to Very Low preset"
+                    : "Lowered next launch to Low preset";
+        } else {
+            sp.edit().putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true).apply();
+            nextAction = "Enabled Safe Ultra-Low mode for next launch";
+        }
+        try {
+            sp.edit()
+                    .putString("slow_fps_last_diag",
+                            String.format(Locale.ROOT, "fps=%.1f api=%s preset=%d gpu=%s soc=%s action=%s",
+                                    avgFps, currentApi, currentPreset, gpu, soc, nextAction))
+                    .putLong("slow_fps_last_ts", System.currentTimeMillis())
+                    .apply();
+        } catch (Throwable ignored) {}
+        return nextAction;
     }
 
     public static void setBackendOverride(Context ctx, String mode) {
