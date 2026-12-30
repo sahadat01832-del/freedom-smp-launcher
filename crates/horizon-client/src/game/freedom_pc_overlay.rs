@@ -175,6 +175,7 @@ enum HitAct {
     RefreshModels3d,
     ToggleMute,
     ToggleOpenMic,
+    ToggleMegaphone,
     CycleMic,
     SetVoiceMode(u8),
     StepMicGain(i8),
@@ -1406,6 +1407,15 @@ impl Game<'_> {
                 };
                 self.freedom_pc.show_toast(msg, if self.freedom_pc.cfg.voice_noise_cancel { EMERALD } else { TEXT_SEC });
             }
+            HitAct::ToggleMegaphone => {
+                let on = self.freedom_pc.voice.toggle_megaphone();
+                let msg = if on {
+                    "Megaphone: ON (server-wide voice)"
+                } else {
+                    "Megaphone: OFF (normal range)"
+                };
+                self.freedom_pc.show_toast(msg, if on { ACCENT } else { TEXT_SEC });
+            }
             HitAct::StepSpeakerVol(d) => {
                 self.freedom_pc.cfg.voice_speaker_vol =
                     (self.freedom_pc.cfg.voice_speaker_vol + d as f32 * 0.1).clamp(0.0, 2.0);
@@ -2423,6 +2433,17 @@ fn draw_freedom_hub(ui: &mut Ui, st: &mut FreedomPcState) {
             draw_btn(ui, st, [cx, cy + 26.0, 120.0, 28.0], if vs.muted { "Unmute (M)" } else { "Mute (M)" }, if vs.muted { CORAL } else { BG_BTN }, TEXT, HitAct::ToggleMute);
             draw_btn(ui, st, [cx + 130.0, cy + 26.0, 150.0, 28.0], if vs.open_mic { "Open-Mic ON" } else { "Push-to-Talk (V)" }, if vs.open_mic { EMERALD } else { BG_BTN }, if vs.open_mic { ON_ACCENT } else { TEXT }, HitAct::ToggleOpenMic);
             draw_btn(ui, st, [cx + 290.0, cy + 26.0, 140.0, 28.0], "Switch Mic Device", BG_BTN, TEXT, HitAct::CycleMic);
+            if vs.is_admin {
+                draw_btn(
+                    ui,
+                    st,
+                    [cx + 440.0, cy + 26.0, 126.0, 28.0],
+                    if vs.megaphone { "Megaphone: ON" } else { "Megaphone: OFF" },
+                    if vs.megaphone { ACCENT } else { BG_BTN },
+                    if vs.megaphone { ON_ACCENT } else { TEXT },
+                    HitAct::ToggleMegaphone,
+                );
+            }
             for (i, lbl) in [(0, "Proximity 3D"), (1, "Team Only"), (2, "Hybrid")] {
                 let sel = st.cfg.voice_team_mode == i;
                 draw_btn(ui, st, [cx + i as f32 * 124.0, cy + 64.0, 116.0, 26.0], lbl, if sel { SKY } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetVoiceMode(i));

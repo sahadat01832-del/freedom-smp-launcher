@@ -32,6 +32,7 @@ pub const PKT_EXT_JOIN: u8 = 0x70;
 pub const PKT_EXT_OK: u8 = 0x71;
 pub const PKT_EXT_POS: u8 = 0x72;
 pub const PKT_ERROR: u8 = 0xFF;
+pub const FLAG_MEGAPHONE: u8 = 1 << 0;
 
 // Connection lifecycle states stored atomically in SharedState::conn_state.
 const STATE_IDLE: u8 = 0;
@@ -425,6 +426,8 @@ pub struct VoiceSnapshot {
     pub speaking: bool,
     pub muted: bool,
     pub open_mic: bool,
+    pub is_admin: bool,
+    pub megaphone: bool,
     pub roster: Vec<RosterEntry>,
     pub active_speaker: String,
 }
@@ -437,7 +440,9 @@ impl Default for VoiceSnapshot {
             status_text: "Disconnected".to_owned(),
             speaking: false,
             muted: false,
-            open_mic: false,
+            open_mic: true,
+            is_admin: false,
+            megaphone: false,
             roster: Vec::new(),
             active_speaker: String::new(),
         }
@@ -641,6 +646,8 @@ struct SharedState {
     rate_limited: AtomicBool,
     muted: AtomicBool,
     open_mic: AtomicBool,
+    is_admin: AtomicBool,
+    megaphone: AtomicBool,
     ptt_held: AtomicBool,
     speaking: AtomicBool,
     mic_available: AtomicBool,
@@ -667,7 +674,9 @@ impl SharedState {
             needs_repair: AtomicBool::new(false),
             rate_limited: AtomicBool::new(false),
             muted: AtomicBool::new(false),
-            open_mic: AtomicBool::new(false),
+            open_mic: AtomicBool::new(true),
+            is_admin: AtomicBool::new(false),
+            megaphone: AtomicBool::new(false),
             ptt_held: AtomicBool::new(false),
             speaking: AtomicBool::new(false),
             mic_available: AtomicBool::new(false),
@@ -942,6 +951,21 @@ impl VoiceEngine {
         self.shared.ptt_held.store(held, Ordering::Relaxed);
     }
 
+    pub fn set_megaphone(&self, enabled: bool) {
+        let allowed = enabled && self.shared.is_admin.load(Ordering::Relaxed);
+        self.shared.megaphone.store(allowed, Ordering::Relaxed);
+    }
+
+    pub fn toggle_megaphone(&self) -> bool {
+        if !self.shared.is_admin.load(Ordering::Relaxed) {
+            self.shared.megaphone.store(false, Ordering::Relaxed);
+            return false;
+        }
+        let next = !self.shared.megaphone.load(Ordering::Relaxed);
+        self.shared.megaphone.store(next, Ordering::Relaxed);
+        next
+    }
+
     pub fn snapshot(&self) -> VoiceSnapshot {
         VoiceSnapshot {
             connected: self.shared.connected.load(Ordering::Relaxed),
@@ -955,6 +979,8 @@ impl VoiceEngine {
             speaking: self.shared.speaking.load(Ordering::Relaxed),
             muted: self.shared.muted.load(Ordering::Relaxed),
             open_mic: self.shared.open_mic.load(Ordering::Relaxed),
+            is_admin: self.shared.is_admin.load(Ordering::Relaxed),
+            megaphone: self.shared.megaphone.load(Ordering::Relaxed),
             roster: self
                 .shared
                 .roster
@@ -1201,6 +1227,8 @@ impl VoiceEngine {
         self.shared.rate_limited.store(false, Ordering::Release);
         self.shared.speaking.store(false, Ordering::Release);
         self.shared.ptt_held.store(false, Ordering::Release);
+        self.shared.is_admin.store(false, Ordering::Release);
+        self.shared.megaphone.store(false, Ordering::Release);
         self.socket = None;
         self.relay_addr = None;
         self.room_id.clear();
@@ -1413,9 +1441,13 @@ fn recv_loop(
                 let rest = &buf[5..n];
                 match ptype {
                     PKT_PAIR_OK => {
-                        let Some((token, _is_admin, parsed_name)) = parse_pair_ok(rest) else {
+                        let Some((token, is_admin, parsed_name)) = parse_pair_ok(rest) else {
                             continue;
                         };
+                        shared.is_admin.store(is_admin, Ordering::Release);
+                        if !is_admin {
+                            shared.megaphone.store(false, Ordering::Release);
+                        }
                         // Ignore duplicate PKT_PAIR_OK once already connected.
                         if shared.conn_state.load(Ordering::Acquire) == STATE_CONNECTED {
                             continue;
@@ -1458,6 +1490,11 @@ fn recv_loop(
                         }
                     }
                     PKT_AUTH_OK => {
+                        let is_admin = rest.first().copied().unwrap_or(0) != 0;
+                        shared.is_admin.store(is_admin, Ordering::Release);
+                        if !is_admin {
+                            shared.megaphone.store(false, Ordering::Release);
+                        }
                         let was_connected = shared.connected.swap(true, Ordering::AcqRel);
                         shared.conn_state.store(STATE_CONNECTED, Ordering::Release);
                         shared.needs_repair.store(false, Ordering::Release);
@@ -1923,7 +1960,14 @@ fn push_captured_iter(
                     pkt.push(PKT_AUDIO_UP);
                     pkt.extend_from_slice(&seq.to_le_bytes());
                     pkt.push(shared.range_mode.load(Ordering::Relaxed));
-                    pkt.push(0);
+                    let flags = if shared.is_admin.load(Ordering::Relaxed)
+                        && shared.megaphone.load(Ordering::Relaxed)
+                    {
+                        FLAG_MEGAPHONE
+                    } else {
+                        0
+                    };
+                    pkt.push(flags);
                     pkt.extend_from_slice(&(adpcm.len() as u16).to_le_bytes());
                     pkt.extend_from_slice(adpcm);
                     let _ = tx.try_send(pkt);
@@ -2078,6 +2122,20 @@ mod tests {
 
         assert_eq!(JITTER_TARGET_FRAMES, 4);
         assert_eq!(JITTER_MAX_FRAMES, 12);
+    }
+
+    #[test]
+    fn megaphone_requires_admin_flag() {
+        let eng = VoiceEngine::new();
+        assert!(!eng.toggle_megaphone());
+        eng.set_megaphone(true);
+        assert!(!eng.snapshot().megaphone);
+
+        eng.shared.is_admin.store(true, Ordering::Release);
+        assert!(eng.toggle_megaphone());
+        assert!(eng.snapshot().megaphone);
+        assert!(!eng.toggle_megaphone());
+        assert!(!eng.snapshot().megaphone);
     }
 
     #[test]

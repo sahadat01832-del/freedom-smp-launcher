@@ -178,7 +178,7 @@ impl Default for PcConfig {
             security_udp_host: DEFAULT_SECURITY_UDP_HOST.to_owned(),
             security_udp_port: DEFAULT_SECURITY_UDP_PORT,
             mic_device: String::new(),
-            voice_open_mic: false,
+            voice_open_mic: true,
             voice_muted: false,
             voice_mic_gain: 1.0,
             voice_noise_gate: 0.02,
@@ -585,31 +585,49 @@ pub fn resolve_resources_dir(preferred: &Path, custom: &str) -> Option<PathBuf> 
     candidates.into_iter().find(|p| is_valid_resources_dir(p))
 }
 
-/// Copy text to system clipboard using `arboard`.
+/// Copy text to system clipboard using `arboard` (no-op on iOS).
 pub fn copy_to_clipboard(text: &str) -> bool {
-    let Ok(mut cb) = arboard::Clipboard::new() else {
-        return false;
-    };
-    cb.set_text(text.to_owned()).is_ok()
+    #[cfg(not(target_os = "ios"))]
+    {
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            return false;
+        };
+        cb.set_text(text.to_owned()).is_ok()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = text;
+        false
+    }
 }
 
-/// Paste plain text from system clipboard using `arboard`.
+/// Paste plain text from system clipboard using `arboard` (`None` on iOS).
 pub fn paste_from_clipboard() -> Option<String> {
-    let mut cb = arboard::Clipboard::new().ok()?;
-    cb.get_text().ok()
+    #[cfg(not(target_os = "ios"))]
+    {
+        let mut cb = arboard::Clipboard::new().ok()?;
+        cb.get_text().ok()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        None
+    }
 }
 
-/// Open a local directory in the OS file manager.
+/// Open a local directory in the OS file manager (no-op on iOS; use Files app via UIFileSharingEnabled).
 pub fn open_folder(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    let program = if cfg!(target_os = "windows") {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(program).arg(dir).spawn();
+    #[cfg(not(target_os = "ios"))]
+    {
+        let program = if cfg!(target_os = "windows") {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(program).arg(dir).spawn();
+    }
 }
 
 /// Open a URL in the default browser.
