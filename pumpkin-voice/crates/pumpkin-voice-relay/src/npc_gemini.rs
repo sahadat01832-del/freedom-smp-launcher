@@ -377,7 +377,7 @@ pub async fn probe_live_connect(
             sanitize_secret(&e.to_string(), api_key)
         ));
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -385,7 +385,14 @@ pub async fn probe_live_connect(
             return Err("probe setup timeout".to_string());
         }
         match tokio::time::timeout(remaining, ws_stream.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
+            // Gemini may deliver setupComplete as a Binary frame; the real
+            // session loop handles both, and so must the probe.
+            Ok(Some(Ok(msg @ (Message::Text(_) | Message::Binary(_))))) => {
+                let text = match &msg {
+                    Message::Text(t) => t.to_string(),
+                    Message::Binary(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => String::new(),
+                };
                 if text.contains("setupComplete") {
                     let _ = ws_stream.send(Message::Close(None)).await;
                     return Ok(started.elapsed().as_secs_f64() * 1000.0);
