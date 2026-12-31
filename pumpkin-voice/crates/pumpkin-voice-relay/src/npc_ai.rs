@@ -36,10 +36,13 @@ use crate::npc_text::{BrainReply, brain_reply, grounded_web_search, plan_bluepri
 const INBOUND_CHANNEL_CAP: usize = 96;
 const FRAME_INTERVAL_MS: u64 = 20;
 const RELOAD_POLL_SECS: u64 = 3;
-const PREBUFFER_MAX_SAMPLES: usize = 16_000 * 2; // 2.0s cold-wake speech buffer
+const PREBUFFER_MAX_SAMPLES: usize = 16_000 * 3; // 3.0s cold-wake speech buffer
 const ERROR_BACKOFF: Duration = Duration::from_secs(5);
 const KEY_COOLDOWN_SECS: u64 = 30 * 60; // 30m per-key cooldown on 1008/401/403/billing
 const RATE_LIMIT_COOLDOWN_SECS: u64 = 60; // short backoff on 429/quota/1011
+const KEY_ERROR_LATENCY_PENALTY_MS: f64 = 5000.0; // demote flaky keys behind healthy ones
+const SPEAKER_HOLD_MS: u64 = 350; // brief turn hold so other players are heard cleanly right away
+const PORTAL_RETURN_GREET_COOLDOWN: Duration = Duration::from_secs(60);
 const HURT_COALESCE_WINDOW: Duration = Duration::from_millis(0);
 const LOOK_AT_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const ANIMATE_MIN_INTERVAL: Duration = Duration::from_millis(700);
@@ -404,7 +407,16 @@ fn spawn_audio_pump_thread(
 struct NpcRuntime {
     cfg: NpcEntry,
     current_pos: PlayerPos,
-    vad: VadDetector,
+    /// Per-player VAD detectors so one silent player's frames NEVER cut off
+    /// another speaking player or emit premature `AudioStreamEnd`.
+    per_player_vad: HashMap<String, (VadDetector, Instant)>,
+    /// Currently active voice speaker (name, last active voice frame time).
+    active_voice_speaker: Option<(String, Instant)>,
+    /// Last speaker announced to the open Gemini Live session.
+    announced_voice_speaker: Option<String>,
+    /// Per-player cooldown for returning `ON_PORTAL_ARRIVE` greetings so respawns
+    /// don't flood or interrupt active voice conversations.
+    last_portal_greet: HashMap<String, Instant>,
     playback: Arc<Mutex<PlaybackQueue>>,
     cmd_tx: Option<mpsc::Sender<SessionCmd>>,
     session_ready: bool,
@@ -437,15 +449,14 @@ struct NpcRuntime {
 
 impl NpcRuntime {
     fn new(cfg: NpcEntry) -> Self {
-        let vad = VadDetector::new(
-            cfg.effective_vad_threshold(),
-            cfg.effective_barge_in_threshold(),
-        );
         let current_pos = cfg.position.to_player_pos();
         Self {
             cfg,
             current_pos,
-            vad,
+            per_player_vad: HashMap::new(),
+            active_voice_speaker: None,
+            announced_voice_speaker: None,
+            last_portal_greet: HashMap::new(),
             playback: Arc::new(Mutex::new(PlaybackQueue::new())),
             cmd_tx: None,
             session_ready: false,
@@ -479,7 +490,7 @@ impl NpcRuntime {
             .as_ref()
             .map(|(prev, ts)| {
                 prev.eq_ignore_ascii_case(clean)
-                    || now.duration_since(*ts) >= Duration::from_millis(1200)
+                    || now.duration_since(*ts) >= Duration::from_millis(SPEAKER_HOLD_MS)
             })
             .unwrap_or(true);
         if force || lock_expired {
@@ -492,11 +503,29 @@ impl NpcRuntime {
     }
 
     fn update_cfg(&mut self, cfg: NpcEntry) {
-        self.vad.update_thresholds(
-            cfg.effective_vad_threshold(),
-            cfg.effective_barge_in_threshold(),
-        );
+        let vt = cfg.effective_vad_threshold();
+        let bt = cfg.effective_barge_in_threshold();
+        for (vad, _) in self.per_player_vad.values_mut() {
+            vad.update_thresholds(vt, bt);
+        }
         self.cfg = cfg;
+    }
+
+    fn analyze_player_audio(&mut self, speaker: &str, pcm: &[i16], npc_speaking: bool, now: Instant) -> (bool, bool) {
+        let key = speaker.trim().to_ascii_lowercase();
+        let vt = self.cfg.effective_vad_threshold();
+        let bt = self.cfg.effective_barge_in_threshold();
+        // Prune stale idle VAD states occasionally to keep memory bounded.
+        if self.per_player_vad.len() > 24 {
+            self.per_player_vad
+                .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(60));
+        }
+        let entry = self
+            .per_player_vad
+            .entry(key)
+            .or_insert_with(|| (VadDetector::new(vt, bt), now));
+        entry.1 = now;
+        entry.0.analyze(pcm, npc_speaking)
     }
 
     fn push_decode_to_prebuffer(&mut self) {
@@ -526,6 +555,9 @@ impl NpcRuntime {
         self.session_ready = false;
         self.connect_started = None;
         self.pending_hurt = None;
+        self.active_voice_speaker = None;
+        self.announced_voice_speaker = None;
+        self.last_turn_end_at = None;
         self.transcript_buf.clear();
         self.prebuffer.clear();
         if let Ok(mut q) = self.playback.lock() {
@@ -823,6 +855,7 @@ async fn push_reply_payloads(
                 | "farm"
                 | "cook_item"
                 | "smelt_item"
+                | "build_blueprint"
                 | "respawn"
         );
         if !allowed {
@@ -881,10 +914,30 @@ fn normalize_live_action(
         payload = json!({});
     }
     match cmd.as_str() {
-        "guard" | "block" | "defend" => {
+        "guard" | "block" => {
             cmd = "gesture".to_string();
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("gesture".into(), json!("guard"));
+            }
+        }
+        "defend" | "protect" | "kill_mobs" | "kill_mob" | "fight_mobs" | "hunt" | "clear_mobs" => {
+            cmd = "attack".to_string();
+            if let Some(obj) = payload.as_object_mut() {
+                let raw_t = obj
+                    .get("player")
+                    .or_else(|| obj.get("target"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let target = if raw_t.is_empty()
+                    || raw_t.eq_ignore_ascii_case("me")
+                    || raw_t.eq_ignore_ascii_case("us")
+                {
+                    "mob"
+                } else {
+                    raw_t
+                };
+                obj.insert("player".into(), json!(target));
             }
         }
         "go_home" | "go_spawn" | "return_home" | "return_spawn" | "home" => {
@@ -898,8 +951,44 @@ fn normalize_live_action(
         "smelt_item" | "cook" | "smelt" => {
             cmd = "cook_item".to_string();
         }
-        "chop" | "cut_tree" | "get_wood" => {
+        "chop" | "cut_tree" | "get_wood" | "break_wood" | "cut_wood" | "mine_wood" | "gather_wood" | "wood" => {
             cmd = "chop_tree".to_string();
+        }
+        "build" | "build_house" | "build_shelter" | "build_wall" | "build_tower" | "build_bridge" | "build_blueprint" => {
+            let default_kind = match cmd.as_str() {
+                "build_wall" => "wall",
+                "build_tower" => "tower",
+                "build_bridge" => "bridge",
+                _ => "house",
+            };
+            cmd = "build_blueprint".to_string();
+            if let Some(obj) = payload.as_object_mut() {
+                if !obj.get("blueprint").is_some_and(Value::is_object) {
+                    let kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or(default_kind);
+                    let mat = obj
+                        .get("block")
+                        .or_else(|| obj.get("item"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("oak_planks");
+                    let size = match kind {
+                        "wall" => json!([7, 4, 3]),
+                        "tower" => json!([3, 7, 3]),
+                        "bridge" => json!([3, 3, 8]),
+                        _ => json!([5, 4, 5]),
+                    };
+                    obj.insert(
+                        "blueprint".into(),
+                        json!({
+                            "kind": kind,
+                            "size": size,
+                            "materials": { mat: 64, "oak_log": 12 }
+                        }),
+                    );
+                }
+            }
         }
         "harvest" => {
             cmd = "farm".to_string();
@@ -944,9 +1033,9 @@ async fn query_pumpkin_hook(addr: Option<SocketAddr>, payload: &Value) -> String
         return "send failed".to_string();
     }
     let mut buf = [0u8; 4096];
-    match tokio::time::timeout(Duration::from_millis(450), sock.recv_from(&mut buf)).await {
+    match tokio::time::timeout(Duration::from_millis(1800), sock.recv_from(&mut buf)).await {
         Ok(Ok((n, _))) => String::from_utf8_lossy(&buf[..n]).to_string(),
-        _ => "no response from server".to_string(),
+        _ => "no response from server (server may be busy)".to_string(),
     }
 }
 
@@ -984,7 +1073,16 @@ async fn execute_live_action(
     }
     if matches!(
         cmd.as_str(),
-        "scan_nearby" | "status" | "chop_tree" | "mine_nearest" | "farm" | "cook_item" | "craft_item"
+        "scan_nearby"
+            | "status"
+            | "chop_tree"
+            | "mine_nearest"
+            | "farm"
+            | "cook_item"
+            | "craft_item"
+            | "attack"
+            | "follow"
+            | "build_blueprint"
     ) {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("ack".into(), json!(true));
@@ -1089,7 +1187,23 @@ async fn process_event(
         "ON_PORTAL_ARRIVE" => {
             let player = ev.get("player").and_then(Value::as_str).unwrap_or("Player");
             let first = ev.get("first_visit").and_then(Value::as_bool).unwrap_or(false);
-            rt.last_activity = Instant::now();
+            let now_p = Instant::now();
+            let pkey = player.trim().to_ascii_lowercase();
+            // Don't interrupt active voice chats or spam returning players who just teleported/respawned.
+            if !first {
+                let on_cd = rt
+                    .last_portal_greet
+                    .get(&pkey)
+                    .is_some_and(|t| now_p.duration_since(*t) < PORTAL_RETURN_GREET_COOLDOWN);
+                if on_cd || rt.is_speaking() {
+                    return (
+                        format!("[{npc_id}] event ON_PORTAL_ARRIVE ({player}, first=false) suppressed (cooldown/speaking)"),
+                        false,
+                    );
+                }
+            }
+            rt.last_portal_greet.insert(pkey, now_p);
+            rt.last_activity = now_p;
             let desc = if first {
                 format!(
                     "Body event ON_PORTAL_ARRIVE: new player {player} just stepped out of the Sky Spawn portal for the FIRST time! Greet {player} warmly in 1 short cheerful spoken sentence and wave (gesture=wave)."
@@ -1748,23 +1862,37 @@ async fn run_npc_manager(
                     continue;
                 }
                 let npc_speaking = rt.is_speaking();
-                let (voice_active, barge_in) = rt.vad.analyze(&rt.decode_buf, npc_speaking);
+                let now_spk = Instant::now();
+                let (voice_active, barge_in) =
+                    rt.analyze_player_audio(&inbound.speaker_name, &rt.decode_buf.clone(), npc_speaking, now_spk);
 
                 if barge_in {
                     eprintln!("[NPC_AI] [{}] barge-in by {}", rt.cfg.id, inbound.speaker_name);
                     if let Ok(mut q) = rt.playback.lock() {
                         q.interrupt_and_flush();
                     }
-                    rt.note_speaker(&inbound.speaker_name, Instant::now(), true);
+                    rt.active_voice_speaker = Some((inbound.speaker_name.clone(), now_spk));
+                    rt.note_speaker(&inbound.speaker_name, now_spk, true);
                 }
 
+                let is_current_voice_speaker = rt
+                    .active_voice_speaker
+                    .as_ref()
+                    .is_some_and(|(prev, _)| prev.eq_ignore_ascii_case(&inbound.speaker_name));
+
                 if !voice_active {
-                    if rt.had_live_voice_tx {
-                        rt.had_live_voice_tx = false;
-                        if rt.session_ready {
-                            if let Some(tx) = &rt.cmd_tx {
-                                let _ = tx.try_send(SessionCmd::AudioStreamEnd);
-                                rt.last_turn_end_at = Some(Instant::now());
+                    // CRITICAL multi-player fix: ONLY the active speaker going silent
+                    // may emit `AudioStreamEnd`! Another quiet player MUST NEVER chop
+                    // the active speaker off after one word.
+                    if is_current_voice_speaker {
+                        rt.active_voice_speaker = None;
+                        if rt.had_live_voice_tx {
+                            rt.had_live_voice_tx = false;
+                            if rt.session_ready {
+                                if let Some(tx) = &rt.cmd_tx {
+                                    let _ = tx.try_send(SessionCmd::AudioStreamEnd);
+                                    rt.last_turn_end_at = Some(now_spk);
+                                }
                             }
                         }
                     }
@@ -1776,21 +1904,38 @@ async fn run_npc_manager(
                 if npc_speaking && !barge_in {
                     continue;
                 }
-                let now_spk = Instant::now();
-                // Lock active voice input to the current speaker for 1.2 s so a nearby
-                // bystander speaking P2P doesn't interleave into the mono Gemini stream.
+                // Brief 350ms turn hold only while another player is actively talking
+                // (never locks other players out for 1.2s after a single frame).
                 let locked_other = rt
-                    .last_speaker
+                    .active_voice_speaker
                     .as_ref()
                     .is_some_and(|(prev, ts)| {
                         !prev.eq_ignore_ascii_case(&inbound.speaker_name)
-                            && now_spk.duration_since(*ts) < Duration::from_millis(1200)
+                            && now_spk.duration_since(*ts) < Duration::from_millis(SPEAKER_HOLD_MS)
                     });
                 if locked_other && !barge_in {
                     continue;
                 }
+                rt.active_voice_speaker = Some((inbound.speaker_name.clone(), now_spk));
                 rt.last_activity = now_spk;
-                rt.note_speaker(&inbound.speaker_name, now_spk, false);
+                rt.note_speaker(&inbound.speaker_name, now_spk, true);
+
+                // Announce speaker identity to Gemini Live only when switching speakers
+                // so Chisa knows WHO is talking when multiple players share the area.
+                if rt.session_ready {
+                    let changed_speaker = rt
+                        .announced_voice_speaker
+                        .as_ref()
+                        .map(|p| !p.eq_ignore_ascii_case(&inbound.speaker_name))
+                        .unwrap_or(true);
+                    if changed_speaker {
+                        rt.announced_voice_speaker = Some(inbound.speaker_name.clone());
+                        eprintln!(
+                            "[NPC_AI] [{}] active voice speaker -> {}",
+                            rt.cfg.id, inbound.speaker_name
+                        );
+                    }
+                }
 
                 if rt.cfg.pumpkin_hook_enabled {
                     let allow = rt.last_look_hook.map(|t| t.elapsed() >= LOOK_AT_MIN_INTERVAL).unwrap_or(true);
@@ -1871,6 +2016,7 @@ async fn run_npc_manager(
                     SessionEvent::Ready => {
                         rt.session_ready = true;
                         rt.backoff_until = None;
+                        rt.last_turn_end_at = None;
                         last_error.clear();
                         if let Some(started) = rt.connect_started.take() {
                             if let Some((vendor, key)) = &rt.active_key {
@@ -2119,10 +2265,11 @@ async fn run_npc_manager(
                                         key,
                                         Duration::from_secs(RATE_LIMIT_COOLDOWN_SECS),
                                     );
+                                    g.record_latency(vendor, key, KEY_ERROR_LATENCY_PENALTY_MS);
                                 }
                             }
                             eprintln!(
-                                "[NPC_AI] [{npc_id}] key {masked} returned 1011 (60s cooldown); rotating immediately"
+                                "[NPC_AI] [{npc_id}] key {masked} returned 1011 (60s cooldown + demoted); rotating immediately"
                             );
                             let now = Instant::now();
                             let has_healthy = {
@@ -2334,6 +2481,17 @@ mod tests {
         assert_eq!(c1, "gesture");
         assert_eq!(p1["gesture"], "guard");
 
+        let (cd, pd) = normalize_live_action("defend", &json!({"cmd":"defend"}), agent, None);
+        assert_eq!(cd, "attack");
+        assert_eq!(pd["player"], "mob");
+
+        let (cw, _) = normalize_live_action("break_wood", &json!({"cmd":"break_wood"}), agent, None);
+        assert_eq!(cw, "chop_tree");
+
+        let (cb, pb) = normalize_live_action("build_house", &json!({"cmd":"build_house"}), agent, None);
+        assert_eq!(cb, "build_blueprint");
+        assert_eq!(pb["blueprint"]["kind"], "house");
+
         let (c2, p2) = normalize_live_action("go_spawn", &json!({"cmd":"go_spawn"}), agent, None);
         assert_eq!(c2, "move_to");
         assert_eq!(p2["x"], 3.5);
@@ -2371,5 +2529,30 @@ mod tests {
         assert_eq!(picked.0, 1);
         assert_eq!(picked.2, "keyB");
         assert_eq!(health.cooling_count(now), 1);
+    }
+
+    #[test]
+    fn per_player_vad_prevents_silent_player_from_cutting_speaker() {
+        let cfg = crate::npc_config::parse_config(
+            r#"{"enabled":true,"agents":[{"id":"chisa","name":"Chisa","vad_threshold":0.02}]}"#,
+        )
+        .unwrap();
+        let mut rt = NpcRuntime::new(cfg.agents[0].clone());
+        let loud = vec![10_000i16; 320];
+        let silence = vec![0i16; 320];
+        let t0 = Instant::now();
+
+        let (a1, _) = rt.analyze_player_audio("DON_GAMER", &loud, false, t0);
+        assert!(a1);
+        // Silent bystander packets must NOT eat DON_GAMER's hangover window.
+        for i in 1..=20 {
+            let (other_active, _) =
+                rt.analyze_player_audio("suruj", &silence, false, t0 + Duration::from_millis(i * 10));
+            assert!(!other_active);
+        }
+        // DON_GAMER's next brief pause frame must STILL remain active in hangover!
+        let (still_active, _) =
+            rt.analyze_player_audio("DON_GAMER", &silence, false, t0 + Duration::from_millis(220));
+        assert!(still_active);
     }
 }

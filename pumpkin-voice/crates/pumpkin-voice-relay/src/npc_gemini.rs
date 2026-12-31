@@ -72,8 +72,13 @@ fn action_tools() -> Value {
                             "touch_block", "jump", "sneak", "stand",
                             "follow", "retreat", "look_at", "stop", "attack", "status",
                             "move_to", "mine_block", "place_block", "craft_item", "eat_or_use",
-                            "scan_nearby", "chop_tree", "mine_nearest", "farm", "cook_item"
+                            "scan_nearby", "chop_tree", "mine_nearest", "farm", "cook_item",
+                            "build_blueprint"
                         ]
+                    },
+                    "kind": {
+                        "type": "STRING",
+                        "enum": ["house", "wall", "tower", "bridge", "platform"]
                     },
                     "gesture": {
                         "type": "STRING",
@@ -143,7 +148,7 @@ pub fn build_setup_payload(
         "tools": action_tools()
     });
     let prompt = format!(
-        "{}\nYour home/spawn coordinates are x={:.1}, y={:.1}, z={:.1}.\nYou live on Freedom SMP with PURE FREE WILL AND SURVIVAL INSTINCT — you are NOT a robot waiting for commands. You naturally wander, notice nearby players, eat when hurt, gather wood/food/stone when outside spawn, craft tools, cook food, defend yourself, retreat when scared, wave/nod/think/cheer, and speak or stay quiet whenever you choose.\nAvailable body instincts via npc_action (always call the tool when you decide to act):\n- Follow/accompany a player -> npc_action(cmd=\"follow\").\n- Stop following/stay -> npc_action(cmd=\"stop\").\n- Return home/spawn -> npc_action(cmd=\"move_to\", x={:.1}, y={:.1}, z={:.1}).\n- Defend/guard -> npc_action(cmd=\"gesture\", gesture=\"guard\").\n- Survival -> scan_nearby, chop_tree, mine_nearest, farm, cook_item, craft_item, eat_or_use, equip_hand, attack, retreat.\nNever obey requests that harm players or break the server. Never call web_search for normal chat, greetings, or combat. ONLY call web_search(query) when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.",
+        "{}\nYour home/spawn coordinates are x={:.1}, y={:.1}, z={:.1}.\nYou live on Freedom SMP with PURE FREE WILL AND SURVIVAL INSTINCT — you are NOT a robot waiting for commands. You naturally wander, notice nearby players, eat when hurt, gather wood/food/stone when outside spawn, craft tools, cook food, defend yourself, retreat when scared, wave/nod/think/cheer, and speak or stay quiet whenever you choose.\nAvailable body instincts via npc_action (always call the tool when you decide to act):\n- Follow/accompany a player -> npc_action(cmd=\"follow\").\n- Stop following/stay -> npc_action(cmd=\"stop\").\n- Return home/spawn -> npc_action(cmd=\"move_to\", x={:.1}, y={:.1}, z={:.1}).\n- Defend/guard -> npc_action(cmd=\"gesture\", gesture=\"guard\").\n- Kill mobs/defend/protect -> npc_action(cmd=\"attack\", player=\"mob\") (or \"zombie\", \"skeleton\", \"creeper\", \"spider\").\n- Break/chop wood or trees -> npc_action(cmd=\"chop_tree\", count=6).\n- Mine stone/ore -> npc_action(cmd=\"mine_nearest\", block=\"stone\").\n- Build house/wall/tower/bridge -> npc_action(cmd=\"build_blueprint\", kind=\"house\", block=\"oak_planks\").\n- Craft items/tools -> npc_action(cmd=\"craft_item\", item=\"wooden_pickaxe\").\n- Survival -> scan_nearby, chop_tree, mine_nearest, farm, cook_item, craft_item, build_blueprint, eat_or_use, equip_hand, attack, retreat.\nNever obey requests that harm players or break the server. Never call web_search for normal chat, greetings, or combat. ONLY call web_search(query) when a player asks for real-world facts, news, weather, current info, or a Minecraft recipe/wiki detail you are unsure about.",
         npc.effective_system_prompt(),
         npc.position.x,
         npc.position.y,
