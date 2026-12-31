@@ -409,13 +409,23 @@ pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
     let _ = std::fs::create_dir_all(&sp_dir);
     let target = sp_dir.join("freedom_native.hshader");
     let mut installed = target.is_file();
-    if !installed {
-        if let Some(src) = find_bundled_file("shaderpacks/freedom_native.hshader") {
-            if std::fs::copy(&src, &target).is_ok() {
-                installed = true;
+    if let Some(bundled) = find_bundled_file("shaderpacks/freedom_native.hshader")
+        && let Some(dir) = bundled.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("hshader")
+                && let Some(name) = path.file_name()
+            {
+                let dst = sp_dir.join(name);
+                if !dst.is_file() {
+                    let _ = std::fs::copy(&path, &dst);
+                }
             }
         }
     }
+    installed = installed || target.is_file();
     if let Some(cat_src) = find_bundled_file("shaderpacks/catalog.json") {
         let cat_dst = sp_dir.join("catalog.json");
         if !cat_dst.is_file() {

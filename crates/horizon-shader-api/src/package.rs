@@ -243,13 +243,123 @@ fn read_dir(dir: &Path, prefix: &str, files: &mut BTreeMap<String, Vec<u8>>) -> 
 }
 
 
-/// Flagship bundled native shader pack library (`Freedom Native Shader`).
-pub const BUILTIN_SHADERS: [(&str, &str, &str, u64); 1] = [(
-    "freedom_native",
-    "Freedom Native Shader",
-    "Original mobile TBDR-tuned WGSL shader with waving world, transparent refraction water, 3D colored block lights, glowing ores, quarter-res bloom, procedural clouds/aurora, ACES + Bayer dithering, 3 tiers (Fast/Balanced/Ultra) and 3 styles (Reimagined/Unbound/Spooky).",
-    250_000,
-)];
+/// Bundled Freedom shader pack library: flagship + 20 phone-optimized presets.
+pub const BUILTIN_SHADERS: &[(&str, &str, &str, u64)] = &[
+    (
+        "freedom_native",
+        "Freedom Native Shader",
+        "Original mobile TBDR-tuned WGSL shader with waving world, transparent refraction water, 3D colored block lights, glowing ores, quarter-res bloom, procedural clouds/aurora, ACES + Bayer dithering, 3 tiers (Fast/Balanced/Ultra) and 3 styles (Reimagined/Unbound/Spooky).",
+        250_000,
+    ),
+    ("freedom_aurora", "Freedom Aurora", "Phone-fast clear sky with bright night aurora and soft unbound colors.", 180_000),
+    ("freedom_zenith", "Freedom Zenith", "Crisp high-clarity daylight preset tuned for 4-6 chunk view distance on phones.", 180_000),
+    ("freedom_cinematic", "Freedom Cinematic", "Balanced cinematic look with real shadows, soft bloom and rich contrast.", 180_000),
+    ("freedom_bloodmoon", "Freedom Blood Moon", "Spooky night preset with blood moon, moody fog and balanced shadows.", 180_000),
+    ("freedom_ultra", "Freedom Ultra", "Full quality preset: high shadows, water mirror reflection and bloom.", 180_000),
+    ("freedom_performance", "Freedom Performance", "Maximum FPS preset: fast tier, no shadows, no bloom, light fog.", 180_000),
+    ("freedom_vivid", "Freedom Vivid", "Vivid saturated colors and bloom for colorful phone screens.", 180_000),
+    ("freedom_foggy", "Freedom Foggy", "Thick atmospheric fog for a mysterious look with minimum GPU cost.", 180_000),
+    ("freedom_nightfall", "Freedom Nightfall", "Dark spooky nights with glowing bloom lights and low GPU load.", 180_000),
+    ("freedom_daydream", "Freedom Daydream", "Bright balanced daylight preset with bloom and floaty clouds.", 180_000),
+    ("freedom_retro", "Freedom Retro", "Static world, fast tier, clean colors for weak phones.", 180_000),
+    ("freedom_ocean", "Freedom Ocean", "Water-focused ultra preset with mirror reflections and bloom.", 180_000),
+    ("freedom_ember", "Freedom Ember", "Warm spooky ultra preset with shadows, bloom and mirror water.", 180_000),
+    ("freedom_frost", "Freedom Frost", "Cool balanced preset with gentle fog and shadows.", 180_000),
+    ("freedom_minimal", "Freedom Minimal", "Smallest GPU cost preset with near-vanilla clarity and minimal fog.", 180_000),
+    ("freedom_storm", "Freedom Storm", "Heavy fog spooky weather mood with balanced shadows.", 180_000),
+    ("freedom_goldenhour", "Freedom Golden Hour", "Warm sunset tones, balanced shadows and soft bloom.", 180_000),
+    ("freedom_balanced", "Freedom Balanced", "All-round balanced fast preset for 4-8 GB phones.", 180_000),
+    ("freedom_softlight", "Freedom Softlight", "Soft bloom daylight preset with light fog on the fast tier.", 180_000),
+    ("freedom_sharp", "Freedom Sharp", "Sharp low-fog preset with fast tier for clear far terrain.", 180_000),
+];
+
+struct ShaderVariant {
+    id: &'static str,
+    style: &'static str,
+    tier: &'static str,
+    waving: bool,
+    bloom: bool,
+    fog: &'static str,
+    shadow: bool,
+    water: bool,
+}
+
+const SHADER_VARIANTS: &[ShaderVariant] = &[
+    ShaderVariant { id: "freedom_aurora", style: "Unbound", tier: "Fast", waving: true, bloom: false, fog: "0.8", shadow: false, water: false },
+    ShaderVariant { id: "freedom_zenith", style: "Reimagined", tier: "Fast", waving: true, bloom: false, fog: "0.7", shadow: false, water: false },
+    ShaderVariant { id: "freedom_cinematic", style: "Reimagined", tier: "Balanced", waving: true, bloom: true, fog: "1.1", shadow: true, water: false },
+    ShaderVariant { id: "freedom_bloodmoon", style: "Spooky", tier: "Balanced", waving: true, bloom: true, fog: "1.4", shadow: true, water: false },
+    ShaderVariant { id: "freedom_ultra", style: "Reimagined", tier: "Ultra", waving: true, bloom: true, fog: "1.0", shadow: true, water: true },
+    ShaderVariant { id: "freedom_performance", style: "Reimagined", tier: "Fast", waving: false, bloom: false, fog: "0.6", shadow: false, water: false },
+    ShaderVariant { id: "freedom_vivid", style: "Unbound", tier: "Fast", waving: true, bloom: true, fog: "0.8", shadow: false, water: false },
+    ShaderVariant { id: "freedom_foggy", style: "Spooky", tier: "Fast", waving: true, bloom: false, fog: "1.8", shadow: false, water: false },
+    ShaderVariant { id: "freedom_nightfall", style: "Spooky", tier: "Fast", waving: true, bloom: true, fog: "0.9", shadow: false, water: false },
+    ShaderVariant { id: "freedom_daydream", style: "Unbound", tier: "Balanced", waving: true, bloom: true, fog: "0.9", shadow: true, water: false },
+    ShaderVariant { id: "freedom_retro", style: "Reimagined", tier: "Fast", waving: false, bloom: false, fog: "0.5", shadow: false, water: false },
+    ShaderVariant { id: "freedom_ocean", style: "Unbound", tier: "Ultra", waving: true, bloom: true, fog: "0.9", shadow: true, water: true },
+    ShaderVariant { id: "freedom_ember", style: "Spooky", tier: "Ultra", waving: true, bloom: true, fog: "1.2", shadow: true, water: true },
+    ShaderVariant { id: "freedom_frost", style: "Unbound", tier: "Balanced", waving: true, bloom: false, fog: "1.2", shadow: true, water: false },
+    ShaderVariant { id: "freedom_minimal", style: "Reimagined", tier: "Fast", waving: false, bloom: false, fog: "0.4", shadow: false, water: false },
+    ShaderVariant { id: "freedom_storm", style: "Spooky", tier: "Balanced", waving: true, bloom: false, fog: "1.6", shadow: true, water: false },
+    ShaderVariant { id: "freedom_goldenhour", style: "Reimagined", tier: "Balanced", waving: true, bloom: true, fog: "0.9", shadow: true, water: false },
+    ShaderVariant { id: "freedom_balanced", style: "Unbound", tier: "Balanced", waving: true, bloom: false, fog: "1.0", shadow: true, water: false },
+    ShaderVariant { id: "freedom_softlight", style: "Reimagined", tier: "Fast", waving: true, bloom: true, fog: "0.8", shadow: false, water: false },
+    ShaderVariant { id: "freedom_sharp", style: "Unbound", tier: "Fast", waving: true, bloom: false, fog: "0.5", shadow: false, water: false },
+];
+
+fn variant_by_id(id: &str) -> Option<&'static ShaderVariant> {
+    SHADER_VARIANTS.iter().find(|v| v.id == id)
+}
+
+fn set_option_default(manifest: &str, option_id: &str, new_default: &str) -> String {
+    let mut out = String::with_capacity(manifest.len() + 32);
+    let mut in_option = false;
+    let mut matches = false;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[[") {
+            in_option = trimmed == "[[options]]";
+            matches = false;
+        } else if in_option && trimmed.starts_with("id = ") {
+            matches = trimmed.trim_start_matches("id = ").trim_matches('"') == option_id;
+        } else if in_option && matches && trimmed.starts_with("default = ") {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(indent);
+            out.push_str("default = ");
+            out.push_str(new_default);
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn apply_shader_variant(files: &mut BTreeMap<String, Vec<u8>>, id: &str) {
+    let Some(v) = variant_by_id(id) else { return };
+    let Some(meta) = BUILTIN_SHADERS.iter().find(|(pid, ..)| *pid == id) else { return };
+    let Some(raw) = files.get(MANIFEST) else { return };
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    text = text.replace("id = \"freedom_native\"", &format!("id = \"{}\"", id));
+    text = text.replace("name = \"Freedom Native Shader\"", &format!("name = \"{}\"", meta.1));
+    text = text.replace(
+        "Mobile TBDR-tuned WGSL shader with 3 tiers (Fast, Balanced, Ultra) and 3 styles (Reimagined, Unbound, Spooky).",
+        meta.2,
+    );
+    text = set_option_default(&text, "perf_tier", &format!("\"{}\"", v.tier));
+    text = set_option_default(&text, "visual_style", &format!("\"{}\"", v.style));
+    text = set_option_default(&text, "waving_world", if v.waving { "true" } else { "false" });
+    text = set_option_default(&text, "bloom", if v.bloom { "true" } else { "false" });
+    text = set_option_default(&text, "fog_density", v.fog);
+    text = set_option_default(&text, "shadow_mode", if v.shadow { "true" } else { "false" });
+    text = set_option_default(&text, "water_mirror", if v.water { "true" } else { "false" });
+    if v.tier == "Ultra" {
+        text = set_option_default(&text, "shadow_res", "\"1024\"");
+        text = set_option_default(&text, "shadow_dist", "\"96\"");
+    }
+    files.insert(MANIFEST.to_owned(), text.into_bytes());
+}
 
 /// Extended store library (kept empty — custom `.hshader` imports remain fully supported).
 pub const HORIZON_SHADER_STORE_LIBRARY: [(&str, &str, &str, u64); 0] = [];
@@ -269,7 +379,7 @@ pub fn builtin_shader_pack(id: &str) -> Option<Pack> {
         .split('-')
         .next()
         .unwrap_or(id);
-    if clean_id != "freedom_native" {
+    if clean_id != "freedom_native" && variant_by_id(clean_id).is_none() {
         return None;
     }
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -1062,6 +1172,10 @@ fn post(input: PostInput) -> vec4<f32> {
 "#,
     );
 
+    if clean_id != "freedom_native" {
+        apply_shader_variant(&mut files, clean_id);
+    }
+
     Pack::from_files(files).ok()
 }
 
@@ -1074,6 +1188,15 @@ pub fn build_builtin_hshader_bytes(id: &str) -> Option<Vec<u8>> {
 mod freedom_native_tests {
     use super::*;
     #[test]
+    #[test]
+    fn all_builtin_shader_variants_validate_cleanly() {
+        for (id, _name, _desc, _dl) in BUILTIN_SHADERS {
+            let pack = builtin_shader_pack(id).unwrap_or_else(|| panic!("missing builtin pack {id}"));
+            let report = crate::check(&pack).unwrap_or_else(|e| panic!("{id} failed check: {e:?}"));
+            assert_eq!(report.manifest.id, *id);
+        }
+    }
+
     fn freedom_native_builtin_pack_validates_cleanly() {
         let pack = builtin_shader_pack("freedom_native").expect("freedom_native builtin pack must exist");
         let report = crate::check(&pack).unwrap_or_else(|e| panic!("freedom_native failed check: {e:?}"));

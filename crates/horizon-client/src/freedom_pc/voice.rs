@@ -117,6 +117,7 @@ pub struct PcMicProcessor {
     initialized: bool,
     hpf_prev_in: f32,
     hpf_prev_out: f32,
+    agc_gain: f32,
 }
 
 impl PcMicProcessor {
@@ -139,6 +140,7 @@ impl PcMicProcessor {
             initialized: false,
             hpf_prev_in: 0.0,
             hpf_prev_out: 0.0,
+            agc_gain: 1.0,
         }
     }
 
@@ -166,8 +168,32 @@ impl PcMicProcessor {
         }
         let n = pcm.len();
         if self.out_buf.len() >= n {
+            let mut crossings = 0usize;
+            let mut prev = pcm[0];
+            for &s in pcm.iter().skip(1) {
+                if (s >= 0) != (prev >= 0) {
+                    crossings += 1;
+                }
+                prev = s;
+            }
+            let noise_like = n >= 16 && crossings as f32 / n as f32 > 0.30;
+            let post_energy: f32 = self.out_buf[..n]
+                .iter()
+                .map(|v| {
+                    let c = v.clamp(-1.0, 1.0);
+                    c * c
+                })
+                .sum();
+            let post_rms = (post_energy / n.max(1) as f32).sqrt();
+            if !noise_like && post_rms > 0.0015 {
+                let target = (0.11 / post_rms).clamp(0.85, 2.4);
+                self.agc_gain += (target - self.agc_gain) * 0.05;
+            } else {
+                self.agc_gain += (1.0 - self.agc_gain) * 0.10;
+            }
+            let makeup = self.agc_gain;
             for (i, s) in pcm.iter_mut().enumerate() {
-                let limited = (self.out_buf[i].clamp(-1.0, 1.0) * 1.15).tanh();
+                let limited = (self.out_buf[i].clamp(-1.0, 1.0) * makeup * 1.15).tanh();
                 *s = (limited * 32767.0).clamp(-32768.0, 32767.0) as i16;
             }
             self.out_buf.drain(..n);

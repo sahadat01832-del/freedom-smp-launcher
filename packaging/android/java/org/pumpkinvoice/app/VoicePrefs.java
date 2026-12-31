@@ -81,7 +81,7 @@ public final class VoicePrefs {
     public int getRange() { return sp.getInt("range", 1); } // 0=Whisper, 1=Normal, 2=Shout
     public void setRange(int v) { sp.edit().putInt("range", v).apply(); }
 
-    public float getNoiseGate() { return sp.getFloat("noise_gate", 0.022f); }
+    public float getNoiseGate() { return sp.getFloat("noise_gate", 0.012f); }
     public void setNoiseGate(float v) { sp.edit().putFloat("noise_gate", v).apply(); }
 
     public String getTeamName() { return sp.getString("team_name", ""); }

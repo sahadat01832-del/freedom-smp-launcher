@@ -217,7 +217,11 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
             source: SourceId::Horizon,
             id: id.to_owned(),
             slug: id.to_owned(),
-            title: format!("[MED] {}", title.replace("Horizon", "Freedom")),
+            title: if id.starts_with("freedom_") {
+                title.to_owned()
+            } else {
+                format!("[MED] {}", title.replace("Horizon", "Freedom"))
+            },
             summary: summary.replace("Horizon", "Freedom"),
             author: "Freedom SMP".into(),
             downloads,

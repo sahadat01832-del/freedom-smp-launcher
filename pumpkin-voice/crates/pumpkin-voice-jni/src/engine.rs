@@ -276,7 +276,7 @@ impl VoiceEngine {
             state,
             running,
             rx_thread,
-            dsp: Mutex::new(VoiceDsp::new(0.022)),
+            dsp: Mutex::new(VoiceDsp::new(0.012)),
             adpcm: Mutex::new(AdpcmState::new()),
             tx_seq: Mutex::new(0),
             tx_adpcm_buf: Mutex::new(Vec::with_capacity(200)),

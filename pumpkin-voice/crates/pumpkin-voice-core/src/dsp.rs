@@ -2,6 +2,7 @@
 //! - 80 Hz High-Pass Filter (cuts fan/wind rumble)
 //! - Spectral noise suppression (256-point STFT, adaptive noise profile, smooth gains)
 //! - Smooth Attack/Hold/Release noise gate (VAD), bypassable for PTT
+//! - Gentle automatic gain control (lifts quiet voices after denoise)
 //! - Soft-clipping limiter to prevent harsh shouting distortion
 
 use std::f32::consts::PI;
@@ -229,6 +230,23 @@ fn fft_radix2(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool)
     }
 }
 
+
+/// True when a frame has the high zero-crossing rate typical of hiss/noise.
+fn is_noise_like(pcm: &[i16]) -> bool {
+    if pcm.len() < 16 {
+        return false;
+    }
+    let mut crossings = 0usize;
+    let mut prev = pcm[0];
+    for &s in &pcm[1..] {
+        if (s >= 0) != (prev >= 0) {
+            crossings += 1;
+        }
+        prev = s;
+    }
+    crossings as f32 / pcm.len() as f32 > 0.30
+}
+
 #[derive(Clone, Debug)]
 pub struct VoiceDsp {
     hpf_alpha: f32,
@@ -240,6 +258,7 @@ pub struct VoiceDsp {
     hold_remaining: u32,
     noise_suppression: bool,
     denoiser: SpectralDenoiser,
+    agc_gain: f32,
 }
 
 impl Default for VoiceDsp {
@@ -261,6 +280,7 @@ impl VoiceDsp {
             hold_remaining: 0,
             noise_suppression: true,
             denoiser: SpectralDenoiser::new(),
+            agc_gain: 1.0,
         }
     }
 
@@ -300,13 +320,38 @@ impl VoiceDsp {
             *s = (y.clamp(-1.0, 1.0) * 32768.0) as i16;
         }
         let rms = (energy_sum / pcm.len() as f32).sqrt();
+        let noise_like = is_noise_like(pcm);
 
         if self.noise_suppression && pcm.len() >= 320 {
             self.denoiser.process_frame(pcm);
         }
 
+        // Clarity: gentle automatic gain control lifts quiet voices. It only runs
+        // while the VAD gate is active and the frame is not noise-like (low zero
+        // crossing rate), so hiss is never boosted.
+        let gate_active = bypass_gate || rms >= self.gate_threshold || self.hold_remaining > 0;
+        if self.gate_threshold > 0.0 && gate_active && !noise_like {
+            let post_energy: f32 = pcm
+                .iter()
+                .map(|s| {
+                    let v = *s as f32 / 32768.0;
+                    v * v
+                })
+                .sum();
+            let post_rms = (post_energy / pcm.len() as f32).sqrt();
+            if post_rms > 0.0015 {
+                let target = (0.11 / post_rms).clamp(0.85, 2.4);
+                self.agc_gain += (target - self.agc_gain) * 0.05;
+            } else {
+                self.agc_gain += (1.0 - self.agc_gain) * 0.05;
+            }
+        } else {
+            self.agc_gain += (1.0 - self.agc_gain) * 0.10;
+        }
+
+        let makeup = self.agc_gain;
         for s in pcm.iter_mut() {
-            let x = *s as f32 / 32768.0;
+            let x = *s as f32 / 32768.0 * makeup;
             let limited = (x * 1.15).tanh();
             *s = (limited * 32767.0).clamp(-32768.0, 32767.0) as i16;
         }
