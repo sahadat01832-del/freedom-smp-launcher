@@ -925,13 +925,18 @@ mod tests {
             .filter_map(|e| e.ok().map(|x| x.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hshader"))
             .collect();
-        assert_eq!(
-            hshaders.len(),
-            1,
-            "expected only freedom_native.hshader in {}, found {:?}",
+        assert!(
+            hshaders.len() >= 21,
+            "expected flagship + 20 phone shader packs in {}, found {}",
             dir.display(),
-            hshaders
+            hshaders.len()
         );
+        for path in &hshaders {
+            let pack = Pack::read(path)
+                .unwrap_or_else(|e| panic!("Pack::read {} failed: {e}", path.display()));
+            check(&pack)
+                .unwrap_or_else(|p| panic!("{} check failed: {p:?}", path.display()));
+        }
 
         let builtin = horizon_shader_api::builtin_shader_pack("freedom_native")
             .expect("freedom_native builtin pack missing");
