@@ -92,6 +92,9 @@ public final class FreedomRemoteConfig {
         public final String securityUdpHost;
         public final int securityUdpPort;
         public final String appealContact;
+        public final boolean killSwitch;
+        public final String killSwitchMessage;
+        public final boolean forceUpdate;
 
         public Config(
                 int schemaVersion,
@@ -112,7 +115,10 @@ public final class FreedomRemoteConfig {
                 String securityApiUrl,
                 String securityUdpHost,
                 int securityUdpPort,
-                String appealContact) {
+                String appealContact,
+                boolean killSwitch,
+                String killSwitchMessage,
+                boolean forceUpdate) {
             this.schemaVersion = schemaVersion;
             this.latestVersionCode = latestVersionCode;
             this.latestVersionName = latestVersionName;
@@ -132,6 +138,11 @@ public final class FreedomRemoteConfig {
             this.securityUdpHost = securityUdpHost != null ? securityUdpHost : "";
             this.securityUdpPort = securityUdpPort;
             this.appealContact = appealContact != null ? appealContact : "";
+            this.killSwitch = killSwitch;
+            this.killSwitchMessage = (killSwitchMessage != null && !killSwitchMessage.trim().isEmpty())
+                    ? killSwitchMessage.trim()
+                    : "This Freedom SMP version is disabled. Please update to the latest version.";
+            this.forceUpdate = forceUpdate;
         }
 
         public boolean hasSecurityUdpEndpoint() {
@@ -140,7 +151,9 @@ public final class FreedomRemoteConfig {
         }
 
         public boolean isForcedUpdateRequired(int currentVersionCode) {
-            return minSupportedVersionCode > currentVersionCode;
+            if (killSwitch) return true;
+            if (minSupportedVersionCode > currentVersionCode) return true;
+            return forceUpdate && latestVersionCode > currentVersionCode;
         }
 
         public boolean isOptionalUpdateAvailable(int currentVersionCode) {
@@ -283,6 +296,9 @@ public final class FreedomRemoteConfig {
                 securityApiUrl = DEFAULT_SECURITY_API_URL;
             }
             String appealContact = obj.optString("appeal_contact", "Join Freedom SMP Discord for appeal").trim();
+            boolean killSwitch = obj.optBoolean("kill_switch", false);
+            String killSwitchMessage = obj.optString("kill_switch_message", "").trim();
+            boolean forceUpdate = obj.optBoolean("force_update", false);
             String maintMsg = obj.optString("maintenance_message",
                     "Freedom SMP is currently under maintenance. Please try again soon.");
             String announcement = obj.optString("announcement", "").trim();
@@ -317,7 +333,8 @@ public final class FreedomRemoteConfig {
                     schemaVersion, latestCode, latestName, minCode,
                     apkUrl, apkSha256, changelog, maintenance, maintMsg, announcement,
                     voiceHost, voicePort, servers, rawServersJson, source,
-                    securityApiUrl, securityUdpHost, securityUdpPort, appealContact);
+                    securityApiUrl, securityUdpHost, securityUdpPort, appealContact,
+                    killSwitch, killSwitchMessage, forceUpdate);
         } catch (Throwable ignored) {
             return null;
         }
@@ -346,7 +363,10 @@ public final class FreedomRemoteConfig {
                 DEFAULT_SECURITY_API_URL,
                 DEFAULT_SECURITY_UDP_HOST,
                 DEFAULT_SECURITY_UDP_PORT,
-                "Join Freedom SMP Discord for appeal");
+                "Join Freedom SMP Discord for appeal",
+                false,
+                "",
+                false);
     }
 
     private static String serializeServers(List<ServerItem> servers) {

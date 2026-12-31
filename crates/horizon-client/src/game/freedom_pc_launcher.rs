@@ -1111,6 +1111,14 @@ impl PcLauncherApp {
         self.hits.clear();
         let (w, h) = (ui.w, ui.h);
         ui.fill(0.0, 0.0, w, h, BG_CANVAS);
+        if let Some(msg) = self.block_reason() {
+            ui.rounded(120.0, h * 0.5 - 90.0, w - 240.0, 180.0, 16.0, BG_CARD);
+            ui.border(120.0, h * 0.5 - 90.0, w - 240.0, 180.0, 16.0, CORAL);
+            ui.text_centered(Face::SemiBold, 20.0, w * 0.5, h * 0.5 - 50.0, CORAL, "Freedom SMP Launcher Disabled");
+            let body = ui.fit_text(Face::Regular, 13.0, &msg, w - 300.0);
+            ui.text_centered(Face::Regular, 13.0, w * 0.5, h * 0.5 - 10.0, TEXT, &body);
+            return;
+        }
 
         // Slim anchored sidebar
         let side_w = 208.0f32.min(w * 0.25);
@@ -2785,7 +2793,28 @@ impl PcLauncherApp {
         }
     }
 
+    /// Message shown instead of the launcher when the remote kill switch is on,
+    /// or `force_update` requires a newer PC build.
+    fn block_reason(&self) -> Option<String> {
+        let rc = self.remote_cfg.as_ref()?;
+        if rc.kill_switch {
+            return Some(rc.kill_switch_message.clone());
+        }
+        if rc.force_update && rc.update_available {
+            return Some(format!(
+                "Update required: PC v{} is available. Install it from the Updates page.",
+                rc.pc_version
+            ));
+        }
+        None
+    }
+
     fn try_launch(&mut self, join_smp: bool, event_loop: &ActiveEventLoop) {
+        if let Some(msg) = self.block_reason() {
+            self.show_toast(msg, CORAL);
+            self.page = NavPage::Updates;
+            return;
+        }
         if let Some(res) = self.resources_dir.clone() {
             self.outcome = LaunchOutcome::Launch {
                 join_smp,

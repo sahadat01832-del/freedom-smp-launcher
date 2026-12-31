@@ -81,6 +81,9 @@ pub struct RemotePcConfig {
     pub server_host: String,
     pub server_port: u16,
     pub update_available: bool,
+    pub kill_switch: bool,
+    pub kill_switch_message: String,
+    pub force_update: bool,
 }
 
 impl RemotePcConfig {
@@ -402,6 +405,19 @@ pub fn fetch_remote_config() -> Option<RemotePcConfig> {
             .unwrap_or(0) as u16,
         server_host,
         server_port,
+        kill_switch: val
+            .get("kill_switch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        kill_switch_message: val
+            .get("kill_switch_message")
+            .and_then(Value::as_str)
+            .unwrap_or("This Freedom SMP version is disabled. Please update to the latest version.")
+            .to_owned(),
+        force_update: val
+            .get("force_update")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 

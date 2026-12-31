@@ -253,6 +253,10 @@ public final class FreedomLauncherActivity extends Activity {
     }
 
     private void handleRemoteConfigReady() {
+        if (remoteConfig != null && remoteConfig.killSwitch) {
+            showLauncherDisabledUi(remoteConfig.killSwitchMessage, remoteConfig.appealContact);
+            return;
+        }
         if (remoteConfig != null && remoteConfig.isForcedUpdateRequired(BuildConfig.VERSION_CODE)) {
             showForcedUpdateUi(remoteConfig);
             return;
