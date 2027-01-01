@@ -12,6 +12,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pumpkin_voice_core::protocol::{ShopSyncItem, ShopSyncItemV2};
 
+/// Delivery result: a definitive rejection may safely refund the coins, while
+/// `Pending` (timeout / unconfirmed) must NOT auto-refund because the items
+/// may already have been delivered.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DeliveryError {
+    Rejected(String),
+    Pending(String),
+}
+
 pub const SHOP_REPLAY_TTL: Duration = Duration::from_secs(60);
 pub const SHOP_BUY_COOLDOWN: Duration = Duration::from_millis(1500);
 pub const SHOP_ONLINE_WINDOW: Duration = Duration::from_secs(10);
@@ -88,9 +97,72 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Atomic file write: `write .tmp -> fsync -> rename`, mode 0600 on the final file.
+/// Cross-process POSIX record lock (`fcntl F_SETLKW`) matching the Java
+/// `FileChannel.lock()` used by PumpkinPocket, so relay and panel exclude each
+/// other during read-modify-write of the shared shop files.
+struct FileLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let mut fl: libc::flock = std::mem::zeroed();
+                fl.l_type = libc::F_UNLCK as libc::c_short;
+                fl.l_whence = libc::SEEK_SET as libc::c_short;
+                libc::fcntl(self.file.as_raw_fd(), libc::F_SETLK, &fl);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_exclusive(path: &std::path::Path) -> std::io::Result<FileLockGuard> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as libc::c_short;
+    fl.l_whence = libc::SEEK_SET as libc::c_short;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    loop {
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLKW, &fl) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+    Ok(FileLockGuard { file })
+}
+
+#[cfg(not(unix))]
+fn lock_exclusive(path: &std::path::Path) -> std::io::Result<FileLockGuard> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    Ok(FileLockGuard { file })
+}
+
+/// Atomic file write: `write unique .tmp -> fsync -> rename`, mode 0600 on the final file.
 fn atomic_write(path: &std::path::Path, body: &str) -> std::io::Result<()> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.to_string_lossy()));
+    // PID-suffixed temp file keeps concurrent writers from clobbering each other's temp.
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.to_string_lossy(), std::process::id()));
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -413,7 +485,8 @@ pub struct ShopEngine {
     catalog_mtime: Option<SystemTime>,
     balances: HashMap<String, i64>,
     balances_mtime: Option<SystemTime>,
-    seen_buys: HashMap<(String, u32), (Instant, BuyOutcome)>,
+    /// Idempotency cache scoped by (operation kind, player_key, req_id).
+    seen_ops: HashMap<(String, String, u32), (Instant, BuyOutcome)>,
     last_buy_at: HashMap<String, Instant>,
     last_sell_at: HashMap<String, Instant>,
 }
@@ -436,7 +509,7 @@ impl ShopEngine {
             catalog_mtime: None,
             balances: HashMap::new(),
             balances_mtime: None,
-            seen_buys: HashMap::new(),
+            seen_ops: HashMap::new(),
             last_buy_at: HashMap::new(),
             last_sell_at: HashMap::new(),
         };
@@ -469,6 +542,14 @@ impl ShopEngine {
     }
 
     fn save_catalog(&mut self) -> std::io::Result<()> {
+        let lock_path = self.dir.join("shop_catalog.json.lock");
+        let _guard = match lock_exclusive(&lock_path) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("[SHOP] WARN catalog lock failed: {e}");
+                None
+            }
+        };
         let path = self.catalog_path();
         atomic_write(&path, &catalog_to_json(&self.catalog))?;
         self.catalog_mtime = mtime_of(&path);
@@ -509,7 +590,7 @@ impl ShopEngine {
     }
 
     pub fn prune(&mut self, now: Instant) {
-        self.seen_buys.retain(|_, (at, _)| elapsed(now, *at) < SHOP_REPLAY_TTL);
+        self.seen_ops.retain(|_, (at, _)| elapsed(now, *at) < SHOP_REPLAY_TTL);
         self.last_buy_at.retain(|_, at| elapsed(now, *at) < SHOP_BUY_COOLDOWN);
         self.last_sell_at.retain(|_, at| elapsed(now, *at) < SHOP_BUY_COOLDOWN);
     }
@@ -521,9 +602,11 @@ impl ShopEngine {
 
     /// Sets a balance directly (used by tests; the Web Panel writes the file itself).
     pub fn set_balance(&mut self, player_key: &str, amount: i64) -> std::io::Result<()> {
-        self.reload_if_changed();
-        self.balances.insert(player_key.to_ascii_lowercase(), amount);
-        self.persist_balances()
+        let key = player_key.to_ascii_lowercase();
+        self.locked_balances(|engine| {
+            engine.balances.insert(key.clone(), amount);
+            engine.persist_balances()
+        })
     }
 
     fn persist_balances(&mut self) -> std::io::Result<()> {
@@ -531,6 +614,28 @@ impl ShopEngine {
         atomic_write(&path, &balances_to_json(&self.balances))?;
         self.balances_mtime = mtime_of(&path);
         Ok(())
+    }
+
+    /// Runs `f` while holding the cross-process balances file lock, after
+    /// re-reading `shop_balances.json` so concurrent panel/relay edits are kept.
+    fn locked_balances<T, F>(&mut self, f: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        let lock_path = self.dir.join("shop_balances.json.lock");
+        let guard = match lock_exclusive(&lock_path) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("[SHOP] WARN balance lock failed: {e}");
+                None
+            }
+        };
+        if let Ok(text) = std::fs::read_to_string(self.balances_path()) {
+            self.balances = parse_balances(&text);
+        }
+        let out = f(self);
+        drop(guard);
+        out
     }
 
     /// Enabled items for `page`, greedily packed so every datagram stays under
@@ -650,8 +755,8 @@ impl ShopEngine {
         self.prune(now);
         let balance_now = self.balances.get(player_key).copied().unwrap_or(0);
 
-        let seen_key = (player_key.to_string(), req_id);
-        if let Some((_, outcome)) = self.seen_buys.get(&seen_key) {
+        let seen_key = ("sell".to_string(), player_key.to_string(), req_id);
+        if let Some((_, outcome)) = self.seen_ops.get(&seen_key) {
             return outcome.clone();
         }
         if let Some(last) = self.last_sell_at.get(player_key) {
@@ -664,7 +769,9 @@ impl ShopEngine {
             }
         }
         let record = |engine: &mut Self, outcome: BuyOutcome| -> BuyOutcome {
-            engine.seen_buys.insert(seen_key.clone(), (now, outcome.clone()));
+            engine.seen_ops.insert(seen_key.clone(), (now, outcome.clone()));
+            // Cooldown is recorded on failures too so repeated UDP packets cannot stall the loop.
+            engine.last_sell_at.insert(player_key.to_string(), now);
             outcome
         };
         let cannot = |engine: &mut Self| {
@@ -728,13 +835,30 @@ impl ShopEngine {
         } else {
             (item.sell_price as u64 * removed as u64 / item.qty as u64) as i64
         };
-        let after = balance_now + credit;
-        self.balances.insert(player_key.to_string(), after);
-        if let Err(e) = self.persist_balances() {
-            // Items are already verified-removed; keep the in-memory credit and flag it.
+        let (after, persisted) = self.locked_balances(|engine| {
+            let cur = engine.balances.get(player_key).copied().unwrap_or(0);
+            let next = cur.saturating_add(credit);
+            engine.balances.insert(player_key.to_string(), next);
+            match engine.persist_balances() {
+                Ok(()) => (next, Ok(())),
+                Err(e) => {
+                    // Never report silent success: roll back the in-memory credit.
+                    engine.balances.insert(player_key.to_string(), cur);
+                    (cur, Err(e))
+                }
+            }
+        });
+        if let Err(e) = persisted {
             eprintln!("[SHOP] ERROR sell balance persist failed for {player_key}: {e}");
+            return record(
+                self,
+                BuyOutcome {
+                    ok: false,
+                    new_balance: after,
+                    message: "Balance save failed; coins were not credited. Try again.".to_string(),
+                },
+            );
         }
-        self.last_sell_at.insert(player_key.to_string(), now);
         self.append_sell_log(exact_player_name, &item, removed, credit, after, req_id);
         record(
             self,
@@ -783,16 +907,16 @@ impl ShopEngine {
         deliver: F,
     ) -> BuyOutcome
     where
-        F: FnOnce(&str, &str, u16) -> Result<(), String>,
+        F: FnOnce(&str, &str, u16) -> Result<(), DeliveryError>,
     {
         self.reload_if_changed();
         self.prune(now);
         let balance_now = self.balances.get(player_key).copied().unwrap_or(0);
 
-        // Idempotency: a replayed (player, req_id) returns the original outcome
+        // Idempotency: a replayed (buy, player, req_id) returns the original outcome
         // without deducting or delivering a second time.
-        let seen_key = (player_key.to_string(), req_id);
-        if let Some((_, outcome)) = self.seen_buys.get(&seen_key) {
+        let seen_key = ("buy".to_string(), player_key.to_string(), req_id);
+        if let Some((_, outcome)) = self.seen_ops.get(&seen_key) {
             return outcome.clone();
         }
 
@@ -808,7 +932,9 @@ impl ShopEngine {
         }
 
         let record = |engine: &mut Self, outcome: BuyOutcome| -> BuyOutcome {
-            engine.seen_buys.insert(seen_key.clone(), (now, outcome.clone()));
+            engine.seen_ops.insert(seen_key.clone(), (now, outcome.clone()));
+            // Cooldown is recorded on failures too so repeated UDP packets cannot stall the loop.
+            engine.last_buy_at.insert(player_key.to_string(), now);
             outcome
         };
 
@@ -859,25 +985,49 @@ impl ShopEngine {
             );
         }
 
-        // Atomic deduct + persist before delivery.
-        let after = balance_now - item.price as i64;
-        self.balances.insert(player_key.to_string(), after);
-        if let Err(e) = self.persist_balances() {
-            self.balances.insert(player_key.to_string(), balance_now);
-            eprintln!("[SHOP] WARN balance persist failed for {player_key}: {e}");
-            return record(
-                self,
-                BuyOutcome {
-                    ok: false,
-                    new_balance: balance_now,
-                    message: "Shop temporarily unavailable. No coins were taken.".to_string(),
-                },
-            );
-        }
+        // Atomic deduct + persist inside the cross-process file lock (re-reads first).
+        let deduct = self.locked_balances(|engine| {
+            let cur = engine.balances.get(player_key).copied().unwrap_or(0);
+            if cur < item.price as i64 {
+                return Err((cur, "insufficient".to_string()));
+            }
+            let next = cur - item.price as i64;
+            engine.balances.insert(player_key.to_string(), next);
+            match engine.persist_balances() {
+                Ok(()) => Ok(next),
+                Err(e) => {
+                    engine.balances.insert(player_key.to_string(), cur);
+                    Err((cur, format!("persist: {e}")))
+                }
+            }
+        });
+        let after = match deduct {
+            Ok(after) => after,
+            Err((cur, reason)) => {
+                if reason == "insufficient" {
+                    return record(
+                        self,
+                        BuyOutcome {
+                            ok: false,
+                            new_balance: cur,
+                            message: format!("Not enough coins (need {}, have {})", item.price, cur),
+                        },
+                    );
+                }
+                eprintln!("[SHOP] WARN balance persist failed for {player_key}: {reason}");
+                return record(
+                    self,
+                    BuyOutcome {
+                        ok: false,
+                        new_balance: cur,
+                        message: "Shop temporarily unavailable. No coins were taken.".to_string(),
+                    },
+                );
+            }
+        };
 
         match deliver(exact_player_name, &item.item_key, item.qty) {
             Ok(()) => {
-                self.last_buy_at.insert(player_key.to_string(), now);
                 self.append_log(exact_player_name, &item, after, req_id);
                 record(
                     self,
@@ -888,22 +1038,69 @@ impl ShopEngine {
                     },
                 )
             }
-            Err(e) => {
-                // Auto-refund: delivery failed, restore the exact pre-buy balance.
-                self.balances.insert(player_key.to_string(), balance_now);
-                if let Err(pe) = self.persist_balances() {
-                    eprintln!("[SHOP] ERROR refund persist failed for {player_key}: {pe}");
-                }
+            Err(DeliveryError::Pending(reason)) => {
+                // Ambiguous outcome: keep the coins deducted and quarantine for review.
+                self.append_pending_log(exact_player_name, &item, after, req_id, &reason);
+                eprintln!("[SHOP] delivery PENDING for {player_key} item={} err={reason} — coins held", item.item_key);
+                record(
+                    self,
+                    BuyOutcome {
+                        ok: false,
+                        new_balance: after,
+                        message: "Delivery unconfirmed — coins held pending verification.".to_string(),
+                    },
+                )
+            }
+            Err(DeliveryError::Rejected(e)) => {
+                // Definitive rejection: refund the deducted coins atomically.
+                let refunded = self.locked_balances(|engine| {
+                    let cur = engine.balances.get(player_key).copied().unwrap_or(0);
+                    let restored = cur.saturating_add(item.price as i64);
+                    engine.balances.insert(player_key.to_string(), restored);
+                    match engine.persist_balances() {
+                        Ok(()) => restored,
+                        Err(pe) => {
+                            eprintln!("[SHOP] ERROR refund persist failed for {player_key}: {pe}");
+                            cur
+                        }
+                    }
+                });
                 eprintln!("[SHOP] delivery failed for {player_key} item={} err={e} — refunded", item.item_key);
                 record(
                     self,
                     BuyOutcome {
                         ok: false,
-                        new_balance: balance_now,
+                        new_balance: refunded,
                         message: "Item delivery failed — coins refunded. Try again in Minecraft.".to_string(),
                     },
                 )
             }
+        }
+    }
+
+    /// Quarantine log for ambiguous deliveries that must not be auto-refunded.
+    fn append_pending_log(&self, player: &str, item: &ShopItem, balance_after: i64, req_id: u32, reason: &str) {
+        let line = format!(
+            "{{\"type\": \"buy_pending\", \"ts\": {}, \"player\": \"{}\", \"item_key\": \"{}\", \"qty\": {}, \"price\": {}, \"balance_after\": {}, \"req_id\": {}, \"error\": \"{}\"}}\n",
+            unix_now(),
+            json_escape(player),
+            json_escape(&item.item_key),
+            item.qty,
+            item.price,
+            balance_after,
+            req_id,
+            json_escape(reason)
+        );
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o666);
+        }
+        if let Ok(mut f) = opts.open(self.dir.join("shop_pending.jsonl")) {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
         }
     }
 }
@@ -920,7 +1117,7 @@ mod tests {
         (ShopEngine::new(dir.clone()), dir)
     }
 
-    fn ok_deliver() -> impl FnOnce(&str, &str, u16) -> Result<(), String> {
+    fn ok_deliver() -> impl FnOnce(&str, &str, u16) -> Result<(), DeliveryError> {
         |_, _, _| Ok(())
     }
 
@@ -959,7 +1156,16 @@ mod tests {
         let disabled = engine.buy_at("don_gamer", "DON_GAMER", 1, 1, true, now, ok_deliver());
         assert!(!disabled.ok);
         assert_eq!(disabled.message, "Item not available.");
-        let unknown = engine.buy_at("don_gamer", "DON_GAMER", 2, 999, true, now, ok_deliver());
+        // Failures also start the cooldown, so the next request must wait 1.5s.
+        let unknown = engine.buy_at(
+            "don_gamer",
+            "DON_GAMER",
+            2,
+            999,
+            true,
+            now + Duration::from_millis(1600),
+            ok_deliver(),
+        );
         assert!(!unknown.ok);
         assert_eq!(unknown.message, "Item not available.");
         assert_eq!(engine.balance("don_gamer"), 10_000);
@@ -1044,7 +1250,7 @@ mod tests {
         engine.set_balance("don_gamer", 1000).unwrap();
         let now = Instant::now();
         let outcome = engine.buy_at("don_gamer", "DON_GAMER", 1, 1, true, now, |_, _, _| {
-            Err("panel unreachable".to_string())
+            Err(DeliveryError::Rejected("panel unreachable".to_string()))
         });
         assert!(!outcome.ok);
         assert_eq!(outcome.new_balance, 1000);
@@ -1080,6 +1286,7 @@ mod tests {
         let (mut engine, dir) = temp_engine("persist");
         engine.set_balance("don_gamer", 777).unwrap();
         engine.set_balance(".lonelybug6477", 123).unwrap();
+        assert!(dir.join("shop_balances.json.lock").exists(), "balance lock file must be created");
         let reloaded = ShopEngine::new(dir.clone());
         let mut reloaded = reloaded;
         assert_eq!(reloaded.balance("don_gamer"), 777);
@@ -1170,9 +1377,17 @@ mod tests {
         assert!(!outcome.ok);
         assert_eq!(outcome.message, "Item cannot be sold.");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "take must not be called");
-        // Disabled diamond (id 3) also cannot be sold.
+        // Disabled diamond (id 3) also cannot be sold (after the failure cooldown).
         engine.catalog[2].enabled = false;
-        let outcome = engine.sell_at("don_gamer", "DON_GAMER", 2, 3, true, now, take_full());
+        let outcome = engine.sell_at(
+            "don_gamer",
+            "DON_GAMER",
+            2,
+            3,
+            true,
+            now + Duration::from_millis(1600),
+            take_full(),
+        );
         assert!(!outcome.ok);
         assert_eq!(outcome.message, "Item cannot be sold.");
         assert_eq!(engine.balance("don_gamer"), 100);
@@ -1190,10 +1405,16 @@ mod tests {
         assert_eq!(outcome.message, "Not enough items in inventory (have 0, need 2)");
         assert_eq!(outcome.new_balance, 100);
         assert_eq!(engine.balance("don_gamer"), 100);
-        // Take-call failure also credits nothing.
-        let outcome = engine.sell_at("don_gamer", "DON_GAMER", 2, 3, true, now, |_, _, _| {
-            Err("panel timeout".to_string())
-        });
+        // Take-call failure also credits nothing (after the failure cooldown).
+        let outcome = engine.sell_at(
+            "don_gamer",
+            "DON_GAMER",
+            2,
+            3,
+            true,
+            now + Duration::from_millis(1600),
+            |_, _, _| Err("panel timeout".to_string()),
+        );
         assert!(!outcome.ok);
         assert_eq!(outcome.message, "Could not confirm item removal");
         assert_eq!(engine.balance("don_gamer"), 100);
@@ -1285,10 +1506,11 @@ mod tests {
         let buy = engine.buy_at("don_gamer", "DON_GAMER", 2, 90, true, now, ok_deliver());
         assert!(!buy.ok);
         assert_eq!(buy.message, "Item not available.");
-        // Cooldown: second sell within 1.5s is blocked, after 1.6s it works.
-        let first = engine.sell_at("don_gamer", "DON_GAMER", 3, 3, true, now, take_full());
+        // Cooldown: failure also starts cooldown, then second sell within 1.5s is blocked.
+        let sell1 = now + Duration::from_millis(1600);
+        let first = engine.sell_at("don_gamer", "DON_GAMER", 3, 3, true, sell1, take_full());
         assert!(first.ok);
-        let second = engine.sell_at("don_gamer", "DON_GAMER", 4, 3, true, now, take_full());
+        let second = engine.sell_at("don_gamer", "DON_GAMER", 4, 3, true, sell1, take_full());
         assert!(!second.ok);
         assert_eq!(second.message, "Please wait a moment before selling again.");
         let later = engine.sell_at(
@@ -1297,7 +1519,7 @@ mod tests {
             5,
             3,
             true,
-            now + Duration::from_millis(1600),
+            sell1 + Duration::from_millis(1600),
             take_full(),
         );
         assert!(later.ok);
@@ -1366,5 +1588,116 @@ mod tests {
         let reparsed = parse_balances(&balances_to_json(&balances));
         assert_eq!(reparsed.get("don_gamer"), Some(&42));
         assert_eq!(reparsed.get(".lonelybug6477"), Some(&-5));
+    }
+
+    #[test]
+    fn pending_delivery_quarantines_without_refund() {
+        let (mut engine, dir) = temp_engine("pending");
+        engine.set_balance("don_gamer", 1000).unwrap();
+        let now = Instant::now();
+        let outcome = engine.buy_at("don_gamer", "DON_GAMER", 1, 1, true, now, |_, _, _| {
+            Err(DeliveryError::Pending("panel read timeout".to_string()))
+        });
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("pending"), "msg: {}", outcome.message);
+        // Coins stay deducted (quarantined), never auto-refunded.
+        assert_eq!(outcome.new_balance, 960);
+        assert_eq!(engine.balance("don_gamer"), 960);
+        let pending = std::fs::read_to_string(dir.join("shop_pending.jsonl")).unwrap();
+        assert!(pending.contains("\"type\": \"buy_pending\""), "pending log: {pending}");
+        assert!(pending.contains("\"item_key\": \"golden_apple\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buy_and_sell_idempotency_keys_do_not_collide() {
+        let (mut engine, dir) = temp_engine("opkeys");
+        engine.set_balance("don_gamer", 100).unwrap();
+        let now = Instant::now();
+        // Buy torch (id 5, 20 coins) with req_id 5.
+        let buy = engine.buy_at("don_gamer", "DON_GAMER", 5, 5, true, now, ok_deliver());
+        assert!(buy.ok);
+        assert_eq!(buy.new_balance, 80);
+        // Sell diamonds (id 3, 80 coins) with the SAME req_id 5 — must not replay the buy.
+        let sell = engine.sell_at(
+            "don_gamer",
+            "DON_GAMER",
+            5,
+            3,
+            true,
+            now + Duration::from_millis(1600),
+            take_full(),
+        );
+        assert!(sell.ok, "sell with same req_id must not replay buy: {}", sell.message);
+        assert_eq!(sell.new_balance, 160);
+        assert_eq!(engine.balance("don_gamer"), 160);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_buy_records_cooldown() {
+        let (mut engine, dir) = temp_engine("failcool");
+        engine.set_balance("don_gamer", 10).unwrap();
+        let now = Instant::now();
+        let broke = engine.buy_at("don_gamer", "DON_GAMER", 1, 1, true, now, ok_deliver());
+        assert!(!broke.ok);
+        assert!(broke.message.starts_with("Not enough coins"), "msg: {}", broke.message);
+        // Even after topping up, the immediate retry is blocked by the failure cooldown.
+        engine.set_balance("don_gamer", 1000).unwrap();
+        let blocked = engine.buy_at("don_gamer", "DON_GAMER", 2, 1, true, now, ok_deliver());
+        assert!(!blocked.ok);
+        assert_eq!(blocked.message, "Please wait a moment before buying again.");
+        let allowed = engine.buy_at(
+            "don_gamer",
+            "DON_GAMER",
+            3,
+            1,
+            true,
+            now + Duration::from_millis(1600),
+            ok_deliver(),
+        );
+        assert!(allowed.ok);
+        assert_eq!(allowed.new_balance, 960);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sell_persist_failure_is_an_error() {
+        let (mut engine, dir) = temp_engine("sellpersist");
+        engine.set_balance("don_gamer", 100).unwrap();
+        // Replace the balances file with a directory so atomic rename cannot persist.
+        let balances_path = dir.join("shop_balances.json");
+        let _ = std::fs::remove_file(&balances_path);
+        std::fs::create_dir(&balances_path).unwrap();
+        let outcome = engine.sell_at(
+            "don_gamer",
+            "DON_GAMER",
+            1,
+            3,
+            true,
+            Instant::now(),
+            take_full(),
+        );
+        assert!(!outcome.ok);
+        assert!(outcome.message.contains("not credited"), "msg: {}", outcome.message);
+        assert_eq!(outcome.new_balance, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_other_balance_entries() {
+        let (mut engine, dir) = temp_engine("lockmerge");
+        engine.set_balance("don_gamer", 100).unwrap();
+        // Simulate the panel app writing a new balance directly before the relay buy.
+        std::fs::write(dir.join("shop_balances.json"), "{\n  \"don_gamer\": 100,\n  \"panel_user\": 555\n}\n").unwrap();
+        let now = Instant::now();
+        let outcome = engine.buy_at("don_gamer", "DON_GAMER", 1, 5, true, now, ok_deliver());
+        assert!(outcome.ok);
+        assert_eq!(outcome.new_balance, 80);
+        let reloaded = ShopEngine::new(dir.clone());
+        let mut reloaded = reloaded;
+        assert_eq!(reloaded.balance("don_gamer"), 80);
+        assert_eq!(reloaded.balance("panel_user"), 555, "cross-process entry must survive");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

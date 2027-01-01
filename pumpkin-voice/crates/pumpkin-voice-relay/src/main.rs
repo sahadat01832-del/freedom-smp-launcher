@@ -695,35 +695,130 @@ fn send_team_event(socket: &UdpSocket, dst: SocketAddr, kind: u8, from: &str, te
     let _ = socket.send_to(buf, dst);
 }
 
-/// Delivers a purchased item through the local PumpkinPocket panel command API
-/// (`POST 127.0.0.1:8088/api/command`, Bearer `PV_PANEL_TOKEN`). Hand-rolled std-only
-/// HTTP/1.1 keeps the armv7 relay binary zero-dependency. `name`/`item_key` were
-/// strictly validated by the shop engine before this runs (command-injection safe).
-fn deliver_via_panel(token: &str, exact_name: &str, item_key: &str, qty: u16) -> Result<(), String> {
+/// Timeout budget for panel shop calls. Must exceed the panel's worst-case
+/// processing time (player lookup + command RPC + console-log verification >= 6s).
+const PANEL_SHOP_TIMEOUT_SECS: u64 = 15;
+
+fn json_bool_field(text: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let idx = text.find(&needle)?;
+    let after = &text[idx + needle.len()..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn json_str_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = text.find(&needle)?;
+    let after = &text[idx + needle.len()..];
+    let colon = after.find(':')?;
+    let rest = after[colon + 1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(out),
+            b'\\' if i + 1 < bytes.len() => {
+                let e = bytes[i + 1] as char;
+                out.push(match e {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+                i += 2;
+            }
+            _ => {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+enum PanelPostError {
+    /// Request was not sent, or the panel gave a definitive failure.
+    Rejected(String),
+    /// Request was sent but the response was lost/timed out: outcome unknown.
+    Ambiguous(String),
+}
+
+fn post_panel_shop(token: &str, path: &str, body: &str) -> Result<(u16, String), PanelPostError> {
     if token.trim().is_empty() {
-        return Err("panel token not configured".to_string());
+        return Err(PanelPostError::Rejected("panel token not configured".to_string()));
     }
-    let mut stream = TcpStream::connect("127.0.0.1:8088").map_err(|e| format!("panel connect: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    let body = format!("give {exact_name} minecraft:{item_key} {qty}");
+    let mut stream = TcpStream::connect("127.0.0.1:8088")
+        .map_err(|e| PanelPostError::Rejected(format!("panel connect: {e}")))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(PANEL_SHOP_TIMEOUT_SECS)))
+        .ok();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(PANEL_SHOP_TIMEOUT_SECS)))
+        .ok();
     let req = format!(
-        "POST /api/command HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nAuthorization: Bearer {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         token.trim(),
-        body.len(),
-        body
+        body.len()
     );
-    stream.write_all(req.as_bytes()).map_err(|e| format!("panel write: {e}"))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| PanelPostError::Rejected(format!("panel write: {e}")))?;
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).map_err(|e| format!("panel read: {e}"))?;
-    let status = resp.split_whitespace().nth(1).unwrap_or("");
-    if status != "200" {
-        return Err(format!("panel HTTP {status}"));
+    stream
+        .read_to_string(&mut resp)
+        .map_err(|e| PanelPostError::Ambiguous(format!("panel read: {e}")))?;
+    let status = resp
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, resp))
+}
+
+/// Delivers a purchased item through the local PumpkinPocket panel gift API
+/// (`POST 127.0.0.1:8088/api/shop/gift`, Bearer `PV_PANEL_TOKEN`) with honest
+/// response checking. `name`/`item_key` were strictly validated by the shop
+/// engine before this runs (command-injection safe).
+fn deliver_via_panel(
+    token: &str,
+    exact_name: &str,
+    item_key: &str,
+    qty: u16,
+) -> Result<(), shop::DeliveryError> {
+    let body = format!(
+        "{{\"player\": \"{}\", \"item_key\": \"{}\", \"qty\": {}}}",
+        exact_name.replace('\\', "\\\\").replace('"', "\\\""),
+        item_key.replace('\\', "\\\\").replace('"', "\\\""),
+        qty
+    );
+    match post_panel_shop(token, "/api/shop/gift", &body) {
+        Ok((status, resp)) => {
+            let err_msg = json_str_field(&resp, "error")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("panel HTTP {status}"));
+            if status == 200 && json_bool_field(&resp, "ok") == Some(true) {
+                return Ok(());
+            }
+            if json_bool_field(&resp, "pending") == Some(true) || status >= 500 {
+                return Err(shop::DeliveryError::Pending(err_msg));
+            }
+            Err(shop::DeliveryError::Rejected(err_msg))
+        }
+        Err(PanelPostError::Ambiguous(e)) => Err(shop::DeliveryError::Pending(e)),
+        Err(PanelPostError::Rejected(e)) => Err(shop::DeliveryError::Rejected(e)),
     }
-    if !resp.contains("\"ok\":true") && !resp.contains("\"ok\": true") {
-        return Err("panel rejected command".to_string());
-    }
-    Ok(())
 }
 
 /// Minimal std-only HTTP POST to the local PumpkinPocket panel; returns the body.
@@ -732,8 +827,10 @@ fn post_panel(token: &str, path: &str, content_type: &str, body: &str) -> Result
         return Err("panel token not configured".to_string());
     }
     let mut stream = TcpStream::connect("127.0.0.1:8088").map_err(|e| format!("panel connect: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    // Same generous budget as POST /api/shop/gift; the panel verifies removals
+    // via console logs (worst case >= 6s), so the relay must wait longer.
+    stream.set_read_timeout(Some(Duration::from_secs(PANEL_SHOP_TIMEOUT_SECS))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(PANEL_SHOP_TIMEOUT_SECS))).ok();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8088\r\nAuthorization: Bearer {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         token.trim(),
@@ -790,6 +887,13 @@ fn take_via_panel(token: &str, exact_name: &str, item_key: &str, qty: u16) -> Re
         return Ok((0, have));
     }
     Err("panel did not confirm removal".to_string())
+}
+
+/// Shop actions are only allowed for authenticated clients in the default room
+/// (no `|` partner-scoped player keys). Applied to sync, sync-v2, buy and sell.
+fn shop_client_allowed(clients: &HashMap<String, Client>, player_key: &str) -> bool {
+    !player_key.contains('|')
+        && clients.get(player_key).map(|c| c.room.as_str()) == Some(DEFAULT_ROOM)
 }
 
 fn main() {
@@ -1387,7 +1491,7 @@ fn main() {
                             eprintln!("[SHOP] REJECT sync from unauthenticated {src}");
                             continue;
                         };
-                        if clients.get(&player_key).map(|c| c.room.as_str()) != Some(DEFAULT_ROOM) {
+                        if !shop_client_allowed(&clients, &player_key) {
                             continue;
                         }
                         let page = payload.first().copied().unwrap_or(0);
@@ -1403,6 +1507,10 @@ fn main() {
                             eprintln!("[SHOP] REJECT buy from unauthenticated {src}");
                             continue;
                         };
+                        if !shop_client_allowed(&clients, &player_key) {
+                            eprintln!("[SHOP] REJECT buy from non-default room/partner {player_key}");
+                            continue;
+                        }
                         if payload.len() < 6 {
                             continue;
                         }
@@ -1446,7 +1554,7 @@ fn main() {
                             eprintln!("[SHOP] REJECT sync-v2 from unauthenticated {src}");
                             continue;
                         };
-                        if clients.get(&player_key).map(|c| c.room.as_str()) != Some(DEFAULT_ROOM) {
+                        if !shop_client_allowed(&clients, &player_key) {
                             continue;
                         }
                         let page = payload.first().copied().unwrap_or(0);
@@ -1462,7 +1570,7 @@ fn main() {
                             eprintln!("[SHOP] REJECT sell from unauthenticated {src}");
                             continue;
                         };
-                        if clients.get(&player_key).map(|c| c.room.as_str()) != Some(DEFAULT_ROOM) {
+                        if !shop_client_allowed(&clients, &player_key) {
                             continue;
                         }
                         if payload.len() < 6 {
@@ -1647,6 +1755,33 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn panel_json_field_parsing_is_honest() {
+        let ok = "{\"ok\":true,\"pending\":false,\"error\":\"\"}";
+        assert_eq!(json_bool_field(ok, "ok"), Some(true));
+        assert_eq!(json_bool_field(ok, "pending"), Some(false));
+        let pend = "{\"ok\":false,\"pending\":true,\"error\":\"Delivery unconfirmed\"}";
+        assert_eq!(json_bool_field(pend, "ok"), Some(false));
+        assert_eq!(json_bool_field(pend, "pending"), Some(true));
+        assert_eq!(json_str_field(pend, "error").as_deref(), Some("Delivery unconfirmed"));
+        assert_eq!(json_bool_field("{\"ok\": true}", "ok"), Some(true));
+        assert_eq!(json_bool_field("not json", "ok"), None);
+    }
+
+    #[test]
+    fn shop_client_allowed_requires_default_room_and_no_pipe() {
+        let mut clients = HashMap::new();
+        let c = mock_client("don_gamer");
+        clients.insert("don_gamer".to_string(), c);
+        assert!(shop_client_allowed(&clients, "don_gamer"));
+        assert!(!shop_client_allowed(&clients, "don_gamer|guest"));
+        let mut other = mock_client("other");
+        other.room = "ext_0123456789ab".to_string();
+        clients.insert("other".to_string(), other);
+        assert!(!shop_client_allowed(&clients, "other"));
+        assert!(!shop_client_allowed(&clients, "missing"));
+    }
 
     #[test]
     fn random_tokens_are_unique_and_nonzero() {

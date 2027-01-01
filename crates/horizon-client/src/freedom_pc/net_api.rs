@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -238,6 +239,46 @@ pub struct EconomyApiResult {
     pub ok: bool,
     pub message: String,
     pub balance: Option<i64>,
+}
+
+/// Session token returned by the hub's `/api/security/checkin` reply. Economy
+/// mutating routes require it; it is signed with the hub's active handshake secret.
+static PC_SESSION_TOKEN: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+
+fn store_session_token_from_checkin(body: &str) {
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(tok) = val.get("session_token").and_then(Value::as_str) {
+            let clean = tok.trim();
+            if !clean.is_empty() {
+                if let Ok(mut guard) = PC_SESSION_TOKEN.lock() {
+                    *guard = clean.to_owned();
+                }
+            }
+        }
+    }
+}
+
+/// Returns the hub-issued session token, or derives the same deterministic
+/// HMAC token locally before the first check-in reply arrives.
+fn pc_session_token(username: &str) -> String {
+    if let Ok(guard) = PC_SESSION_TOKEN.lock() {
+        if !guard.is_empty() {
+            return guard.clone();
+        }
+    }
+    let canonical = format!(
+        "fsmp-session-v1|{}|{}",
+        username.trim().to_ascii_lowercase(),
+        pc_device_hash(username)
+    );
+    let mut mac = HmacSha256::new_from_slice(DEFAULT_HANDSHAKE_SECRET.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(canonical.as_bytes());
+    mac.finalize()
+        .into_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Stable pseudonymous device identifier for PC (no hardware serial leaks, consistent per install).
@@ -1011,6 +1052,7 @@ pub fn fetch_balance(udp_host: &str, udp_port: u16, username: &str) -> Option<i6
     let payload = json!({
         "username": username,
         "device_hash": pc_device_hash(username),
+        "session_token": pc_session_token(username),
     })
     .to_string();
     let (200, body) =
@@ -1025,6 +1067,7 @@ pub fn fetch_balance(udp_host: &str, udp_port: u16, username: &str) -> Option<i6
 pub fn economy_post(udp_host: &str, udp_port: u16, path: &str, mut body: Value, username: &str) -> EconomyApiResult {
     body["username"] = json!(username);
     body["device_hash"] = json!(pc_device_hash(username));
+    body["session_token"] = json!(pc_session_token(username));
     let Some((status, raw)) =
         udp_api_proxy(udp_host, udp_port, "POST", path, "", &body.to_string(), Duration::from_secs(5))
     else {
@@ -1402,7 +1445,13 @@ pub fn send_security_checkin(
         "tamper_flags": [],
         "specs": specs,
     });
-    udp_send_simple_op(udp_host, udp_port, OP_CHECKIN, &payload, Duration::from_secs(3)).is_some()
+    match udp_send_simple_op(udp_host, udp_port, OP_CHECKIN, &payload, Duration::from_secs(3)) {
+        Some(body) => {
+            store_session_token_from_checkin(&body);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Sends live server activity report (`OP_ACTIVITY`, `/api/security/activity`) matching Android schema.
