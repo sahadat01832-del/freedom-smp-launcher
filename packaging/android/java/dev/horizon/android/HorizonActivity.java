@@ -1743,31 +1743,32 @@ public final class HorizonActivity extends android.app.NativeActivity {
         if (!file.exists() || !file.isFile() || file.length() <= 0L) return;
 
         final android.content.Context appCtx = context.getApplicationContext();
-        // Verify APK package name and signing cert match our official release signer
-        // before opening a PackageInstaller session.
-        if (!verifyApkMatchesReleaseSigner(appCtx, apkFilePath)) {
-            showInstallerToast(appCtx, "Update blocked: APK signature verification failed.");
-            try { file.delete(); } catch (Throwable ignored) {}
-            return;
-        }
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
-                    && !appCtx.getPackageManager().canRequestPackageInstalls()) {
-                showInstallerToast(appCtx, "Allow 'Install unknown apps' to finish updating.");
-                android.content.Intent permIntent = new android.content.Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        android.net.Uri.parse("package:" + appCtx.getPackageName()));
-                permIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                appCtx.startActivity(permIntent);
-                return;
-            }
-        } catch (Throwable permErr) {
-            android.util.Log.w("HorizonActivity", "Unknown sources permission check failed", permErr);
-        }
 
         final Runnable commitTask = new Runnable() {
             @Override
             public void run() {
+                // Verify APK package name and signing cert off the UI main thread so a
+                // 75 MB archive read never freezes the loading screen or triggers ANR.
+                if (!verifyApkMatchesReleaseSigner(appCtx, apkFilePath)) {
+                    showInstallerToast(appCtx, "Update blocked: APK signature verification failed.");
+                    try { file.delete(); } catch (Throwable ignored) {}
+                    return;
+                }
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
+                            && !appCtx.getPackageManager().canRequestPackageInstalls()) {
+                        showInstallerToast(appCtx, "Allow 'Install unknown apps' to finish updating.");
+                        android.content.Intent permIntent = new android.content.Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + appCtx.getPackageName()));
+                        permIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                        appCtx.startActivity(permIntent);
+                        return;
+                    }
+                } catch (Throwable permErr) {
+                    android.util.Log.w("HorizonActivity", "Unknown sources permission check failed", permErr);
+                }
+
                 android.content.pm.PackageInstaller.Session session = null;
                 try {
                     android.content.pm.PackageInstaller installer =

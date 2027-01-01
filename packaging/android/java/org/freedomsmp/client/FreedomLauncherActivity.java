@@ -33,6 +33,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.view.KeyEvent;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import dev.horizon.android.BuildConfig;
 import java.io.File;
@@ -86,9 +87,20 @@ public final class FreedomLauncherActivity extends Activity {
         }
     }
 
+    private void setUpdateKeepScreenOn(boolean keepOn) {
+        try {
+            if (keepOn) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onDestroy() {
         cancelSplashAnimations();
+        setUpdateKeepScreenOn(false);
         try { FreedomGlassKit.dismissToastNow(); } catch (Throwable ignored) {}
         super.onDestroy();
     }
@@ -656,6 +668,9 @@ public final class FreedomLauncherActivity extends Activity {
 
     private void showForcedUpdateUi(final FreedomRemoteConfig.Config cfg) {
         securityLockedScreen = true;
+        final FrameLayout screen = new FrameLayout(this);
+        screen.setBackgroundColor(0xFF05080F);
+
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(0xFF05080F);
 
@@ -702,30 +717,68 @@ public final class FreedomLauncherActivity extends Activity {
         bLp.bottomMargin = dp(18);
         card.addView(body, bLp);
 
-        // Live Update Progress / Loading Panel (visible immediately when user taps Update)
-        final LinearLayout progressBox = new LinearLayout(this);
-        progressBox.setOrientation(LinearLayout.VERTICAL);
-        progressBox.setGravity(Gravity.CENTER_HORIZONTAL);
-        progressBox.setPadding(dp(16), dp(14), dp(16), dp(14));
-        GradientDrawable progBoxBg = new GradientDrawable();
-        progBoxBg.setColor(0xFF0A1220);
-        progBoxBg.setCornerRadius(dp(12));
-        progBoxBg.setStroke(dp(1), 0x662DD4BF);
-        progressBox.setBackground(progBoxBg);
-        progressBox.setVisibility(View.GONE);
-        LinearLayout.LayoutParams pbBoxLp = new LinearLayout.LayoutParams(
-                dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
-        pbBoxLp.bottomMargin = dp(14);
+        // Full-Screen Centered Update Loading Overlay (no scrolling needed on small phones)
+        final LinearLayout overlay = new LinearLayout(this);
+        overlay.setOrientation(LinearLayout.VERTICAL);
+        overlay.setGravity(Gravity.CENTER);
+        overlay.setBackgroundColor(0xF505080F);
+        overlay.setPadding(dp(24), dp(20), dp(24), dp(20));
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+        overlay.setVisibility(View.GONE);
+
+        final LinearLayout ovCard = new LinearLayout(this);
+        ovCard.setOrientation(LinearLayout.VERTICAL);
+        ovCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        ovCard.setPadding(dp(24), dp(20), dp(24), dp(20));
+        GradientDrawable ovCardBg = new GradientDrawable();
+        ovCardBg.setColor(0xFF0F1724);
+        ovCardBg.setCornerRadius(dp(18));
+        ovCardBg.setStroke(dp(1), 0xAA2DD4BF);
+        ovCard.setBackground(ovCardBg);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        final ProgressBar spinner = new ProgressBar(this);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFF2DD4BF));
+        }
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+        spLp.rightMargin = dp(12);
+        headerRow.addView(spinner, spLp);
+
+        final TextView ovTitle = new TextView(this);
+        ovTitle.setText("Updating to v" + cfg.latestVersionName);
+        ovTitle.setTextColor(0xFFF8FAFC);
+        ovTitle.setTextSize(17.5f);
+        ovTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        headerRow.addView(ovTitle);
+        ovCard.addView(headerRow);
+
+        final TextView progPercent = new TextView(this);
+        progPercent.setText("0%");
+        progPercent.setTextColor(0xFF2DD4BF);
+        progPercent.setTextSize(30f);
+        progPercent.setTypeface(Typeface.DEFAULT_BOLD);
+        progPercent.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        pctLp.topMargin = dp(10);
+        ovCard.addView(progPercent, pctLp);
 
         final TextView progStage = new TextView(this);
-        progStage.setText("Preparing update...");
+        progStage.setText("Connecting to update server...");
         progStage.setTextColor(0xFF5EEAD4);
-        progStage.setTextSize(13);
+        progStage.setTextSize(13.5f);
         progStage.setTypeface(Typeface.DEFAULT_BOLD);
         progStage.setGravity(Gravity.CENTER);
-        progressBox.addView(progStage);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.topMargin = dp(2);
+        ovCard.addView(progStage, stLp);
 
-        final android.widget.ProgressBar progressBar = new android.widget.ProgressBar(
+        final ProgressBar progressBar = new ProgressBar(
                 this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setIndeterminate(true);
@@ -734,27 +787,55 @@ public final class FreedomLauncherActivity extends Activity {
             progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFF2DD4BF));
             progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF1E3048));
         }
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(14));
-        barLp.topMargin = dp(10);
-        barLp.bottomMargin = dp(8);
-        progressBox.addView(progressBar, barLp);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(300), dp(14));
+        barLp.topMargin = dp(12);
+        barLp.bottomMargin = dp(10);
+        ovCard.addView(progressBar, barLp);
 
         final TextView progDetail = new TextView(this);
-        progDetail.setText("Connecting to server...");
+        progDetail.setText("Preparing download...");
         progDetail.setTextColor(0xFFCBD5E1);
-        progDetail.setTextSize(11.5f);
+        progDetail.setTextSize(12f);
         progDetail.setGravity(Gravity.CENTER);
-        progressBox.addView(progDetail);
+        ovCard.addView(progDetail);
 
-        card.addView(progressBox, pbBoxLp);
+        final TextView progHint = new TextView(this);
+        progHint.setText("Please keep this screen open while updating.");
+        progHint.setTextColor(0xFF64748B);
+        progHint.setTextSize(11f);
+        progHint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hintLp.topMargin = dp(6);
+        ovCard.addView(progHint, hintLp);
+
+        LinearLayout ovBtns = new LinearLayout(this);
+        ovBtns.setOrientation(LinearLayout.HORIZONTAL);
+        ovBtns.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams ovBtnsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ovBtnsLp.topMargin = dp(14);
+
+        final Button ovActionBtn = new Button(this);
+        ovActionBtn.setText("Retry Download");
+        ovActionBtn.setTextColor(0xFFF8FAFC);
+        ovActionBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        ovActionBtn.setAllCaps(false);
+        GradientDrawable ovBtnBg = new GradientDrawable();
+        ovBtnBg.setColor(0xFF0D9488);
+        ovBtnBg.setCornerRadius(dp(10));
+        ovActionBtn.setBackground(ovBtnBg);
+        ovActionBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        ovActionBtn.setVisibility(View.GONE);
+        ovBtns.addView(ovActionBtn);
 
         final Button browserFallbackBtn = new Button(this);
-        browserFallbackBtn.setText("Open in Browser Instead");
-        browserFallbackBtn.setTextColor(0xFF94A3B8);
+        browserFallbackBtn.setText("Open in Browser");
+        browserFallbackBtn.setTextColor(0xFFCBD5E1);
         browserFallbackBtn.setAllCaps(false);
-        browserFallbackBtn.setTextSize(11.5f);
+        browserFallbackBtn.setTextSize(12f);
         browserFallbackBtn.setBackgroundColor(Color.TRANSPARENT);
+        browserFallbackBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
         browserFallbackBtn.setVisibility(View.GONE);
         browserFallbackBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -766,6 +847,10 @@ public final class FreedomLauncherActivity extends Activity {
                 }
             }
         });
+        ovBtns.addView(browserFallbackBtn);
+        ovCard.addView(ovBtns, ovBtnsLp);
+        overlay.addView(ovCard, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final Button downloadBtn = new Button(this);
         downloadBtn.setText("Download Latest APK");
@@ -777,156 +862,218 @@ public final class FreedomLauncherActivity extends Activity {
         btnBg.setCornerRadius(dp(12));
         downloadBtn.setBackground(btnBg);
         downloadBtn.setPadding(dp(24), dp(12), dp(24), dp(12));
+
         final java.util.concurrent.atomic.AtomicBoolean updateRunning = new java.util.concurrent.atomic.AtomicBoolean(false);
-        downloadBtn.setOnClickListener(new View.OnClickListener() {
+        final java.io.File readyApkFile = new java.io.File(new java.io.File(getFilesDir(), "updates"), "freedom_update.apk");
+        final boolean[] installReady = {false};
+
+        final Runnable startDownload = new Runnable() {
             @Override
-            public void onClick(View v) {
+            public void run() {
                 final String url = cfg.apkDownloadUrl != null ? cfg.apkDownloadUrl.trim() : "";
                 if (!url.startsWith("https://")) {
                     Toast.makeText(FreedomLauncherActivity.this, "Blocked non-HTTPS update URL", Toast.LENGTH_LONG).show();
                     return;
                 }
-                if (url.toLowerCase(java.util.Locale.ROOT).contains(".apk")) {
-                    if (!updateRunning.compareAndSet(false, true)) return;
-                    downloadBtn.setEnabled(false);
-                    downloadBtn.setText("Updating... Please Wait");
-                    progressBox.setVisibility(View.VISIBLE);
-                    browserFallbackBtn.setVisibility(View.GONE);
-                    progStage.setTextColor(0xFF5EEAD4);
-                    progStage.setText("Connecting to update server...");
-                    progressBar.setIndeterminate(true);
-                    progressBar.setProgress(0);
-                    progDetail.setText("Starting download for Freedom SMP v" + cfg.latestVersionName + "...");
-                    new Thread(new Runnable() {
-                        @Override public void run() {
-                            java.io.File outDir = new java.io.File(getFilesDir(), "updates");
-                            if (!outDir.exists()) outDir.mkdirs();
-                            java.io.File part = new java.io.File(outDir, "freedom_update.apk.part");
-                            java.io.File dst = new java.io.File(outDir, "freedom_update.apk");
-                            java.net.HttpURLConnection conn = null;
-                            try {
-                                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                                conn.setConnectTimeout(12000);
-                                conn.setReadTimeout(60000);
-                                conn.setInstanceFollowRedirects(true);
-                                int code = conn.getResponseCode();
-                                if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code);
-                                final long expectedLen = conn.getContentLengthLong();
-                                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
-                                long total = 0L;
-                                long startMs = System.currentTimeMillis();
-                                long lastPostMs = 0L;
-                                int lastPct = -1;
-                                try (java.io.InputStream is = conn.getInputStream();
-                                     java.io.FileOutputStream fos = new java.io.FileOutputStream(part)) {
-                                    byte[] buf = new byte[65536];
-                                    int n;
-                                    while ((n = is.read(buf)) > 0) {
-                                        total += n;
-                                        if (total > 256L * 1024L * 1024L) throw new java.io.IOException("APK too large");
-                                        md.update(buf, 0, n);
-                                        fos.write(buf, 0, n);
-                                        long nowMs = System.currentTimeMillis();
-                                        final int pct = expectedLen > 0L
-                                                ? (int) Math.min(100L, (total * 100L) / expectedLen)
-                                                : -1;
-                                        if (nowMs - lastPostMs >= 100L || (pct >= 0 && pct != lastPct && pct == 100)) {
-                                            lastPostMs = nowMs;
-                                            lastPct = pct;
-                                            final long fTotal = total;
-                                            final double elapsedS = Math.max(0.1, (nowMs - startMs) / 1000.0);
-                                            final double speedMb = (fTotal / 1048576.0) / elapsedS;
-                                            mainHandler.post(() -> {
-                                                if (expectedLen > 0L) {
-                                                    progressBar.setIndeterminate(false);
-                                                    progressBar.setProgress(pct);
-                                                    progStage.setText("Downloading Update... " + pct + "%");
-                                                    progDetail.setText(String.format(java.util.Locale.US,
-                                                            "%.1f MB / %.1f MB  •  %.1f MB/s",
-                                                            fTotal / 1048576.0, expectedLen / 1048576.0, speedMb));
-                                                } else {
-                                                    progressBar.setIndeterminate(true);
-                                                    progStage.setText("Downloading Update...");
-                                                    progDetail.setText(String.format(java.util.Locale.US,
-                                                            "%.1f MB downloaded  •  %.1f MB/s",
-                                                            fTotal / 1048576.0, speedMb));
-                                                }
-                                            });
-                                        }
-                                    }
-                                    fos.flush();
-                                }
-                                if (total == 0L || (expectedLen > 0L && total != expectedLen)) {
-                                    throw new java.io.IOException("Incomplete download");
-                                }
-                                mainHandler.post(() -> {
-                                    progressBar.setIndeterminate(true);
-                                    progStage.setText("Verifying Security Checksum...");
-                                    progDetail.setText("Checking SHA-256 signature...");
-                                });
-                                if (cfg.apkSha256 != null && cfg.apkSha256.length() == 64) {
-                                    byte[] dig = md.digest();
-                                    StringBuilder hex = new StringBuilder(dig.length * 2);
-                                    for (byte b : dig) hex.append(String.format("%02x", b & 0xff));
-                                    if (!cfg.apkSha256.equalsIgnoreCase(hex.toString())) {
-                                        throw new SecurityException("SHA-256 mismatch");
-                                    }
-                                }
-                                if (dst.exists()) dst.delete();
-                                if (!part.renameTo(dst)) throw new java.io.IOException("Rename failed");
-                                mainHandler.post(() -> {
-                                    updateRunning.set(false);
-                                    progressBar.setIndeterminate(false);
-                                    progressBar.setProgress(100);
-                                    progStage.setTextColor(0xFF34D399);
-                                    progStage.setText("Ready! Opening Installer...");
-                                    progDetail.setText("Tap Install on the next screen to finish updating.");
-                                    downloadBtn.setEnabled(true);
-                                    downloadBtn.setText("Install Update Again");
-                                    dev.horizon.android.HorizonActivity.installApk(
-                                            FreedomLauncherActivity.this, dst.getAbsolutePath());
-                                });
-                            } catch (final Throwable t) {
-                                try { part.delete(); } catch (Throwable ignored) {}
-                                mainHandler.post(() -> {
-                                    updateRunning.set(false);
-                                    progressBar.setIndeterminate(false);
-                                    progressBar.setProgress(0);
-                                    progStage.setTextColor(0xFFF87171);
-                                    progStage.setText("Update Download Failed");
-                                    progDetail.setText(t.getMessage() != null ? t.getMessage() : "Network error");
-                                    downloadBtn.setEnabled(true);
-                                    downloadBtn.setText("Retry Download");
-                                    browserFallbackBtn.setVisibility(View.VISIBLE);
-                                    Toast.makeText(FreedomLauncherActivity.this,
-                                            "Update failed: " + t.getMessage(),
-                                            Toast.LENGTH_LONG).show();
-                                });
-                            } finally {
-                                if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
-                            }
-                        }
-                    }, "freedom-forced-update").start();
-                } else {
+                if (!url.toLowerCase(java.util.Locale.ROOT).contains(".apk")) {
                     try {
                         startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                     } catch (Throwable e) {
                         Toast.makeText(FreedomLauncherActivity.this,
                                 "Open in browser: " + url, Toast.LENGTH_LONG).show();
                     }
+                    return;
+                }
+                if (!updateRunning.compareAndSet(false, true)) return;
+                installReady[0] = false;
+                setUpdateKeepScreenOn(true);
+                downloadBtn.setEnabled(false);
+                downloadBtn.setText("Updating... Please Wait");
+                overlay.setVisibility(View.VISIBLE);
+                spinner.setVisibility(View.VISIBLE);
+                ovActionBtn.setVisibility(View.GONE);
+                browserFallbackBtn.setVisibility(View.GONE);
+                ovTitle.setText("Updating to v" + cfg.latestVersionName);
+                progPercent.setText("...");
+                progPercent.setTextColor(0xFF2DD4BF);
+                progStage.setTextColor(0xFF5EEAD4);
+                progStage.setText("Connecting to update server...");
+                progressBar.setIndeterminate(true);
+                progressBar.setProgress(0);
+                progDetail.setText("Starting download for Freedom SMP v" + cfg.latestVersionName + "...");
+                progHint.setText("Please keep this screen open while updating.");
+
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        java.io.File outDir = new java.io.File(getFilesDir(), "updates");
+                        if (!outDir.exists()) outDir.mkdirs();
+                        java.io.File part = new java.io.File(outDir, "freedom_update.apk.part");
+                        java.io.File dst = new java.io.File(outDir, "freedom_update.apk");
+                        java.net.HttpURLConnection conn = null;
+                        try {
+                            conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                            conn.setConnectTimeout(15000);
+                            conn.setReadTimeout(60000);
+                            conn.setInstanceFollowRedirects(true);
+                            int code = conn.getResponseCode();
+                            if (code < 200 || code >= 300) throw new java.io.IOException("HTTP " + code);
+                            final long expectedLen = conn.getContentLengthLong();
+                            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                            long total = 0L;
+                            long startMs = System.currentTimeMillis();
+                            long lastPostMs = 0L;
+                            int lastPct = -1;
+                            try (java.io.InputStream is = conn.getInputStream();
+                                 java.io.FileOutputStream fos = new java.io.FileOutputStream(part)) {
+                                byte[] buf = new byte[65536];
+                                int n;
+                                while ((n = is.read(buf)) > 0) {
+                                    total += n;
+                                    if (total > 256L * 1024L * 1024L) throw new java.io.IOException("APK too large");
+                                    md.update(buf, 0, n);
+                                    fos.write(buf, 0, n);
+                                    long nowMs = System.currentTimeMillis();
+                                    final int pct = expectedLen > 0L
+                                            ? (int) Math.min(100L, (total * 100L) / expectedLen)
+                                            : -1;
+                                    if (nowMs - lastPostMs >= 100L || (pct >= 0 && pct != lastPct && pct == 100)) {
+                                        lastPostMs = nowMs;
+                                        lastPct = pct;
+                                        final long fTotal = total;
+                                        final double elapsedS = Math.max(0.15, (nowMs - startMs) / 1000.0);
+                                        final double speedBytes = fTotal / elapsedS;
+                                        final double speedMb = speedBytes / 1048576.0;
+                                        final long etaS = (expectedLen > fTotal && speedBytes > 1024.0)
+                                                ? Math.max(1L, Math.round((expectedLen - fTotal) / speedBytes))
+                                                : -1L;
+                                        mainHandler.post(() -> {
+                                            if (expectedLen > 0L) {
+                                                progressBar.setIndeterminate(false);
+                                                progressBar.setProgress(pct);
+                                                progPercent.setText(pct + "%");
+                                                progStage.setText("Downloading Update...");
+                                                String etaTxt = etaS > 0L ? ("  •  ~" + etaS + "s left") : "";
+                                                progDetail.setText(String.format(java.util.Locale.US,
+                                                        "%.1f MB / %.1f MB  •  %.1f MB/s%s",
+                                                        fTotal / 1048576.0, expectedLen / 1048576.0, speedMb, etaTxt));
+                                            } else {
+                                                progressBar.setIndeterminate(true);
+                                                progPercent.setText("...");
+                                                progStage.setText("Downloading Update...");
+                                                progDetail.setText(String.format(java.util.Locale.US,
+                                                        "%.1f MB downloaded  •  %.1f MB/s",
+                                                        fTotal / 1048576.0, speedMb));
+                                            }
+                                        });
+                                    }
+                                }
+                                fos.flush();
+                            }
+                            if (total == 0L || (expectedLen > 0L && total != expectedLen)) {
+                                throw new java.io.IOException("Incomplete download");
+                            }
+                            mainHandler.post(() -> {
+                                progressBar.setIndeterminate(true);
+                                progPercent.setText("100%");
+                                progStage.setText("Verifying Security Checksum...");
+                                progDetail.setText("Checking SHA-256 & APK signature...");
+                            });
+                            if (cfg.apkSha256 != null && cfg.apkSha256.length() == 64) {
+                                byte[] dig = md.digest();
+                                StringBuilder hex = new StringBuilder(dig.length * 2);
+                                for (byte b : dig) hex.append(String.format("%02x", b & 0xff));
+                                if (!cfg.apkSha256.equalsIgnoreCase(hex.toString())) {
+                                    throw new SecurityException("SHA-256 mismatch");
+                                }
+                            }
+                            if (dst.exists()) dst.delete();
+                            if (!part.renameTo(dst)) throw new java.io.IOException("Rename failed");
+                            mainHandler.post(() -> {
+                                updateRunning.set(false);
+                                installReady[0] = true;
+                                setUpdateKeepScreenOn(false);
+                                spinner.setVisibility(View.GONE);
+                                progressBar.setIndeterminate(false);
+                                progressBar.setProgress(100);
+                                progPercent.setText("✓");
+                                progPercent.setTextColor(0xFF34D399);
+                                progStage.setTextColor(0xFF34D399);
+                                progStage.setText("Ready! Opening Installer...");
+                                progDetail.setText("Tap Install on the next screen to finish updating.");
+                                progHint.setText("If you cancelled the prompt, tap Install Update Again below.");
+                                ovActionBtn.setText("Install Update Again");
+                                ovActionBtn.setVisibility(View.VISIBLE);
+                                browserFallbackBtn.setVisibility(View.VISIBLE);
+                                downloadBtn.setEnabled(true);
+                                downloadBtn.setText("Install Update Again");
+                                dev.horizon.android.HorizonActivity.installApk(
+                                        FreedomLauncherActivity.this, dst.getAbsolutePath());
+                            });
+                        } catch (final Throwable t) {
+                            try { part.delete(); } catch (Throwable ignored) {}
+                            mainHandler.post(() -> {
+                                updateRunning.set(false);
+                                installReady[0] = false;
+                                setUpdateKeepScreenOn(false);
+                                spinner.setVisibility(View.GONE);
+                                progressBar.setIndeterminate(false);
+                                progressBar.setProgress(0);
+                                progPercent.setText("!");
+                                progPercent.setTextColor(0xFFF87171);
+                                progStage.setTextColor(0xFFF87171);
+                                progStage.setText("Update Download Failed");
+                                progDetail.setText(t.getMessage() != null ? t.getMessage() : "Network error");
+                                progHint.setText("Check internet connection and retry, or open in browser.");
+                                ovActionBtn.setText("Retry Download");
+                                ovActionBtn.setVisibility(View.VISIBLE);
+                                browserFallbackBtn.setVisibility(View.VISIBLE);
+                                downloadBtn.setEnabled(true);
+                                downloadBtn.setText("Retry Download");
+                                Toast.makeText(FreedomLauncherActivity.this,
+                                        "Update failed: " + t.getMessage(),
+                                        Toast.LENGTH_LONG).show();
+                            });
+                        } finally {
+                            if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
+                        }
+                    }
+                }, "freedom-forced-update").start();
+            }
+        };
+
+        ovActionBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (installReady[0] && readyApkFile.isFile() && readyApkFile.length() > 0L) {
+                    progStage.setText("Opening Installer...");
+                    dev.horizon.android.HorizonActivity.installApk(
+                            FreedomLauncherActivity.this, readyApkFile.getAbsolutePath());
+                } else {
+                    startDownload.run();
+                }
+            }
+        });
+        downloadBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (installReady[0] && readyApkFile.isFile() && readyApkFile.length() > 0L) {
+                    overlay.setVisibility(View.VISIBLE);
+                    progStage.setText("Opening Installer...");
+                    dev.horizon.android.HorizonActivity.installApk(
+                            FreedomLauncherActivity.this, readyApkFile.getAbsolutePath());
+                } else {
+                    startDownload.run();
                 }
             }
         });
         card.addView(downloadBtn);
-        LinearLayout.LayoutParams fbLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        fbLp.topMargin = dp(8);
-        card.addView(browserFallbackBtn, fbLp);
 
         root.addView(card, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         scroll.addView(root);
-        setContentView(scroll);
+        screen.addView(scroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        screen.addView(overlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(screen);
     }
 
     private void showMaintenanceUi(final FreedomRemoteConfig.Config cfg) {
