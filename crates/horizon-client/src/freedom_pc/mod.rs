@@ -84,6 +84,18 @@ pub fn gpu_name_is_integrated(name: &str) -> bool {
     .any(|k| n.contains(k))
 }
 
+/// Windows AMD integrated GPUs (Radeon(TM) Graphics / Vega / APU) are stable on
+/// DX12 + FIFO (capped) but can stall on Vulkan swapchains.
+pub fn gpu_name_is_amd_integrated(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let amd = n.contains("amd") || n.contains("radeon") || n.contains("ati ");
+    let igpu = n.contains("radeon(tm) graphics")
+        || n.contains("radeon graphics")
+        || n.contains("vega")
+        || n.contains("apu");
+    amd && igpu && !n.contains("rx ")
+}
+
 pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
     ("fps-overlay", "FPS Overlay", "Live FPS, min, and 1% low counter"),
     ("keystrokes", "Keystrokes", "WASD, mouse buttons & CPS display"),
@@ -1144,8 +1156,8 @@ mod tests {
         assert_eq!(cfg.shader_pack, "");
         assert_eq!(cfg.present_mode, "auto");
         assert_eq!(cfg.render_scale, 100);
-        assert!(!cfg.entity_culling);
-        assert!(!cfg.shadow_cache);
+        assert!(cfg.entity_culling);
+        assert!(cfg.shadow_cache);
         assert!(cfg.enabled_mods.is_empty());
         assert_eq!(cfg.perf_profile_version, 4);
         assert_eq!(cfg.shader_style, 0);

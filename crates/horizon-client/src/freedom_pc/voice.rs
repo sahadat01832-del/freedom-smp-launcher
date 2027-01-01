@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::UdpSocket;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, mpsc,
     atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread;
@@ -504,6 +504,50 @@ enum ActiveTarget {
     },
 }
 
+/// A connect request waiting for background DNS resolution + UDP bind.
+enum PendingConnect {
+    Token {
+        host: String,
+        port: u16,
+        user_lower: String,
+        user: String,
+        token: [u8; 32],
+        mic_device: String,
+    },
+    External {
+        host: String,
+        port: u16,
+        room_id: String,
+        user_lower: String,
+        username: String,
+        mic_device: String,
+    },
+    Pair {
+        host: String,
+        port: u16,
+        code: String,
+        user_lower: String,
+        user: String,
+        mic_device: String,
+    },
+}
+
+impl PendingConnect {
+    fn endpoint(&self) -> (&str, u16) {
+        match self {
+            PendingConnect::Token { host, port, .. }
+            | PendingConnect::External { host, port, .. }
+            | PendingConnect::Pair { host, port, .. } => (host, *port),
+        }
+    }
+}
+
+struct PendingBind {
+    req: PendingConnect,
+    rx: mpsc::Receiver<Option<(UdpSocket, std::net::SocketAddr)>>,
+    started: Instant,
+}
+
 const SPEAKER_IDLE_PRUNE_SECS: u64 = 15;
 
 struct PcJitterFrame {
@@ -761,6 +805,7 @@ pub struct VoiceEngine {
     room_id: String,
     last_pos_sent: Instant,
     last_ping_sent: Instant,
+    pending: Option<PendingBind>,
 }
 
 #[cfg(feature = "desktop-voice")]
@@ -786,6 +831,7 @@ impl VoiceEngine {
             room_id: String::new(),
             last_pos_sent: Instant::now(),
             last_ping_sent: Instant::now(),
+            pending: None,
         }
     }
 
@@ -878,23 +924,135 @@ impl VoiceEngine {
         };
 
         self.disconnect();
-        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
-            self.shared.set_status("Voice relay unreachable");
-            return false;
+        self.active_target = Some(ActiveTarget::Token {
+            host: host_trim.to_owned(),
+            port,
+            user_lower: user_lower.clone(),
+        });
+        self.room_id = "freedom_smp".to_owned();
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared
+            .conn_state
+            .store(STATE_AUTHENTICATING, Ordering::Release);
+        self.shared.set_status("Connecting Freedom Voice...");
+        self.start_pending(PendingConnect::Token {
+            host: host_trim.to_owned(),
+            port,
+            user_lower,
+            user: user_trim.to_owned(),
+            token,
+            mic_device: mic_device.to_owned(),
+        });
+        true
+    }
+
+    /// Resolves DNS and binds UDP on a worker thread so the render thread never stalls.
+    fn start_pending(&mut self, req: PendingConnect) {
+        let (host, port) = req.endpoint();
+        let host = host.to_owned();
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("freedom-pc-voice-resolve".into())
+            .spawn(move || {
+                let res = super::net_api::bind_udp_for_target(&host, port);
+                let _ = tx.send(res);
+            });
+        self.pending = Some(PendingBind {
+            req,
+            rx,
+            started: Instant::now(),
+        });
+    }
+
+    /// Completes a pending connect on the main thread once the worker finished.
+    pub fn poll_pending(&mut self) {
+        let (res, timed_out) = {
+            let Some(p) = self.pending.as_ref() else {
+                return;
+            };
+            match p.rx.try_recv() {
+                Ok(r) => (Some(r), false),
+                Err(mpsc::TryRecvError::Empty) => {
+                    (None, p.started.elapsed() >= Duration::from_secs(12))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => (Some(None), false),
+            }
         };
+        if res.is_none() {
+            if timed_out {
+                self.pending = None;
+                self.active_target = None;
+                self.shared.conn_state.store(STATE_IDLE, Ordering::Release);
+                self.shared.set_status("Voice relay unreachable");
+            }
+            return;
+        }
+        let Some(p) = self.pending.take() else {
+            return;
+        };
+        let Some((sock, addr)) = res.unwrap_or(None) else {
+            self.active_target = None;
+            self.shared.conn_state.store(STATE_IDLE, Ordering::Release);
+            self.shared.set_status("Voice relay unreachable");
+            return;
+        };
+        match p.req {
+            PendingConnect::Token {
+                host,
+                port,
+                user_lower,
+                user,
+                token,
+                mic_device,
+            } => self.finish_token(host, port, user_lower, user, token, mic_device, sock, addr),
+            PendingConnect::External {
+                host,
+                port,
+                room_id,
+                user_lower,
+                username,
+                mic_device,
+            } => self.finish_external(
+                host, port, room_id, user_lower, username, mic_device, sock, addr,
+            ),
+            PendingConnect::Pair {
+                host,
+                port,
+                code,
+                user_lower,
+                user,
+                mic_device,
+            } => self.finish_pair(host, port, code, user_lower, user, mic_device, sock, addr),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_token(
+        &mut self,
+        host: String,
+        port: u16,
+        user_lower: String,
+        user: String,
+        token: [u8; 32],
+        mic_device: String,
+        sock: UdpSocket,
+        addr: std::net::SocketAddr,
+    ) {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let Ok(rx_sock) = sock.try_clone() else {
-            return false;
+            self.shared.set_status("UDP clone failed");
+            return;
         };
         let Ok(tx_sock) = sock.try_clone() else {
-            return false;
+            self.shared.set_status("UDP clone failed");
+            return;
         };
-
         let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
         self.active_target = Some(ActiveTarget::Token {
-            host: host_trim.to_owned(),
+            host,
             port,
             user_lower,
         });
@@ -908,13 +1066,10 @@ impl VoiceEngine {
             .conn_state
             .store(STATE_AUTHENTICATING, Ordering::Release);
         self.shared.set_status("Reconnecting Freedom Voice...");
-
-        let auth = encode_auth(&token, user_trim);
+        let auth = encode_auth(&token, &user);
         let _ = tx_sock.send_to(&auth, addr);
-
         let shared = self.shared.clone();
         let stop_rx = stop.clone();
-        let user = user_trim.to_owned();
         let _ = thread::Builder::new()
             .name("freedom-pc-voice-rx".into())
             .spawn(move || {
@@ -927,7 +1082,6 @@ impl VoiceEngine {
                     RetryMode::Token { token, user },
                 );
             });
-
         #[cfg(feature = "desktop-voice")]
         {
             spawn_audio_worker(
@@ -936,14 +1090,13 @@ impl VoiceEngine {
                 self.shared.clone(),
                 stop.clone(),
                 my_gen,
-                mic_device.to_owned(),
+                mic_device,
             );
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
             let _ = mic_device;
         }
-        true
     }
 
     pub fn apply_settings(
@@ -1036,7 +1189,7 @@ impl VoiceEngine {
             host: host_trim.to_owned(),
             port,
             room_id: room_trim.to_owned(),
-            user_lower,
+            user_lower: user_lower.clone(),
         };
         let cur_state = self.shared.conn_state.load(Ordering::Acquire);
         if self.active_target.as_ref() == Some(&target)
@@ -1050,10 +1203,34 @@ impl VoiceEngine {
             self.shared.set_status("Waiting for server room");
             return;
         }
-        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
-            self.shared.set_status("Voice relay unreachable");
-            return;
-        };
+        self.active_target = Some(target);
+        self.room_id = room_trim.to_owned();
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared.conn_state.store(STATE_AUTHENTICATING, Ordering::Release);
+        self.shared.set_status(format!("Joining room {room_trim}..."));
+        self.start_pending(PendingConnect::External {
+            host: host_trim.to_owned(),
+            port,
+            room_id: room_trim.to_owned(),
+            user_lower,
+            username: username.to_owned(),
+            mic_device: mic_device.to_owned(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_external(
+        &mut self,
+        host: String,
+        port: u16,
+        room_id: String,
+        user_lower: String,
+        username: String,
+        mic_device: String,
+        sock: UdpSocket,
+        addr: std::net::SocketAddr,
+    ) {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let Ok(rx_sock) = sock.try_clone() else {
             self.shared.set_status("UDP clone failed");
@@ -1063,31 +1240,32 @@ impl VoiceEngine {
             self.shared.set_status("UDP clone failed");
             return;
         };
-
         let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
-        self.active_target = Some(target);
-        self.room_id = room_trim.to_owned();
+        self.active_target = Some(ActiveTarget::External {
+            host,
+            port,
+            room_id: room_id.clone(),
+            user_lower,
+        });
+        self.room_id = room_id.clone();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
         self.shared.connected.store(false, Ordering::Release);
         self.shared.needs_repair.store(false, Ordering::Release);
         self.shared.rate_limited.store(false, Ordering::Release);
         self.shared.conn_state.store(STATE_AUTHENTICATING, Ordering::Release);
-        self.shared.set_status(format!("Joining room {room_trim}..."));
-
-        let join_pkt = encode_ext_join(room_trim, username, 0, 0.0, 64.0, 0.0);
+        self.shared.set_status(format!("Joining room {room_id}..."));
+        let join_pkt = encode_ext_join(&room_id, &username, 0, 0.0, 64.0, 0.0);
         let _ = tx_sock.send_to(&join_pkt, addr);
-
         let shared = self.shared.clone();
         let stop_rx = stop.clone();
-        let room = room_trim.to_owned();
-        let user = username.to_owned();
+        let room = room_id;
+        let user = username;
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
             recv_loop(rx_sock, addr, shared, stop_rx, my_gen, RetryMode::External { room, user });
         });
-
         #[cfg(feature = "desktop-voice")]
         {
             spawn_audio_worker(
@@ -1096,7 +1274,7 @@ impl VoiceEngine {
                 self.shared.clone(),
                 stop.clone(),
                 my_gen,
-                mic_device.to_owned(),
+                mic_device,
             );
         }
         #[cfg(not(feature = "desktop-voice"))]
@@ -1140,22 +1318,53 @@ impl VoiceEngine {
         // Fresh pairing supersedes any stale in-flight saved-token auth cleanly.
         self.shared.clear_saved_token();
         self.disconnect();
-        let Some((sock, addr)) = super::net_api::bind_udp_for_target(host_trim, port) else {
-            self.shared.set_status("Voice relay unreachable");
-            return false;
-        };
+        self.active_target = Some(target);
+        self.room_id = "freedom_smp".to_owned();
+        self.shared.needs_repair.store(false, Ordering::Release);
+        self.shared.rate_limited.store(false, Ordering::Release);
+        self.shared.conn_state.store(STATE_PAIRING, Ordering::Release);
+        self.shared.set_status("Pairing with Freedom Voice...");
+        self.start_pending(PendingConnect::Pair {
+            host: host_trim.to_owned(),
+            port,
+            code: code_trim.to_owned(),
+            user_lower: user_trim.to_ascii_lowercase(),
+            user: user_trim.to_owned(),
+            mic_device: mic_device.to_owned(),
+        });
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_pair(
+        &mut self,
+        host: String,
+        port: u16,
+        code: String,
+        user_lower: String,
+        user: String,
+        mic_device: String,
+        sock: UdpSocket,
+        addr: std::net::SocketAddr,
+    ) {
         let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
         let Ok(rx_sock) = sock.try_clone() else {
-            return false;
+            self.shared.set_status("UDP clone failed");
+            return;
         };
         let Ok(tx_sock) = sock.try_clone() else {
-            return false;
+            self.shared.set_status("UDP clone failed");
+            return;
         };
-
         let my_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = stop.clone();
-        self.active_target = Some(target);
+        self.active_target = Some(ActiveTarget::Pair {
+            host: host.clone(),
+            port,
+            code: code.clone(),
+            user_lower,
+        });
         self.room_id = "freedom_smp".to_owned();
         self.socket = Some(sock);
         self.relay_addr = Some(addr);
@@ -1164,15 +1373,13 @@ impl VoiceEngine {
         self.shared.rate_limited.store(false, Ordering::Release);
         self.shared.conn_state.store(STATE_PAIRING, Ordering::Release);
         self.shared.set_status("Pairing with Freedom Voice...");
-
-        let pair = encode_pair_req(code_trim, user_trim);
+        let pair = encode_pair_req(&code, &user);
         let _ = tx_sock.send_to(&pair, addr);
-
         let shared = self.shared.clone();
         let stop_rx = stop.clone();
-        let host_owned = host_trim.to_owned();
-        let code_owned = code_trim.to_owned();
-        let user_owned = user_trim.to_owned();
+        let host_owned = host;
+        let code_owned = code;
+        let user_owned = user;
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
             recv_loop(
                 rx_sock,
@@ -1188,7 +1395,6 @@ impl VoiceEngine {
                 },
             );
         });
-
         #[cfg(feature = "desktop-voice")]
         {
             spawn_audio_worker(
@@ -1197,18 +1403,18 @@ impl VoiceEngine {
                 self.shared.clone(),
                 stop.clone(),
                 my_gen,
-                mic_device.to_owned(),
+                mic_device,
             );
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
             let _ = mic_device;
         }
-        true
     }
 
     /// Sends periodic position updates (`PKT_EXT_POS`) and keepalive pings (`PKT_PING`).
     pub fn tick_position(&mut self, dim_code: u8, x: f64, y: f64, z: f64) {
+        self.poll_pending();
         if self.stop_flag.load(Ordering::Relaxed)
             || !self.shared.connected.load(Ordering::Relaxed)
         {
@@ -1271,6 +1477,7 @@ impl VoiceEngine {
         self.shared.megaphone.store(false, Ordering::Release);
         self.socket = None;
         self.relay_addr = None;
+        self.pending = None;
         self.room_id.clear();
         if let Ok(mut g) = self.shared.roster.lock() {
             g.clear();

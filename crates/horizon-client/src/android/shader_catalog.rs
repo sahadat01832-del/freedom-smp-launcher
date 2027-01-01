@@ -203,7 +203,7 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
             slug: id.to_owned(),
             title: title.to_owned(),
             summary: summary.to_owned(),
-            author: if *id == "__off__" { "Freedom SMP".into() } else { "Horizon".into() },
+            author: if id == "__off__" { "Freedom SMP".into() } else { "Horizon".into() },
             downloads,
             page: format!("https://github.com/sahadat01832-del/freedom-smp-config"),
             icon: None,

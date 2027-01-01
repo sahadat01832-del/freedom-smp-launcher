@@ -256,6 +256,8 @@ pub struct GlbRenderer {
     slots: Vec<Slot>,
     models: HashMap<String, GpuModel>,
     flow_states: HashMap<u32, (SecondaryFlowState, u64)>,
+    /// Cached joint matrices for distant avatars (>24 blocks), refreshed every 2nd frame.
+    joint_cache: HashMap<u32, (Vec<Mat4>, u64)>,
     draws: Vec<(usize, String)>,
     key_buf: String,
     frame: u64,
@@ -411,6 +413,7 @@ impl GlbRenderer {
             slots,
             models: HashMap::new(),
             flow_states: HashMap::new(),
+            joint_cache: HashMap::new(),
             draws: Vec::new(),
             key_buf: String::with_capacity(64),
             frame: 0,
@@ -458,6 +461,7 @@ impl GlbRenderer {
         };
         queue.write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
         let draws = store.current_avatars();
+        let cam = view.inverse().w_axis.truncate();
         let mut frame_hand_offsets: HashMap<u32, (Option<[f32; 3]>, Option<[f32; 3]>)> =
             HashMap::new();
         for (i, draw) in draws.iter().enumerate() {
@@ -498,17 +502,36 @@ impl GlbRenderer {
                 gesture_time: draw.gesture_time,
                 time: draw.time,
             };
+            let far = (Vec3::new(draw.position[0], draw.position[1], draw.position[2]) - cam)
+                .length_squared()
+                > 24.0 * 24.0;
             let joints = if model.has_skin {
-                if model.bone_map.has_secondary_flow() {
-                    let entry = self
-                        .flow_states
-                        .entry(draw.entity_key)
-                        .or_insert_with(|| (SecondaryFlowState::default(), self.frame));
-                    step_secondary_flow(&mut entry.0, &anim_input);
-                    entry.1 = self.frame;
-                    sample_joint_matrices_with_flow(&model, &anim_input, Some(&entry.0))
+                let reuse = far
+                    && ((self.frame.wrapping_add(u64::from(draw.entity_key))) & 1) == 1;
+                let cached = if reuse {
+                    self.joint_cache.get(&draw.entity_key).map(|c| c.0.clone())
                 } else {
-                    sample_joint_matrices(&model, &anim_input)
+                    None
+                };
+                if let Some(cached) = cached {
+                    cached
+                } else {
+                    let sampled = if model.bone_map.has_secondary_flow() {
+                        let entry = self
+                            .flow_states
+                            .entry(draw.entity_key)
+                            .or_insert_with(|| (SecondaryFlowState::default(), self.frame));
+                        step_secondary_flow(&mut entry.0, &anim_input);
+                        entry.1 = self.frame;
+                        sample_joint_matrices_with_flow(&model, &anim_input, Some(&entry.0))
+                    } else {
+                        sample_joint_matrices(&model, &anim_input)
+                    };
+                    if far {
+                        self.joint_cache
+                            .insert(draw.entity_key, (sampled.clone(), self.frame));
+                    }
+                    sampled
                 }
             } else {
                 Vec::new()
@@ -583,6 +606,8 @@ impl GlbRenderer {
         self.models
             .retain(|_, gpu| frame.saturating_sub(gpu.last_frame) < 300);
         self.flow_states
+            .retain(|_, (_, last)| frame.saturating_sub(*last) < 300);
+        self.joint_cache
             .retain(|_, (_, last)| frame.saturating_sub(*last) < 300);
     }
 

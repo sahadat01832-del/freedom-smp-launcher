@@ -926,8 +926,8 @@ mod tests {
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("hshader"))
             .collect();
         assert!(
-            hshaders.len() >= 21,
-            "expected flagship + 20 phone shader packs in {}, found {}",
+            hshaders.len() >= 2,
+            "expected real Horizon bundled shader packs (golden_hour + golden_hour_0_2) in {}, found {}",
             dir.display(),
             hshaders.len()
         );

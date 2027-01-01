@@ -3250,6 +3250,30 @@ impl PcLauncherApp {
             self.logged_backend = true;
             let gpu_name = renderer.info.name.clone();
             let backend_str = format!("{:?}", renderer.info.backend);
+            // Windows AMD integrated GPU (Radeon(TM) Graphics / Vega / APU): auto-select
+            // DX12 + FIFO (capped 120 FPS) on the next launch when the user kept Auto.
+            if cfg!(windows)
+                && self.cfg.graphics_api == "auto"
+                && freedom_pc::gpu_name_is_amd_integrated(&gpu_name)
+                && freedom_pc::read_gpu_profile(&self.home)
+                    .get("prefer_backend")
+                    .and_then(|v| v.as_str())
+                    .is_none()
+            {
+                freedom_pc::update_gpu_profile(
+                    &self.home,
+                    serde_json::json!({
+                        "prefer_backend": "dx12",
+                        "present_mode": "fifo",
+                        "auto_detected": true,
+                        "gpu": gpu_name,
+                    }),
+                );
+                self.show_toast(
+                    "AMD iGPU detected: DX12 + VSync (120 FPS cap) set for next launch",
+                    SKY,
+                );
+            }
             log::info!(
                 "[FreedomPC] v{LAUNCHER_VERSION} backend={backend_str} gpu=\"{gpu_name}\" driver=\"{}\" shader=\"{}\" ram_mb={} total_ram_mb={}",
                 renderer.info.driver,

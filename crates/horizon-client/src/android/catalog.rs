@@ -739,6 +739,7 @@ pub enum InstalledSubTab {
     #[default]
     Library,
     FileManager,
+    Instances,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -825,6 +826,7 @@ pub struct Catalog {
     pub installed_filter: InstalledFilter,
     pub installed_sort: InstalledSort,
     pub installed_query: String,
+    pub instance_input: String,
     pub fm_current_dir: String,
     pub fm_back_stack: Vec<String>,
     pub fm_forward_stack: Vec<String>,
@@ -893,6 +895,7 @@ impl Catalog {
             installed_filter: InstalledFilter::All,
             installed_sort: InstalledSort::Name,
             installed_query: String::new(),
+            instance_input: String::new(),
             fm_current_dir: String::new(),
             fm_back_stack: Vec::new(),
             fm_forward_stack: Vec::new(),
@@ -2971,6 +2974,7 @@ impl Catalog {
             Some("theme_grad_mid") => &mut self.config.theme.gradient_mid_hex,
             Some("theme_grad_end") => &mut self.config.theme.gradient_end_hex,
             Some("installed_search") => &mut self.installed_query,
+            Some("instance_name") => &mut self.instance_input,
             Some("compiler_query") => &mut self.compiler_query,
             Some("fm_rename" | "fm_new_folder") => &mut self.fm_input_text,
             _ => &mut self.query,

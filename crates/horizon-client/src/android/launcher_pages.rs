@@ -296,6 +296,11 @@ pub(super) enum Action {
     ToggleLocal(usize),
     DeleteLocal(usize),
     ConfirmDeleteLocal,
+    InstanceCreate,
+    InstanceClone,
+    InstanceRename,
+    InstanceSwitch(usize),
+    InstanceDelete(usize),
     ConfirmExit,
     Next,
     Previous,
@@ -2952,26 +2957,32 @@ impl Launcher {
             content_x,
             header_y + 2.0,
             my3_text(),
-            if self.catalog.installed_sub_tab == InstalledSubTab::Library {
-                "Content Library"
-            } else {
-                "Profile File Manager"
+            match self.catalog.installed_sub_tab {
+                InstalledSubTab::Library => "Content Library",
+                InstalledSubTab::FileManager => "Profile File Manager",
+                InstalledSubTab::Instances => "Instances",
             },
         );
 
-        // Top right Material 2026 Connected Button Group (Library vs File Manager)
-        let tab_w = if compact { 106.0 } else { 128.0 };
+        // Top right Material 2026 Connected Button Group (Library vs Files vs Instances)
+        let tab_w = if compact { 82.0 } else { 108.0 };
         let lib_rect = [
+            content_x + content_w - tab_w * 3.0 - 6.0,
+            header_y - 1.0,
+            tab_w,
+            32.0,
+        ];
+        let fm_rect = [
             content_x + content_w - tab_w * 2.0 - 3.0,
             header_y - 1.0,
             tab_w,
             32.0,
         ];
-        let fm_rect = [content_x + content_w - tab_w, header_y - 1.0, tab_w, 32.0];
+        let inst_rect = [content_x + content_w - tab_w, header_y - 1.0, tab_w, 32.0];
         ui.m3_connected_segment(
             lib_rect,
             0,
-            2,
+            3,
             "Library",
             self.catalog.installed_sub_tab == InstalledSubTab::Library,
             Some(Icon::Installed),
@@ -2981,13 +2992,23 @@ impl Launcher {
         ui.m3_connected_segment(
             fm_rect,
             1,
-            2,
-            "File Manager",
+            3,
+            "Files",
             self.catalog.installed_sub_tab == InstalledSubTab::FileManager,
             Some(Icon::Folder),
         );
         self.targets
             .push((fm_rect, Action::SetInstalledSubTab(InstalledSubTab::FileManager)));
+        ui.m3_connected_segment(
+            inst_rect,
+            2,
+            3,
+            "Instances",
+            self.catalog.installed_sub_tab == InstalledSubTab::Instances,
+            Some(Icon::Monitor),
+        );
+        self.targets
+            .push((inst_rect, Action::SetInstalledSubTab(InstalledSubTab::Instances)));
 
         if self.catalog.installed_sub_tab == InstalledSubTab::Library {
             // Row 1: Search filter input + Sort selector + Quick Import CTA
@@ -3340,6 +3361,146 @@ impl Launcher {
                 );
             }
             ui.set_clip(None);
+            return;
+        }
+
+        if self.catalog.installed_sub_tab == InstalledSubTab::Instances {
+            let row1_y = 120.0 + slide_y;
+            let name_r = ui.text_field(
+                content_x,
+                row1_y,
+                content_w,
+                38.0,
+                "",
+                &self.catalog.instance_input,
+                "Instance name (Create / Clone / Rename)...",
+                self.catalog.editing == Some("instance_name"),
+            );
+            self.targets
+                .push((name_r, Action::Field("instance_name")));
+            let btn_y = row1_y + 46.0;
+            let bw = ((content_w - 16.0) / 3.0).max(78.0);
+            button(
+                ui,
+                &mut self.targets,
+                [content_x, btn_y, bw, 34.0],
+                "Create",
+                Action::InstanceCreate,
+                true,
+            );
+            button(
+                ui,
+                &mut self.targets,
+                [content_x + bw + 8.0, btn_y, bw, 34.0],
+                "Clone Active",
+                Action::InstanceClone,
+                false,
+            );
+            button(
+                ui,
+                &mut self.targets,
+                [content_x + (bw + 8.0) * 2.0, btn_y, bw, 34.0],
+                "Rename Active",
+                Action::InstanceRename,
+                false,
+            );
+            let mut ry = btn_y + 46.0;
+            let active = horizon_client::instances::active_id(&self.home);
+            let list = horizon_client::instances::ensure(&self.home);
+            for (i, inst) in list.iter().enumerate() {
+                if ry + 62.0 > h - 44.0 {
+                    break;
+                }
+                let is_active = inst.id == active;
+                ui.rounded(
+                    content_x,
+                    ry,
+                    content_w,
+                    58.0,
+                    14.0,
+                    if is_active {
+                        my3_surface_high()
+                    } else {
+                        my3_surface()
+                    },
+                );
+                ui.border(
+                    content_x,
+                    ry,
+                    content_w,
+                    58.0,
+                    14.0,
+                    if is_active {
+                        my3_accent()
+                    } else {
+                        my3_border()
+                    },
+                );
+                ui.text(
+                    Face::SemiBold,
+                    14.0,
+                    content_x + 14.0,
+                    ry + 8.0,
+                    my3_text(),
+                    &inst.name,
+                );
+                let sub = if inst.id == horizon_client::instances::DEFAULT_ID {
+                    "Default root folder".to_owned()
+                } else {
+                    format!("instances/{}", inst.id)
+                };
+                ui.text(
+                    Face::Regular,
+                    10.5,
+                    content_x + 14.0,
+                    ry + 28.0,
+                    my3_muted(),
+                    &sub,
+                );
+                if is_active {
+                    ui.text(
+                        Face::SemiBold,
+                        9.5,
+                        content_x + 14.0,
+                        ry + 42.0,
+                        my3_accent(),
+                        "ACTIVE INSTANCE",
+                    );
+                }
+                let sw_w = 76.0;
+                let del_w = 68.0;
+                if !is_active {
+                    button(
+                        ui,
+                        &mut self.targets,
+                        [content_x + content_w - sw_w - 10.0, ry + 13.0, sw_w, 32.0],
+                        "Switch",
+                        Action::InstanceSwitch(i),
+                        true,
+                    );
+                }
+                if inst.id != horizon_client::instances::DEFAULT_ID {
+                    let dx = content_x + content_w - sw_w - del_w - 16.0;
+                    button(
+                        ui,
+                        &mut self.targets,
+                        [dx, ry + 13.0, del_w, 32.0],
+                        "Delete",
+                        Action::InstanceDelete(i),
+                        false,
+                    );
+                }
+                ry += 66.0;
+            }
+            let tip_y = (ry + 2.0).min(h - 34.0);
+            ui.text(
+                Face::Regular,
+                10.5,
+                content_x,
+                tip_y,
+                my3_muted(),
+                "Each instance keeps its own worlds, mods, packs, shaders and options.txt.",
+            );
             return;
         }
 
@@ -7453,6 +7614,82 @@ impl Launcher {
                 self.catalog.scroll = 0.0;
             }
             Some(Action::ToggleLocal(i)) => self.catalog.toggle_local(&self.home, i),
+            Some(Action::InstanceCreate) => {
+                crate::platform::hide();
+                self.catalog.editing = None;
+                let name = self.catalog.instance_input.trim().to_owned();
+                match horizon_client::instances::create(&self.home, &name, None) {
+                    Ok(inst) => {
+                        self.catalog.instance_input.clear();
+                        self.catalog.status = format!("Created instance '{}'.", inst.name);
+                        self.catalog.refresh(&self.home);
+                    }
+                    Err(e) => self.catalog.status = e,
+                }
+            }
+            Some(Action::InstanceClone) => {
+                crate::platform::hide();
+                self.catalog.editing = None;
+                let active = horizon_client::instances::active_id(&self.home);
+                let name = if self.catalog.instance_input.trim().is_empty() {
+                    let base = horizon_client::instances::find(&self.home, &active)
+                        .map(|i| i.name)
+                        .unwrap_or_else(|| "Instance".to_owned());
+                    format!("{base} Copy")
+                } else {
+                    self.catalog.instance_input.trim().to_owned()
+                };
+                match horizon_client::instances::create(&self.home, &name, Some(&active)) {
+                    Ok(inst) => {
+                        self.catalog.instance_input.clear();
+                        self.catalog.status = format!("Cloned active instance into '{}'.", inst.name);
+                        self.catalog.refresh(&self.home);
+                    }
+                    Err(e) => self.catalog.status = e,
+                }
+            }
+            Some(Action::InstanceRename) => {
+                crate::platform::hide();
+                self.catalog.editing = None;
+                let active = horizon_client::instances::active_id(&self.home);
+                let input = self.catalog.instance_input.clone();
+                match horizon_client::instances::rename(&self.home, &active, &input) {
+                    Ok(()) => {
+                        self.catalog.instance_input.clear();
+                        self.catalog.status = "Active instance renamed.".to_owned();
+                    }
+                    Err(e) => self.catalog.status = e,
+                }
+            }
+            Some(Action::InstanceSwitch(i)) => {
+                let list = horizon_client::instances::ensure(&self.home);
+                if let Some(inst) = list.get(i) {
+                    match horizon_client::instances::switch(&self.home, &inst.id) {
+                        Ok(_) => {
+                            self.catalog.scroll = 0.0;
+                            self.catalog.status = format!(
+                                "Switched to instance '{}'. Mods, Packs, Shaders and Play now use it.",
+                                inst.name
+                            );
+                            self.catalog.refresh(&self.home);
+                        }
+                        Err(e) => self.catalog.status = e,
+                    }
+                }
+            }
+            Some(Action::InstanceDelete(i)) => {
+                let list = horizon_client::instances::ensure(&self.home);
+                if let Some(inst) = list.get(i) {
+                    match horizon_client::instances::delete(&self.home, &inst.id) {
+                        Ok(_) => {
+                            self.catalog.scroll = 0.0;
+                            self.catalog.status = format!("Deleted instance '{}'.", inst.name);
+                            self.catalog.refresh(&self.home);
+                        }
+                        Err(e) => self.catalog.status = e,
+                    }
+                }
+            }
             Some(Action::DeleteLocal(i)) => {
                 self.catalog.pending_delete = self.catalog.local.get(i).cloned();
                 if let Some(item) = &self.catalog.pending_delete {
@@ -7736,6 +7973,7 @@ impl Launcher {
                     "theme_grad_mid" => &self.catalog.config.theme.gradient_mid_hex,
                     "theme_grad_end" => &self.catalog.config.theme.gradient_end_hex,
                     "installed_search" => &self.catalog.installed_query,
+                    "instance_name" => &self.catalog.instance_input,
                     "compiler_query" => &self.catalog.compiler_query,
                     "fm_rename" | "fm_new_folder" => &self.catalog.fm_input_text,
                     _ => &self.catalog.query,

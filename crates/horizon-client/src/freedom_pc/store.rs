@@ -4,7 +4,7 @@
 //! SHA-512 before it is installed into the active instance.
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha512};
+use sha2::Sha512;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -316,6 +316,27 @@ fn update_options(home: &Path, f: impl FnOnce(&mut crate::settings::Settings)) {
     settings.save(&path);
 }
 
+/// Persist the picked shader pack in the PC launcher config of this instance so
+/// the next Play uses it.
+fn set_pc_shader_pack(home: &Path, fname: &str) {
+    let path = home.join(crate::freedom_pc::CONFIG_FILE_NAME);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "shader_pack".to_owned(),
+            serde_json::Value::String(fname.to_owned()),
+        );
+        if let Ok(out) = serde_json::to_string_pretty(&value) {
+            let _ = fs::write(&path, out);
+        }
+    }
+}
+
 fn install_bytes(
     home: &Path,
     project: &Project,
@@ -348,6 +369,7 @@ fn install_bytes(
             update_options(home, |s| {
                 s.horizon.shader_pack = fname.clone();
             });
+            set_pc_shader_pack(home, &fname);
             (rel, "shader".to_owned())
         }
         Kind::Mod | Kind::Modpack if lower.ends_with(".mrpack") || project.kind == Kind::Modpack => {
