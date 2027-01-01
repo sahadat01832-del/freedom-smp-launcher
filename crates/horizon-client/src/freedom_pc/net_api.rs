@@ -1665,11 +1665,121 @@ pub fn read_latest_log_tail(home: &std::path::Path, max_chars: usize) -> String 
     };
     let text = String::from_utf8_lossy(&bytes);
     let total = text.chars().count();
-    if total <= max_chars {
+    let tail = if total <= max_chars {
         text.into_owned()
     } else {
         text.chars().skip(total - max_chars).collect()
+    };
+    redact_sensitive_log_lines(&tail)
+}
+
+/// Drops any accidental secret/credential lines before auto-uploading logs.
+pub fn redact_sensitive_log_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let sensitive = lower.contains("authorization:")
+            || lower.contains("bearer ")
+            || lower.contains("api_key=")
+            || lower.contains("api-key:")
+            || lower.contains("x-goog-api-key")
+            || lower.contains("aq.ab8")
+            || lower.contains("aizasy")
+            || lower.contains("secret=");
+        if sensitive {
+            out.push_str("[redacted sensitive line]\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
+    out
+}
+
+/// Automatically uploads the PC client's `logs/latest.log` tail + live specs/perf snapshot
+/// to `/api/security/crash-report` over signed UDP so freezes, disconnects, and driver bugs
+/// are captured even when the player never hits a Rust panic or presses "Send Diagnostics".
+#[allow(clippy::too_many_arguments)]
+pub fn auto_upload_session_log(
+    home: &std::path::Path,
+    udp_host: &str,
+    udp_port: u16,
+    username: &str,
+    gpu_name: &str,
+    backend: &str,
+    active_shader: &str,
+    event_kind: &str,
+    summary: &str,
+    render_distance: i32,
+    render_scale: u32,
+    present_mode: &str,
+    perf_json: &str,
+) -> bool {
+    if udp_host.trim().is_empty() || udp_port == 0 {
+        return false;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tail = read_latest_log_tail(home, 8_000);
+    let mut log_body = String::new();
+    if !perf_json.trim().is_empty() {
+        log_body.push_str("=== PERF SNAPSHOT ===\n");
+        log_body.push_str(perf_json);
+        log_body.push_str("\n\n");
+    }
+    if !tail.is_empty() {
+        log_body.push_str("=== LATEST.LOG TAIL ===\n");
+        log_body.push_str(&tail);
+    }
+    let uname = if username.trim().is_empty() {
+        "Unknown"
+    } else {
+        username.trim()
+    };
+    let clean_kind = match event_kind {
+        "PC_FREEZE_WATCHDOG" | "PC_SESSION_LEAVE" | "PC_AUTO_LOG" => event_kind,
+        _ => "PC_AUTO_LOG",
+    };
+    let report = json!({
+        "report_id": format!("autolog_{clean_kind}_{ts}_{uname}"),
+        "timestamp": ts,
+        "username": uname,
+        "device_hash": pc_device_hash(uname),
+        "device_model": super::detect_device_model(gpu_name),
+        "android_version": super::detect_os_version(),
+        "api_level": 0,
+        "app_version": LAUNCHER_VERSION,
+        "version_code": super::LAUNCHER_VERSION_CODE,
+        "total_ram_mb": super::system_total_ram_mb(),
+        "rss_mb": super::current_ram_mb(),
+        "active_shader": active_shader,
+        "graphics_tier": if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "macos" } else { "linux" },
+        "crash_type": clean_kind,
+        "summary": summary.chars().take(240).collect::<String>(),
+        "specs": super::build_device_specs_json(
+            gpu_name,
+            backend,
+            "",
+            "",
+            render_distance,
+            render_scale,
+            present_mode,
+            active_shader,
+        ),
+        "log": log_body,
+    });
+    udp_api_proxy(
+        udp_host,
+        udp_port,
+        "POST",
+        "/api/security/crash-report",
+        "",
+        &report.to_string(),
+        Duration::from_secs(6),
+    )
+    .is_some_and(|(s, body)| (200..300).contains(&s) && (body.contains("\"ok\":true") || body.contains("\"ok\": true")))
 }
 
 pub fn send_manual_diagnostics(
@@ -1949,5 +2059,15 @@ mod tests {
         }, OP_API_PROXY, 0x12345678, DEFAULT_HANDSHAKE_SECRET).unwrap();
         assert_eq!(op, OP_API_PROXY | 0x80);
         assert_eq!(payload, b"hello");
+    }
+
+    #[test]
+    fn redacts_sensitive_log_lines() {
+        let raw = "INFO started ok\nAuthorization: Bearer abc123\nWARN api_key=AQ.Ab8secret\nINFO fps=120\n";
+        let clean = redact_sensitive_log_lines(raw);
+        assert!(clean.contains("INFO started ok"));
+        assert!(clean.contains("INFO fps=120"));
+        assert!(!clean.contains("abc123"));
+        assert!(!clean.contains("AQ.Ab8secret"));
     }
 }

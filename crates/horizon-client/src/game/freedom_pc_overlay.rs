@@ -145,6 +145,7 @@ enum BgUpdate {
     ApiAction(EconomyApiResult),
     SkinStatus(String),
     ModelsList(String),
+    MicDevices(Vec<String>),
 }
 
 #[derive(Clone, Debug)]
@@ -264,7 +265,12 @@ pub(super) struct FreedomPcState {
     toast: Option<(String, u32, Instant)>,
     active_addr: String,
     active_gpu_name: String,
+    active_backend_name: String,
     sent_checkin: bool,
+    last_auto_log_at: Instant,
+    last_freeze_report_at: Option<Instant>,
+    last_tick_at: Instant,
+    mic_scan_inflight: bool,
     shader_packs: Vec<ShaderEntry>,
     view_bobbing_mirror: bool,
     last_draw_at: Option<Instant>,
@@ -367,7 +373,12 @@ impl Default for FreedomPcState {
             toast: None,
             active_addr: String::new(),
             active_gpu_name: String::new(),
+            active_backend_name: String::new(),
             sent_checkin: false,
+            last_auto_log_at: Instant::now(),
+            last_freeze_report_at: None,
+            last_tick_at: Instant::now(),
+            mic_scan_inflight: false,
             shader_packs,
             view_bobbing_mirror: false,
             last_draw_at: None,
@@ -511,6 +522,44 @@ impl FreedomPcState {
 
     pub fn on_server_leave(&mut self) {
         freedom_bridge::push_playtime_leave();
+        // Flush final latest.log tail asynchronously before clearing session metadata.
+        {
+            let home = self.home.clone();
+            let host = self.cfg.security_udp_host.clone();
+            let port = self.cfg.security_udp_port;
+            let user = if self.cfg.username.trim().is_empty() {
+                "Unknown".to_owned()
+            } else {
+                self.cfg.username.clone()
+            };
+            let gpu = self.active_gpu_name.clone();
+            let backend = self.active_backend_name.clone();
+            let shader = self.cfg.shader_pack.clone();
+            let rd = self.cfg.render_distance;
+            let scale = self.cfg.render_scale;
+            let pm = self.cfg.present_mode.clone();
+            let leave_addr = self.active_addr.clone();
+            let _ = std::thread::Builder::new()
+                .name("freedom-pc-leave-log".into())
+                .spawn(move || {
+                    let perf = horizon_client::perf_telemetry::latest_snapshot_json();
+                    let _ = net_api::auto_upload_session_log(
+                        &home,
+                        &host,
+                        port,
+                        &user,
+                        &gpu,
+                        &backend,
+                        &shader,
+                        "PC_SESSION_LEAVE",
+                        &format!("PC left server ({leave_addr})"),
+                        rd,
+                        scale,
+                        &pm,
+                        &perf,
+                    );
+                });
+        }
         self.voice.disconnect();
         self.voice_join_at = None;
         self.voice_auth_received_this_session = false;
@@ -715,7 +764,7 @@ impl Game<'_> {
             }
         }
 
-        // Send device check-in once renderer GPU info is ready (covers direct FREEDOM_SKIP_LAUNCHER=1 launches).
+        // Send device check-in + auto-upload previous crash reports & latest.log once GPU info is ready.
         if !self.freedom_pc.sent_checkin
             && let Some(rend) = &self.renderer
         {
@@ -723,6 +772,7 @@ impl Game<'_> {
             let gpu_name = rend.info.name.clone();
             let backend = format!("{:?}", rend.info.backend);
             self.freedom_pc.active_gpu_name = gpu_name.clone();
+            self.freedom_pc.active_backend_name = backend.clone();
             let host = self.freedom_pc.cfg.security_udp_host.clone();
             let port = self.freedom_pc.cfg.security_udp_port;
             let user = self.options.player_name();
@@ -731,11 +781,95 @@ impl Game<'_> {
             } else {
                 self.freedom_pc.active_addr.clone()
             };
+            let home = self.freedom_pc.home.clone();
+            let shader = self.freedom_pc.cfg.shader_pack.clone();
+            let rd = self.freedom_pc.cfg.render_distance;
+            let scale = self.freedom_pc.cfg.render_scale;
+            let pm = self.freedom_pc.cfg.present_mode.clone();
+            self.freedom_pc.last_auto_log_at = Instant::now();
             let _ = std::thread::Builder::new()
                 .name("freedom-pc-checkin".into())
                 .spawn(move || {
                     let _ = net_api::send_security_checkin(&host, port, &user, &gpu_name, &backend, &srv);
+                    let _ = net_api::scan_and_flush_crash_reports(
+                        &home, &host, port, &user, &gpu_name, &shader, &backend,
+                    );
+                    let perf = horizon_client::perf_telemetry::latest_snapshot_json();
+                    let _ = net_api::auto_upload_session_log(
+                        &home,
+                        &host,
+                        port,
+                        &user,
+                        &gpu_name,
+                        &backend,
+                        &shader,
+                        "PC_AUTO_LOG",
+                        &format!("PC startup auto-log ({srv})"),
+                        rd,
+                        scale,
+                        &pm,
+                        &perf,
+                    );
                 });
+        }
+
+        // Freeze/stall watchdog + periodic 90s auto-upload of logs/latest.log (never blocks main thread).
+        {
+            let now = Instant::now();
+            let gap = now.saturating_duration_since(self.freedom_pc.last_tick_at);
+            self.freedom_pc.last_tick_at = now;
+            let stall_trigger = gap >= Duration::from_secs(4)
+                && self.freedom_pc.sent_checkin
+                && self
+                    .freedom_pc
+                    .last_freeze_report_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60));
+            let periodic_trigger = self.freedom_pc.sent_checkin
+                && now.saturating_duration_since(self.freedom_pc.last_auto_log_at)
+                    >= Duration::from_secs(90);
+            if stall_trigger || periodic_trigger {
+                if stall_trigger {
+                    self.freedom_pc.last_freeze_report_at = Some(now);
+                }
+                self.freedom_pc.last_auto_log_at = now;
+                let kind = if stall_trigger {
+                    "PC_FREEZE_WATCHDOG"
+                } else {
+                    "PC_AUTO_LOG"
+                };
+                let summary = if stall_trigger {
+                    format!(
+                        "PC frame stall {:.1}s (server={})",
+                        gap.as_secs_f32(),
+                        self.freedom_pc.active_addr
+                    )
+                } else {
+                    format!(
+                        "PC periodic auto-log (server={}, voice={})",
+                        self.freedom_pc.active_addr,
+                        self.freedom_pc.voice.snapshot().status_text
+                    )
+                };
+                let home = self.freedom_pc.home.clone();
+                let host = self.freedom_pc.cfg.security_udp_host.clone();
+                let port = self.freedom_pc.cfg.security_udp_port;
+                let user = self.options.player_name();
+                let gpu = self.freedom_pc.active_gpu_name.clone();
+                let backend = self.freedom_pc.active_backend_name.clone();
+                let shader = self.freedom_pc.cfg.shader_pack.clone();
+                let rd = self.freedom_pc.cfg.render_distance;
+                let scale = self.freedom_pc.cfg.render_scale;
+                let pm = self.freedom_pc.cfg.present_mode.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-autolog".into())
+                    .spawn(move || {
+                        let perf = horizon_client::perf_telemetry::latest_snapshot_json();
+                        let _ = net_api::auto_upload_session_log(
+                            &home, &host, port, &user, &gpu, &backend, &shader, kind, &summary, rd,
+                            scale, &pm, &perf,
+                        );
+                    });
+            }
         }
 
         // Drain playtime heartbeats (join / 60s heartbeat / leave) -> /api/security/playtime.
@@ -814,6 +948,18 @@ impl Game<'_> {
                 BgUpdate::SkinStatus(msg) => self.freedom_pc.show_toast(msg, EMERALD),
                 BgUpdate::ModelsList(json) => {
                     horizon_client::glb_models::set_remote_models_json(&json);
+                }
+                BgUpdate::MicDevices(list) => {
+                    self.freedom_pc.mic_scan_inflight = false;
+                    self.freedom_pc.mic_devices = list;
+                    self.freedom_pc.show_toast(
+                        if self.freedom_pc.mic_devices.is_empty() {
+                            "No microphone detected".to_owned()
+                        } else {
+                            format!("Found {} mic(s) — click again to switch", self.freedom_pc.mic_devices.len())
+                        },
+                        SKY,
+                    );
                 }
             }
         }
@@ -1340,9 +1486,17 @@ impl Game<'_> {
             }
             HitAct::CycleMic => {
                 if self.freedom_pc.mic_devices.is_empty() {
-                    self.freedom_pc.mic_devices = voice::list_input_devices();
-                }
-                if !self.freedom_pc.mic_devices.is_empty() {
+                    if !self.freedom_pc.mic_scan_inflight {
+                        self.freedom_pc.mic_scan_inflight = true;
+                        let tx = self.freedom_pc.bg_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("freedom-pc-mic-scan".into())
+                            .spawn(move || {
+                                let _ = tx.send(BgUpdate::MicDevices(voice::list_input_devices()));
+                            });
+                        self.freedom_pc.show_toast("Scanning microphones...", SKY);
+                    }
+                } else {
                     let cur = self
                         .freedom_pc
                         .mic_devices
@@ -1378,8 +1532,6 @@ impl Game<'_> {
                         self.freedom_pc.cfg.mic_device.as_str()
                     };
                     self.freedom_pc.show_toast(format!("Mic: {label}"), SKY);
-                } else {
-                    self.freedom_pc.show_toast("No microphone detected", ACCENT);
                 }
             }
             HitAct::SetVoiceMode(m) => {

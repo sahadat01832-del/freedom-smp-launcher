@@ -341,9 +341,10 @@ public final class FreedomGraphicsProbe {
             return vulkanVersion >= VULKAN_1_1 ? TIER_2_VULKAN_COMPAT : TIER_3_GLES_STANDARD;
         }
 
-        // High-end Vulkan Fast (Vulkan 1.1+): Adreno 620+/7xx/8xx, Mali-G68/G610/G615/G7x/G8x,
-        // Immortalis, Xclipse 9xx.
-        boolean highMali = (r.contains("mali-g68") || r.contains("mali-g610") || r.contains("mali-g615")
+        // High-end Vulkan Fast (Vulkan 1.1+): Adreno 620+/7xx/8xx, Mali-G610/G615/G7x/G8x,
+        // Immortalis, Xclipse 9xx. (Mali-G68 / Exynos 1330 routed to Tier 2 Compat below
+        // because SM-A176B measured 4.4 FPS on Tier 1 multi-draw.)
+        boolean highMali = (r.contains("mali-g610") || r.contains("mali-g615")
                 || r.contains("mali-g710") || r.contains("mali-g715") || r.contains("mali-g720")
                 || r.contains("mali-g7") || r.contains("mali-g8") || r.contains("immortalis"))
                 && sdkInt >= 30;
@@ -835,7 +836,8 @@ public final class FreedomGraphicsProbe {
     public static boolean isLowTierGpu(String renderer, String vendor) {
         String r = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
         String v = vendor != null ? vendor.toLowerCase(Locale.ROOT) : "";
-        return r.contains("mali-g52") || r.contains("mali-g57") || r.contains("mali-g31")
+        return r.contains("mali-g52") || r.contains("mali-g57") || r.contains("mali-g68")
+                || r.contains("mali-g31")
                 || r.contains("mali-g51") || r.contains("mali-t") || r.contains("mali-400")
                 || r.contains("powervr") || v.contains("imagination") || r.contains("img bxm")
                 || r.contains("xclipse 5")

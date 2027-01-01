@@ -49,8 +49,8 @@ jobs:
           set -euo pipefail
           ver="$(sed -n "s/.*versionName '\([0-9.]*\)'.*/\1/p" packaging/android/build.gradle | head -n 1)"
           code="$(sed -n "s/.*devVersionCode').getOrElse('\([0-9]*\)').*/\1/p" packaging/android/build.gradle | head -n 1)"
-          ver="${ver:-3.0.18}"
-          code="${code:-71}"
+          ver="${ver:-3.0.19}"
+          code="${code:-72}"
           chmod +x packaging/ios/build_ipa.sh
           mkdir -p "$PWD/dist-ios"
           packaging/ios/build_ipa.sh \

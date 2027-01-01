@@ -761,8 +761,6 @@ pub struct VoiceEngine {
     room_id: String,
     last_pos_sent: Instant,
     last_ping_sent: Instant,
-    #[cfg(feature = "desktop-voice")]
-    _streams: Option<AudioStreams>,
 }
 
 #[cfg(feature = "desktop-voice")]
@@ -788,8 +786,6 @@ impl VoiceEngine {
             room_id: String::new(),
             last_pos_sent: Instant::now(),
             last_ping_sent: Instant::now(),
-            #[cfg(feature = "desktop-voice")]
-            _streams: None,
         }
     }
 
@@ -933,12 +929,13 @@ impl VoiceEngine {
 
         #[cfg(feature = "desktop-voice")]
         {
-            self._streams = start_audio_streams(
+            spawn_audio_worker(
                 tx_sock,
                 addr,
                 self.shared.clone(),
-                self.stop_flag.clone(),
-                mic_device,
+                stop.clone(),
+                my_gen,
+                mic_device.to_owned(),
             );
         }
         #[cfg(not(feature = "desktop-voice"))]
@@ -1091,7 +1088,14 @@ impl VoiceEngine {
 
         #[cfg(feature = "desktop-voice")]
         {
-            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), self.stop_flag.clone(), mic_device);
+            spawn_audio_worker(
+                tx_sock,
+                addr,
+                self.shared.clone(),
+                stop.clone(),
+                my_gen,
+                mic_device.to_owned(),
+            );
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
@@ -1184,7 +1188,14 @@ impl VoiceEngine {
 
         #[cfg(feature = "desktop-voice")]
         {
-            self._streams = start_audio_streams(tx_sock, addr, self.shared.clone(), self.stop_flag.clone(), mic_device);
+            spawn_audio_worker(
+                tx_sock,
+                addr,
+                self.shared.clone(),
+                stop.clone(),
+                my_gen,
+                mic_device.to_owned(),
+            );
         }
         #[cfg(not(feature = "desktop-voice"))]
         {
@@ -1258,10 +1269,6 @@ impl VoiceEngine {
         self.socket = None;
         self.relay_addr = None;
         self.room_id.clear();
-        #[cfg(feature = "desktop-voice")]
-        {
-            self._streams = None;
-        }
         if let Ok(mut g) = self.shared.roster.lock() {
             g.clear();
         }
@@ -1673,6 +1680,34 @@ fn recv_loop(
 }
 
 #[cfg(feature = "desktop-voice")]
+/// Opens, owns, and drops `cpal` audio streams strictly on a dedicated background
+/// thread so Windows WASAPI stalls (e.g. headset plug/unplug or busy driver) can
+/// NEVER freeze or trigger "Not Responding" on the game render/event-loop thread.
+fn spawn_audio_worker(
+    tx_sock: UdpSocket,
+    addr: std::net::SocketAddr,
+    shared: Arc<SharedState>,
+    stop: Arc<AtomicBool>,
+    my_gen: u64,
+    mic_device: String,
+) {
+    let _ = thread::Builder::new()
+        .name("freedom-pc-voice-audio".into())
+        .spawn(move || {
+            if stop.load(Ordering::Acquire) || shared.generation.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            let _streams = start_audio_streams(tx_sock, addr, shared.clone(), stop.clone(), &mic_device);
+            while !stop.load(Ordering::Acquire)
+                && shared.generation.load(Ordering::Acquire) == my_gen
+            {
+                thread::sleep(Duration::from_millis(120));
+            }
+            // `_streams` drops here on the background thread, never on the main thread.
+        });
+}
+
+#[cfg(feature = "desktop-voice")]
 fn start_audio_streams(
     tx_sock: UdpSocket,
     addr: std::net::SocketAddr,
@@ -1836,7 +1871,8 @@ fn start_audio_streams(
                 while phase >= 1.0 {
                     phase -= 1.0;
                     if mix_q.is_empty() {
-                        if let Ok(mut mixer) = shared_out.mixer.lock() {
+                        // Never block inside the real-time OS audio callback.
+                        if let Ok(mut mixer) = shared_out.mixer.try_lock() {
                             let _ = mixer.mix_next_frame(&mut mix_q);
                         }
                     }

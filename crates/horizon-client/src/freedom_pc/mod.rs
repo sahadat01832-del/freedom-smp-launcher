@@ -16,8 +16,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.18";
-pub const LAUNCHER_VERSION_CODE: u32 = 71;
+pub const LAUNCHER_VERSION: &str = "3.0.19";
+pub const LAUNCHER_VERSION_CODE: u32 = 72;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
