@@ -10,6 +10,34 @@ use std::time::Duration;
 
 const MAX_UPDATE_BYTES: u64 = 500 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStage {
+    Connecting,
+    Downloading,
+    Verifying,
+    Extracting,
+    Restarting,
+}
+
+impl UpdateStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateStage::Connecting => "Connecting to update server...",
+            UpdateStage::Downloading => "Downloading update...",
+            UpdateStage::Verifying => "Verifying SHA-256 checksum...",
+            UpdateStage::Extracting => "Extracting launcher files...",
+            UpdateStage::Restarting => "Restarting into new version...",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UpdateProgress {
+    pub stage: UpdateStage,
+    pub downloaded: u64,
+    pub total: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedUpdate {
     pub stage_root: PathBuf,
@@ -18,7 +46,12 @@ pub struct PreparedUpdate {
     pub version: String,
 }
 
-fn download_to_file(url: &str, expected_sha256: &str, dest: &Path) -> Result<(), String> {
+fn download_to_file(
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("Update URL must use HTTPS".to_owned());
     }
@@ -26,6 +59,11 @@ fn download_to_file(url: &str, expected_sha256: &str, dest: &Path) -> Result<(),
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Update SHA-256 checksum is missing or invalid".to_owned());
     }
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Connecting,
+        downloaded: 0,
+        total: 0,
+    });
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout_read(Duration::from_secs(30))
@@ -34,11 +72,11 @@ fn download_to_file(url: &str, expected_sha256: &str, dest: &Path) -> Result<(),
         .get(url)
         .call()
         .map_err(|e| format!("Update download failed: {e}"))?;
-    if let Some(len) = resp
+    let content_len = resp
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
-        && len > MAX_UPDATE_BYTES
-    {
+        .unwrap_or(0);
+    if content_len > MAX_UPDATE_BYTES {
         return Err("Update archive is larger than 500 MB".to_owned());
     }
     let mut reader = resp.into_reader().take(MAX_UPDATE_BYTES + 1);
@@ -46,6 +84,12 @@ fn download_to_file(url: &str, expected_sha256: &str, dest: &Path) -> Result<(),
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Downloading,
+        downloaded: 0,
+        total: content_len,
+    });
     loop {
         let n = reader
             .read(&mut buf)
@@ -60,11 +104,26 @@ fn download_to_file(url: &str, expected_sha256: &str, dest: &Path) -> Result<(),
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n])
             .map_err(|e| format!("Could not write update: {e}"))?;
+        if last_emit.elapsed() >= Duration::from_millis(80)
+            || (content_len > 0 && total >= content_len)
+        {
+            last_emit = std::time::Instant::now();
+            on_progress(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded: total,
+                total: content_len,
+            });
+        }
     }
     out.flush().ok();
     if total == 0 {
         return Err("Update download was empty".to_owned());
     }
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Verifying,
+        downloaded: total,
+        total: if content_len > 0 { content_len } else { total },
+    });
     let actual = hasher
         .finalize()
         .iter()
@@ -255,6 +314,17 @@ fn find_launcher_exe(dir: &Path, depth: usize) -> Option<PathBuf> {
 
 /// Downloads, verifies and extracts a release archive into a staging folder.
 pub fn prepare_update(url: &str, expected_sha256: &str, version: &str) -> Result<PreparedUpdate, String> {
+    let mut noop = |_| {};
+    prepare_update_with_progress(url, expected_sha256, version, &mut noop)
+}
+
+/// Same as [`prepare_update`], reporting live download/verify/extract progress.
+pub fn prepare_update_with_progress(
+    url: &str,
+    expected_sha256: &str,
+    version: &str,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<PreparedUpdate, String> {
     let root = super::shared_pc_data_root()
         .unwrap_or_else(std::env::temp_dir)
         .join("updates");
@@ -280,10 +350,15 @@ pub fn prepare_update(url: &str, expected_sha256: &str, version: &str) -> Result
         return Err("Unsupported update archive type (need .zip or .tar.gz)".to_owned());
     };
     let archive = stage_root.join(format!("download.{ext}"));
-    if let Err(e) = download_to_file(url, expected_sha256, &archive) {
+    if let Err(e) = download_to_file(url, expected_sha256, &archive, on_progress) {
         let _ = fs::remove_dir_all(&stage_root);
         return Err(e);
     }
+    on_progress(UpdateProgress {
+        stage: UpdateStage::Extracting,
+        downloaded: 0,
+        total: 0,
+    });
     let out_dir = stage_root.join("extracted");
     let extracted = if ext == "zip" {
         extract_zip(&archive, &out_dir)

@@ -339,6 +339,8 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         last_perf_hb: Instant::now() - Duration::from_secs(10),
         update_busy: false,
         update_msg: None,
+        update_progress: None,
+        update_prog_rx: None,
         update_rx: None,
         pending_update_restart: None,
         error: None,
@@ -562,6 +564,8 @@ struct PcLauncherApp {
     last_perf_hb: Instant,
     update_busy: bool,
     update_msg: Option<String>,
+    update_progress: Option<freedom_pc::updater::UpdateProgress>,
+    update_prog_rx: Option<Receiver<freedom_pc::updater::UpdateProgress>>,
     update_rx: Option<Receiver<std::result::Result<freedom_pc::updater::PreparedUpdate, String>>>,
     pending_update_restart: Option<freedom_pc::updater::PreparedUpdate>,
     error: Option<Box<dyn std::error::Error>>,
@@ -918,11 +922,37 @@ impl PcLauncherApp {
         while let Ok(msg) = self.skin_rx.try_recv() {
             self.show_toast(msg, EMERALD);
         }
+        if let Some(rx) = self.update_prog_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(p) => {
+                        self.update_msg = Some(p.stage.label().to_owned());
+                        self.update_progress = Some(p);
+                        self.dirty = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.update_prog_rx = Some(rx);
+            }
+        }
         if let Some(rx) = self.update_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(update)) => {
                     self.update_busy = false;
                     self.update_rx = None;
+                    self.update_prog_rx = None;
+                    self.update_progress = Some(freedom_pc::updater::UpdateProgress {
+                        stage: freedom_pc::updater::UpdateStage::Restarting,
+                        downloaded: 1,
+                        total: 1,
+                    });
                     self.update_msg = Some(format!("Verified PC v{} — restarting into the new version...", update.version));
                     self.pending_update_restart = Some(update);
                     self.dirty = true;
@@ -930,6 +960,8 @@ impl PcLauncherApp {
                 Ok(Err(e)) => {
                     self.update_busy = false;
                     self.update_rx = None;
+                    self.update_prog_rx = None;
+                    self.update_progress = None;
                     self.update_msg = Some(e.clone());
                     self.show_toast(format!("Update failed: {e}"), CORAL);
                     self.dirty = true;
@@ -940,6 +972,8 @@ impl PcLauncherApp {
                 Err(TryRecvError::Disconnected) => {
                     self.update_busy = false;
                     self.update_rx = None;
+                    self.update_prog_rx = None;
+                    self.update_progress = None;
                     self.update_msg = Some("Update download stopped unexpectedly".to_owned());
                     self.show_toast("Update download stopped unexpectedly", CORAL);
                     self.dirty = true;
@@ -1112,11 +1146,32 @@ impl PcLauncherApp {
         let (w, h) = (ui.w, ui.h);
         ui.fill(0.0, 0.0, w, h, BG_CANVAS);
         if let Some(msg) = self.block_reason() {
-            ui.rounded(120.0, h * 0.5 - 90.0, w - 240.0, 180.0, 16.0, BG_CARD);
-            ui.border(120.0, h * 0.5 - 90.0, w - 240.0, 180.0, 16.0, CORAL);
-            ui.text_centered(Face::SemiBold, 20.0, w * 0.5, h * 0.5 - 50.0, CORAL, "Freedom SMP Launcher Disabled");
-            let body = ui.fit_text(Face::Regular, 13.0, &msg, w - 300.0);
-            ui.text_centered(Face::Regular, 13.0, w * 0.5, h * 0.5 - 10.0, TEXT, &body);
+            let is_kill = self.remote_cfg.as_ref().is_some_and(|rc| rc.kill_switch);
+            let card_w = (w - 200.0).clamp(440.0, 680.0);
+            let card_h = if is_kill { 200.0 } else { 296.0 };
+            let cx = (w - card_w) * 0.5;
+            let cy = (h - card_h) * 0.5;
+            ui.rounded(cx, cy, card_w, card_h, 16.0, BG_CARD);
+            ui.border(cx, cy, card_w, card_h, 16.0, if is_kill { CORAL } else { ACCENT_BORDER });
+            let heading = if is_kill {
+                "Freedom SMP Launcher Disabled"
+            } else {
+                "Freedom SMP Update Required"
+            };
+            ui.text_centered(Face::SemiBold, 20.0, w * 0.5, cy + 28.0, if is_kill { CORAL } else { ACCENT }, heading);
+            let body = ui.fit_text(Face::Regular, 12.5, &msg, card_w - 60.0);
+            ui.text_centered(Face::Regular, 12.5, w * 0.5, cy + 68.0, TEXT, &body);
+            if !is_kill {
+                self.draw_update_progress_bar(ui, cx + 32.0, cy + 114.0, card_w - 64.0);
+                if let Some(status) = &self.update_msg {
+                    let sfit = ui.fit_text(Face::Mono, 10.5, status, card_w - 64.0);
+                    ui.text_centered(Face::Mono, 10.5, w * 0.5, cy + 162.0, if self.update_busy { SKY } else { TEXT_SEC }, &sfit);
+                }
+                let btn_y = cy + card_h - 68.0;
+                let lbl = if self.update_busy { "Updating... Please Wait" } else { "Download & Install Update" };
+                self.btn(ui, cx + 48.0, btn_y, card_w - 250.0, 40.0, lbl, true, None, ClickAct::InstallUpdate);
+                self.btn(ui, cx + card_w - 190.0, btn_y, 142.0, 40.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
+            }
             return;
         }
 
@@ -2175,14 +2230,54 @@ impl PcLauncherApp {
         );
     }
 
+    fn draw_update_progress_bar(&self, ui: &mut Ui, x: f32, y: f32, w: f32) {
+        let Some(p) = &self.update_progress else {
+            return;
+        };
+        let (frac, detail) = match p.stage {
+            freedom_pc::updater::UpdateStage::Connecting => {
+                let pulse = (self.started.elapsed().as_secs_f32() * 1.4).sin() * 0.5 + 0.5;
+                (0.15 + pulse * 0.25, "Connecting to server...".to_owned())
+            }
+            freedom_pc::updater::UpdateStage::Downloading if p.total > 0 => {
+                let f = (p.downloaded as f32 / p.total as f32).clamp(0.0, 1.0);
+                (
+                    f,
+                    format!(
+                        "{:.1} MB / {:.1} MB ({:.0}%)",
+                        p.downloaded as f32 / 1_048_576.0,
+                        p.total as f32 / 1_048_576.0,
+                        f * 100.0
+                    ),
+                )
+            }
+            freedom_pc::updater::UpdateStage::Downloading => {
+                let pulse = (self.started.elapsed().as_secs_f32() * 1.8).sin() * 0.5 + 0.5;
+                (
+                    0.2 + pulse * 0.55,
+                    format!("{:.1} MB downloaded...", p.downloaded as f32 / 1_048_576.0),
+                )
+            }
+            freedom_pc::updater::UpdateStage::Verifying => (1.0, "Verifying SHA-256...".to_owned()),
+            freedom_pc::updater::UpdateStage::Extracting => (1.0, "Extracting update...".to_owned()),
+            freedom_pc::updater::UpdateStage::Restarting => (1.0, "Restarting...".to_owned()),
+        };
+        ui.rounded(x, y, w, 12.0, 6.0, BG_BTN);
+        ui.rounded(x, y, (w * frac).clamp(8.0_f32.min(w), w), 12.0, 6.0, ACCENT);
+        ui.text(Face::Mono, 10.0, x, y + 18.0, ACCENT, p.stage.label());
+        let dw = ui.measure(Face::Mono, 10.0, &detail);
+        ui.text(Face::Mono, 10.0, x + (w - dw).max(0.0), y + 18.0, TEXT_SEC, &detail);
+    }
+
     fn draw_updates(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
         let asset = self.remote_cfg.as_ref().and_then(|rc| rc.platform_update_asset());
         let update_ready = self
             .remote_cfg
             .as_ref()
             .is_some_and(|rc| rc.update_available);
-        ui.rounded(x, y, w, 182.0, 12.0, BG_CARD);
-        ui.border(x, y, w, 182.0, 12.0, BORDER_SUBTLE);
+        let card_h = if self.update_progress.is_some() { 222.0 } else { 182.0 };
+        ui.rounded(x, y, w, card_h, 12.0, BG_CARD);
+        ui.border(x, y, w, card_h, 12.0, BORDER_SUBTLE);
         ui.text(
             Face::SemiBold,
             16.0,
@@ -2202,7 +2297,9 @@ impl PcLauncherApp {
         };
         let fit = ui.fit_text(Face::Regular, 11.5, &msg, w - 36.0);
         ui.text(Face::Regular, 11.5, x + 18.0, y + 46.0, col, &fit);
-        if let Some(status) = &self.update_msg {
+        if self.update_progress.is_some() {
+            self.draw_update_progress_bar(ui, x + 18.0, y + 70.0, w - 36.0);
+        } else if let Some(status) = &self.update_msg {
             let sfit = ui.fit_text(Face::Mono, 10.0, status, w - 36.0);
             ui.text(Face::Mono, 10.0, x + 18.0, y + 68.0, if self.update_busy { SKY } else { TEXT_SEC }, &sfit);
         } else {
@@ -2215,26 +2312,27 @@ impl PcLauncherApp {
                 "One-click update downloads the official archive, requires a matching SHA-256, then restarts automatically.",
             );
         }
-        self.btn(ui, x + 18.0, y + 94.0, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
+        let btn_y = if self.update_progress.is_some() { y + 124.0 } else { y + 94.0 };
+        self.btn(ui, x + 18.0, btn_y, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
         if let Some((url, _)) = &asset {
             if update_ready {
                 let label = if self.update_busy { "Downloading Update..." } else { "Install Update" };
-                self.btn(ui, x + 170.0, y + 94.0, 170.0, 34.0, label, true, None, ClickAct::InstallUpdate);
-                self.btn(ui, x + 350.0, y + 94.0, 138.0, 34.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
+                self.btn(ui, x + 170.0, btn_y, 170.0, 34.0, label, true, None, ClickAct::InstallUpdate);
+                self.btn(ui, x + 350.0, btn_y, 138.0, 34.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
             } else {
-                self.btn(ui, x + 170.0, y + 94.0, 170.0, 34.0, "Download Release", false, None, ClickAct::OpenUrl(url.clone()));
+                self.btn(ui, x + 170.0, btn_y, 170.0, 34.0, "Download Release", false, None, ClickAct::OpenUrl(url.clone()));
             }
         }
         ui.text(
             Face::Regular,
             10.0,
             x + 18.0,
-            y + 142.0,
+            card_h + y - 40.0,
             TEXT_MUTED,
             "Remote upgrades: update checks, server endpoints, announcements and maintenance flags are pushed from config.json.",
         );
 
-        let r2 = y + 198.0;
+        let r2 = y + card_h + 16.0;
         ui.rounded(x, r2, w, 108.0, 11.0, BG_CARD);
         ui.border(x, r2, w, 108.0, 11.0, BORDER_SUBTLE);
         ui.text(Face::SemiBold, 13.5, x + 18.0, r2 + 14.0, TEXT, "FreedomBridge.jar Plugin (for External Server Owners)");
@@ -2645,6 +2743,7 @@ impl PcLauncherApp {
             ClickAct::CheckUpdates => {
                 spawn_remote_cfg_fetch(self.cfg_tx.clone());
                 self.update_msg = None;
+                self.update_progress = None;
                 self.show_toast("Checking freedom-smp-config...", SKY);
             }
             ClickAct::InstallUpdate => {
@@ -2661,15 +2760,29 @@ impl PcLauncherApp {
                     return;
                 };
                 self.update_busy = true;
-                self.update_msg = Some(format!("Downloading & verifying PC v{}...", rc.pc_version));
+                self.update_msg = Some(format!("Connecting to download PC v{}...", rc.pc_version));
+                self.update_progress = Some(freedom_pc::updater::UpdateProgress {
+                    stage: freedom_pc::updater::UpdateStage::Connecting,
+                    downloaded: 0,
+                    total: 0,
+                });
                 let (tx, rx) = mpsc::channel();
+                let (ptx, prx) = mpsc::channel();
                 self.update_rx = Some(rx);
+                self.update_prog_rx = Some(prx);
                 let version = rc.pc_version.clone();
                 self.show_toast("Downloading update...", SKY);
                 let _ = std::thread::Builder::new()
                     .name("freedom-pc-update".into())
                     .spawn(move || {
-                        let res = freedom_pc::updater::prepare_update(&url, &sha, &version);
+                        let res = freedom_pc::updater::prepare_update_with_progress(
+                            &url,
+                            &sha,
+                            &version,
+                            &mut |p| {
+                                let _ = ptx.send(p);
+                            },
+                        );
                         let _ = tx.send(res);
                     });
             }
@@ -2802,7 +2915,7 @@ impl PcLauncherApp {
         }
         if rc.force_update && rc.update_available {
             return Some(format!(
-                "Update required: PC v{} is available. Install it from the Updates page.",
+                "Update required: PC v{} is available. Click Download & Install Update below.",
                 rc.pc_version
             ));
         }
@@ -3168,6 +3281,7 @@ impl ApplicationHandler for PcLauncherApp {
                 }
                 Err(e) => {
                     self.update_msg = Some(format!("Update staged, but restart failed: {e}"));
+                    self.update_progress = None;
                     self.show_toast(format!("Update restart failed: {e}"), CORAL);
                 }
             }

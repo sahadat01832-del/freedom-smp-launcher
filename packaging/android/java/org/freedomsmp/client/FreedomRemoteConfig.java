@@ -281,8 +281,22 @@ public final class FreedomRemoteConfig {
             int minCode = obj.optInt("min_supported_version_code", 1);
             String defaultReleaseUrl = "https://github.com/" + BuildConfig.GITHUB_UPDATE_REPO + "/releases/latest";
             String apkUrl = obj.optString("direct_apk_url", obj.optString("apk_download_url", defaultReleaseUrl)).trim();
-            if (apkUrl.isEmpty() || !apkUrl.startsWith("https://")) apkUrl = defaultReleaseUrl;
             String apkSha256 = obj.optString("apk_sha256", "").trim().toLowerCase(java.util.Locale.ROOT);
+            if (!isDeviceArm64()) {
+                String v7Url = obj.optString("direct_apk_armv7_url", "").trim();
+                String v7Sha = obj.optString("apk_armv7_sha256", "").trim().toLowerCase(java.util.Locale.ROOT);
+                boolean validV7Url = v7Url.startsWith("https://") && v7Url.toLowerCase(java.util.Locale.ROOT).contains(".apk");
+                boolean validV7Sha = v7Sha.matches("[0-9a-f]{64}");
+                if (validV7Url && validV7Sha) {
+                    apkUrl = v7Url;
+                    apkSha256 = v7Sha;
+                } else {
+                    // Fail closed on 32-bit devices: never silently serve arm64 APK or skip SHA check.
+                    apkUrl = defaultReleaseUrl;
+                    apkSha256 = "";
+                }
+            }
+            if (apkUrl.isEmpty() || !apkUrl.startsWith("https://")) apkUrl = defaultReleaseUrl;
             if (!apkSha256.matches("[0-9a-f]{64}")) apkSha256 = "";
             String changelog = obj.optString("update_changelog", "New Freedom SMP update available.");
             boolean maintenance = obj.optBoolean("maintenance", obj.optBoolean("maintenance_mode", false));
@@ -405,6 +419,19 @@ public final class FreedomRemoteConfig {
                 fos.write(rawJson.getBytes(StandardCharsets.UTF_8));
             }
         } catch (Throwable ignored) {}
+    }
+
+    private static boolean isDeviceArm64() {
+        try {
+            String[] abis = android.os.Build.SUPPORTED_ABIS;
+            if (abis != null) {
+                for (String abi : abis) {
+                    if ("arm64-v8a".equalsIgnoreCase(abi)) return true;
+                }
+                return abis.length == 0;
+            }
+        } catch (Throwable ignored) {}
+        return true;
     }
 
     private static void applyVoiceOverrides(Context ctx, Config cfg) {

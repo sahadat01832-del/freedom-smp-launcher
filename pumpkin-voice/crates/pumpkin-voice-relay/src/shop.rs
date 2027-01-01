@@ -106,12 +106,16 @@ fn atomic_write(path: &std::path::Path, body: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        // The relay runs as root, but the PumpkinPocket panel (uid 10233) must also
-        // read/write these files inside its private data dir. Hand ownership to the
-        // panel app while keeping mode 0600; ignored anywhere else (dev/test hosts).
-        let _ = std::os::unix::fs::chown(path, Some(10233), Some(10233));
+        // The relay runs as root, while the PumpkinPocket app (uid 10234 on hub,
+        // 10233 on legacy) must read/write these files inside its private data dir.
+        // Inherit the parent directory's actual owner so any package UID works.
+        if let Some(parent) = path.parent() {
+            if let Ok(meta) = std::fs::metadata(parent) {
+                let _ = std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid()));
+            }
+        }
     }
     Ok(())
 }

@@ -339,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           out_dir=".local/android/gradle-build/outputs/apk/release"
-          apk_name="Freedom-SMP-Launcher-v3.0.17-arm64-v8a-release.apk"
+          apk_name="Freedom-SMP-Launcher-v3.0.18-arm64-v8a-release.apk"
           if [ -f "$out_dir/FreedomSMP-release.apk" ]; then
             src="$out_dir/FreedomSMP-release.apk"
           else
@@ -358,7 +358,7 @@ jobs:
       - name: Verify APK signature and version
         run: |
           set -euo pipefail
-          apk="dist/Freedom-SMP-Launcher-v3.0.17-arm64-v8a-release.apk"
+          apk="dist/Freedom-SMP-Launcher-v3.0.18-arm64-v8a-release.apk"
           apksigner="$ANDROID_HOME/build-tools/35.0.0/apksigner"
           aapt2="$ANDROID_HOME/build-tools/35.0.0/aapt2"
           if [ ! -x "$apksigner" ]; then
@@ -383,12 +383,12 @@ jobs:
           badging="$("$aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep '^package:' || true
           case "$badging" in
-            *"versionCode='70'"*) echo "versionCode 70 OK" ;;
-            *) echo "::error::Expected versionCode='70' in aapt2 badging"; exit 1 ;;
+            *"versionCode='71'"*) echo "versionCode 71 OK" ;;
+            *) echo "::error::Expected versionCode='71' in aapt2 badging"; exit 1 ;;
           esac
           case "$badging" in
-            *"versionName='3.0.17'"*) echo "versionName 3.0.17 OK" ;;
-            *) echo "::error::Expected versionName='3.0.17' in aapt2 badging"; exit 1 ;;
+            *"versionName='3.0.18'"*) echo "versionName 3.0.18 OK" ;;
+            *) echo "::error::Expected versionName='3.0.18' in aapt2 badging"; exit 1 ;;
           esac
           hshader_count="$(unzip -l "$apk" | grep -c 'assets/shaderpacks/.*\.hshader$' || true)"
           echo "Bundled .hshader packs in APK: $hshader_count"
@@ -400,14 +400,14 @@ jobs:
       - name: Compute SHA-256 checksums
         run: |
           set -euo pipefail
-          apk="dist/Freedom-SMP-Launcher-v3.0.17-arm64-v8a-release.apk"
+          apk="dist/Freedom-SMP-Launcher-v3.0.18-arm64-v8a-release.apk"
           apk_sha="$(sha256sum "$apk" | awk '{print $1}')"
           dex_sha="$(unzip -p "$apk" classes.dex | sha256sum | awk '{print $1}')"
           so_sha="$(unzip -p "$apk" lib/arm64-v8a/libhorizon_android.so | sha256sum | awk '{print $1}')"
           voice_so_sha="$(unzip -p "$apk" lib/arm64-v8a/libpumpkin_voice.so | sha256sum | awk '{print $1}')"
           so_file_sha="$(sha256sum "dist/libhorizon_android.so" | awk '{print $1}')"
           {
-            printf '%s  %s\n' "$apk_sha" "Freedom-SMP-Launcher-v3.0.17-arm64-v8a-release.apk"
+            printf '%s  %s\n' "$apk_sha" "Freedom-SMP-Launcher-v3.0.18-arm64-v8a-release.apk"
             printf '%s  %s\n' "$dex_sha" "classes.dex"
             printf '%s  %s\n' "$so_sha" "lib/arm64-v8a/libhorizon_android.so"
             printf '%s  %s\n' "$voice_so_sha" "lib/arm64-v8a/libpumpkin_voice.so"
@@ -421,9 +421,9 @@ jobs:
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: freedom-smp-launcher-v3.0.17-arm64-v8a
+          name: freedom-smp-launcher-v3.0.18-arm64-v8a
           path: |
-            dist/Freedom-SMP-Launcher-v3.0.17-arm64-v8a-release.apk
+            dist/Freedom-SMP-Launcher-v3.0.18-arm64-v8a-release.apk
             dist/libhorizon_android.so
             dist/checksums.txt
           if-no-files-found: error

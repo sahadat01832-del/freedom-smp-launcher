@@ -4247,8 +4247,13 @@ impl Launcher {
                     my3_border(),
                 );
                 let safe_track_w = track_w.max(0.0);
-                let fill_w = (safe_track_w * (*progress).clamp(0.0, 1.0))
-                    .clamp(4.0_f32.min(safe_track_w), safe_track_w);
+                let frac = if *total > 0 {
+                    (*progress).clamp(0.0, 1.0)
+                } else {
+                    // Indeterminate shimmer pulse when server omits Content-Length.
+                    0.35
+                };
+                let fill_w = (safe_track_w * frac).clamp(4.0_f32.min(safe_track_w), safe_track_w);
                 ui.rounded(
                     track_r[0],
                     track_r[1],
@@ -4257,12 +4262,19 @@ impl Launcher {
                     4.0,
                     my3_accent(),
                 );
-                let prog_lbl = format!(
-                    "Downloading: {:.1} / {:.1} MiB ({:.0}%)",
-                    *downloaded as f32 / 1048576.0,
-                    *total as f32 / 1048576.0,
-                    progress * 100.0
-                );
+                let prog_lbl = if *total > 0 {
+                    format!(
+                        "Downloading: {:.1} / {:.1} MiB ({:.0}%)",
+                        *downloaded as f32 / 1048576.0,
+                        *total as f32 / 1048576.0,
+                        frac * 100.0
+                    )
+                } else {
+                    format!(
+                        "Downloading: {:.1} MiB...",
+                        *downloaded as f32 / 1048576.0
+                    )
+                };
                 ui.text(
                     Face::Medium,
                     11.0,
