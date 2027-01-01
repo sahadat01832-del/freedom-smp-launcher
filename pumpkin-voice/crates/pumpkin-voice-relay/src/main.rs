@@ -889,6 +889,24 @@ fn take_via_panel(token: &str, exact_name: &str, item_key: &str, qty: u16) -> Re
     Err("panel did not confirm removal".to_string())
 }
 
+/// Hub/Node split renamed the app package from `org.pumpkinpocket` to
+/// `org.pumpkinpocket.hub`. Existing Magisk service scripts may still export
+/// the old data paths; remap them to the Hub package when that data dir exists
+/// so the relay and the panel share one shop/features directory.
+fn remap_legacy_package_path(raw: &str) -> String {
+    let legacy = ["/data/user/0/org.pumpkinpocket/", "/data/data/org.pumpkinpocket/"];
+    let hub_base = "/data/user/0/org.pumpkinpocket.hub";
+    if !std::path::Path::new(hub_base).exists() {
+        return raw.to_string();
+    }
+    for prefix in legacy {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return format!("{hub_base}/{rest}");
+        }
+    }
+    raw.to_string()
+}
+
 /// Shop actions are only allowed for authenticated clients in the default room
 /// (no `|` partner-scoped player keys). Applied to sync, sync-v2, buy and sell.
 fn shop_client_allowed(clients: &HashMap<String, Client>, player_key: &str) -> bool {
@@ -905,11 +923,11 @@ fn main() {
         .filter(|s| !s.is_empty())
         .collect();
 
-    let kv_path = env::var("PV_KV_PATH")
-        .unwrap_or_else(|_| "/data/data/org.pumpkinpocket/files/pumpkin-server/features/kv.json".to_string());
+    let kv_path = remap_legacy_package_path(&env::var("PV_KV_PATH")
+        .unwrap_or_else(|_| "/data/user/0/org.pumpkinpocket.hub/files/pumpkin-server/features/kv.json".to_string()));
     let token_store_path = env::var("PV_TOKEN_STORE").unwrap_or_else(|_| "relay_tokens.db".to_string());
-    let shop_dir = env::var("PV_SHOP_DIR")
-        .unwrap_or_else(|_| "/data/user/0/org.pumpkinpocket/files/pumpkin-server/data".to_string());
+    let shop_dir = remap_legacy_package_path(&env::var("PV_SHOP_DIR")
+        .unwrap_or_else(|_| "/data/user/0/org.pumpkinpocket.hub/files/pumpkin-server/data".to_string()));
     let panel_token = env::var("PV_PANEL_TOKEN").unwrap_or_default();
     let mut shop_engine = shop::ShopEngine::new(std::path::PathBuf::from(&shop_dir));
     let mut issued_tokens: HashMap<String, [u8; 32]> = load_tokens(&token_store_path);
@@ -1755,6 +1773,27 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn legacy_package_paths_remap_to_hub_when_present() {
+        let hub = "/data/user/0/org.pumpkinpocket.hub";
+        let shop = "/data/user/0/org.pumpkinpocket/files/pumpkin-server/data";
+        let kv = "/data/data/org.pumpkinpocket/files/pumpkin-server/features/kv.json";
+        if std::path::Path::new(hub).exists() {
+            assert_eq!(
+                remap_legacy_package_path(shop),
+                "/data/user/0/org.pumpkinpocket.hub/files/pumpkin-server/data"
+            );
+            assert_eq!(
+                remap_legacy_package_path(kv),
+                "/data/user/0/org.pumpkinpocket.hub/files/pumpkin-server/features/kv.json"
+            );
+        } else {
+            assert_eq!(remap_legacy_package_path(shop), shop);
+        }
+        // Unrelated paths are never rewritten.
+        assert_eq!(remap_legacy_package_path("/tmp/x/shop"), "/tmp/x/shop");
+    }
 
     #[test]
     fn panel_json_field_parsing_is_honest() {
