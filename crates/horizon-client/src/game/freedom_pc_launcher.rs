@@ -3243,13 +3243,19 @@ impl PcLauncherApp {
             ui.finish();
             self.gui_atlas = Some(atlas);
         }
-        let Some(renderer) = &mut self.renderer else {
+        if self.renderer.is_none() {
             return;
-        };
+        }
         if !self.logged_backend {
             self.logged_backend = true;
-            let gpu_name = renderer.info.name.clone();
-            let backend_str = format!("{:?}", renderer.info.backend);
+            let (gpu_name, backend_str, driver_str) = {
+                let r = self.renderer.as_ref().unwrap();
+                (
+                    r.info.name.clone(),
+                    format!("{:?}", r.info.backend),
+                    r.info.driver.clone(),
+                )
+            };
             // Windows AMD integrated GPU (Radeon(TM) Graphics / Vega / APU): auto-select
             // DX12 + FIFO (capped 120 FPS) on the next launch when the user kept Auto.
             if cfg!(windows)
@@ -3275,8 +3281,7 @@ impl PcLauncherApp {
                 );
             }
             log::info!(
-                "[FreedomPC] v{LAUNCHER_VERSION} backend={backend_str} gpu=\"{gpu_name}\" driver=\"{}\" shader=\"{}\" ram_mb={} total_ram_mb={}",
-                renderer.info.driver,
+                "[FreedomPC] v{LAUNCHER_VERSION} backend={backend_str} gpu=\"{gpu_name}\" driver=\"{driver_str}\" shader=\"{}\" ram_mb={} total_ram_mb={}",
                 self.shader_check_text,
                 freedom_pc::current_ram_mb(),
                 freedom_pc::system_total_ram_mb(),
@@ -3313,6 +3318,9 @@ impl PcLauncherApp {
                     });
             }
         }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
         match renderer.render(&loading_frame(&batch)) {
             Ok(true) => {
                 self.frames += 1;
