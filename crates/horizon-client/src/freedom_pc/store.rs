@@ -4,7 +4,7 @@
 //! SHA-512 before it is installed into the active instance.
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::Sha512;
+use sha2::{Digest, Sha512};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -23,7 +23,7 @@ pub enum Source {
     Horizon,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Mod,
     ResourcePack,
@@ -293,14 +293,14 @@ fn download(
         }
     }
     if let Some(want) = &version.sha1 {
-        let got = <Sha1 as sha1::Digest>::finalize(<Sha1 as sha1::Digest>::digest(&out));
+        let got = Sha1::digest(&out);
         let got = got.iter().map(|b| format!("{b:02x}")).collect::<String>();
         if !got.eq_ignore_ascii_case(want) {
             return Err("SHA-1 check failed; download was not installed".to_owned());
         }
     }
     if let Some(want) = &version.sha512 {
-        let got = <Sha512 as sha2::Digest>::finalize(<Sha512 as sha2::Digest>::digest(&out));
+        let got = Sha512::digest(&out);
         let got = got.iter().map(|b| format!("{b:02x}")).collect::<String>();
         if !got.eq_ignore_ascii_case(want) {
             return Err("SHA-512 check failed; download was not installed".to_owned());
