@@ -1011,11 +1011,11 @@ mod tests {
             }
             // Validate composed material+vertex stage across all (perf_tier, visual_style) combos
             // for BOTH Vulkan SPIR-V and GLSL ES 3.10.
-            let mat = report
-                .stages
-                .iter()
-                .find(|s| s.kind == StageKind::Material)
-                .expect("material stage missing");
+            // Sky/post-only packs (golden_hour / golden_hour_0_2) have no material stage;
+            // their standalone stages were validated above.
+            let Some(mat) = report.stages.iter().find(|s| s.kind == StageKind::Material) else {
+                continue;
+            };
             let vertex = report.stages.iter().find(|s| s.kind == StageKind::Vertex);
             let tags = pack.manifest.sprite_tags(std::iter::empty());
             let materials = pack.manifest.sprite_materials(std::iter::empty());
