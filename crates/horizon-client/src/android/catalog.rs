@@ -268,6 +268,13 @@ impl Config {
         }
     }
     pub fn game_home(&self, home: &Path) -> PathBuf {
+        // Real multi-instance manager: a non-default active instance wins.
+        // The default Freedom SMP instance maps to the root and legacy
+        // profile folders stay untouched for profile >= 1.
+        let inst = horizon_client::instances::active_home(home);
+        if inst != home {
+            return inst;
+        }
         // Legacy modpack selections are ignored; their files remain untouched.
         self.profile_home(home)
     }

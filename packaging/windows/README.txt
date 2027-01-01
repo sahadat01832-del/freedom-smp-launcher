@@ -35,5 +35,5 @@ Controls & Floating Hub:
 
 Bundled Assets:
   - assets/engine-data.zip (pure game tables — zero Mojang copyrighted files)
-  - assets/shaderpacks/freedom_native.hshader
+  - assets/shaderpacks/golden_hour.hshader
   - assets/starter_skins/ (30 HD starter skins synced with Android players)

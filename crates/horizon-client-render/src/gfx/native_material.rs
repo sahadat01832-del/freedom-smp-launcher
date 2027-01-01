@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn freedom_native_builtin_and_bundled_validate_vulkan_and_gles30() {
+    fn golden_hour_builtin_and_bundled_validate_vulkan_and_gles30() {
         fn check_spirv_and_gles(
             label: &str,
             m: &naga::Module,
@@ -914,7 +914,7 @@ mod tests {
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/android/gradle-assets/shaderpacks");
-        let bundled = dir.join("freedom_native.hshader");
+        let bundled = dir.join("golden_hour.hshader");
         assert!(
             bundled.is_file(),
             "missing flagship shader at {}",
@@ -938,12 +938,12 @@ mod tests {
                 .unwrap_or_else(|p| panic!("{} check failed: {p:?}", path.display()));
         }
 
-        let builtin = horizon_shader_api::builtin_shader_pack("freedom_native")
-            .expect("freedom_native builtin pack missing");
-        let disk = Pack::read(&bundled).expect("Pack::read freedom_native.hshader failed");
+        let builtin = horizon_shader_api::builtin_shader_pack("golden_hour")
+            .expect("golden_hour builtin pack missing");
+        let disk = Pack::read(&bundled).expect("Pack::read golden_hour.hshader failed");
         for (label, pack) in [("builtin", builtin), ("bundled", disk)] {
             let report = check(&pack).unwrap_or_else(|p| panic!("{label} check failed: {p:?}"));
-            assert_eq!(report.manifest.id, "freedom_native");
+            assert_eq!(report.manifest.id, "golden_hour");
             // Validate every standalone stage for both Vulkan SPIR-V & GLSL ES 3.10.
             for stage in &report.stages {
                 if stage.kind == StageKind::Material {

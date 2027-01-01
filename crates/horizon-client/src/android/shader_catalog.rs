@@ -95,7 +95,7 @@ pub fn install(
         )
         .map_err(|e| e.to_string())?;
         if native {
-            return Err("This ZIP is a native Freedom shader pack. Use Import file to install it as .hshader".into());
+            return Err("This ZIP is a native Horizon shader pack. Use Import file to install it as .hshader".into());
         }
         let (algo, hash) = file.checksum().ok_or("The source supplies no checksum")?;
         if replacing {
@@ -155,8 +155,9 @@ pub fn install(
 }
 
 
-/// Flagship Freedom Native Shader + OFF (Vanilla) — custom user `.hshader` imports remain supported.
-const PREINSTALLED_SHADERS: [(&str, &str, &str, &str, &str, u64); 2] = [
+/// OFF (Vanilla) plus the official Horizon shader packs. OFF is the clean default
+/// on low-end GPUs; real Modrinth/Iris shader packs remain available from the store.
+const PREINSTALLED_SHADERS: [(&str, &str, &str, &str, &str, u64); 3] = [
     (
         "__off__",
         "OFF",
@@ -166,17 +167,25 @@ const PREINSTALLED_SHADERS: [(&str, &str, &str, &str, &str, u64); 2] = [
         500_000,
     ),
     (
-        "freedom_native",
-        "PRO",
-        "Freedom Native Shader (WGSL)",
-        "Mobile TBDR-tuned shader: 3 Tiers (Fast / Balanced / Ultra) & 3 Styles (Reimagined / Unbound / Spooky). Waving world, refraction water, 3D colored lights, glowing ores, 0.25x bloom, procedural clouds & ACES.",
+        "golden_hour",
+        "OFFICIAL",
+        "Golden Hour (Horizon)",
+        "Horizon official WGSL shader pack: warm sunrise and sunset light, soft glow and a gentle colour grade.",
         "MIT",
-        450_000,
+        120_000,
+    ),
+    (
+        "golden_hour_0_2",
+        "API 0.2",
+        "Golden Hour API 0.2 (Horizon)",
+        "Horizon official shader API 0.2 pack in linear light (experimental HDR pack).",
+        "MIT",
+        40_000,
     ),
 ];
 
-/// Returns all curated pre-installed Freedom SMP shaders (with tier badges & OFF option)
-/// plus the built-in native shader packs matching `query_text`.
+/// Returns OFF, the bundled official Horizon shader packs matching `query_text`,
+/// plus any other real built-in packs.
 pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
     let words: Vec<String> = query_text
         .split_whitespace()
@@ -185,7 +194,7 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
     let mut out: Vec<Project> = PREINSTALLED_SHADERS
         .into_iter()
         .filter(|(id, tier, title, summary, _, _)| {
-            let hay = format!("{id} {tier} {title} {summary} freedom shader").to_lowercase();
+            let hay = format!("{id} {tier} {title} {summary} horizon shader").to_lowercase();
             words.iter().all(|w| hay.contains(w))
         })
         .map(|(id, _tier, title, summary, license, downloads)| Project {
@@ -194,14 +203,14 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
             slug: id.to_owned(),
             title: title.to_owned(),
             summary: summary.to_owned(),
-            author: "Freedom SMP".into(),
+            author: if *id == "__off__" { "Freedom SMP".into() } else { "Horizon".into() },
             downloads,
             page: format!("https://github.com/sahadat01832-del/freedom-smp-config"),
             icon: None,
             license: license.into(),
             kind: Kind::Shader,
             game_versions: vec![browser::GAME.into()],
-            loaders: vec!["freedom".into(), "hshader".into()],
+            loaders: vec!["hshader".into()],
         })
         .collect();
 
@@ -209,7 +218,7 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
         if PREINSTALLED_SHADERS.iter().any(|(pid, _, _, _, _, _)| *pid == id) {
             continue;
         }
-        let hay = format!("{id} {title} {summary} freedom shader").to_lowercase();
+        let hay = format!("{id} {title} {summary} horizon shader").to_lowercase();
         if !words.iter().all(|w| hay.contains(w)) {
             continue;
         }
@@ -217,20 +226,16 @@ pub fn horizon_builtin_shader_projects(query_text: &str) -> Vec<Project> {
             source: SourceId::Horizon,
             id: id.to_owned(),
             slug: id.to_owned(),
-            title: if id.starts_with("freedom_") {
-                title.to_owned()
-            } else {
-                format!("[MED] {}", title.replace("Horizon", "Freedom"))
-            },
-            summary: summary.replace("Horizon", "Freedom"),
-            author: "Freedom SMP".into(),
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            author: "Horizon".into(),
             downloads,
             page: format!("https://github.com/sahadat01832-del/freedom-smp-config"),
             icon: None,
             license: "MIT".into(),
             kind: Kind::Shader,
             game_versions: vec![browser::GAME.into()],
-            loaders: vec!["freedom".into(), "hshader".into()],
+            loaders: vec!["hshader".into()],
         });
     }
     out
@@ -266,7 +271,7 @@ pub fn install_horizon_builtin_shader(
     }
     progress(&format!("Building {} (.hshader)...", project.title), 0.25);
     let pack = horizon_shader_api::builtin_shader_pack(&project.id)
-        .ok_or_else(|| format!("Unknown Freedom shader pack: {}", project.id))?;
+        .ok_or_else(|| format!("Unknown Horizon shader pack: {}", project.id))?;
     horizon_shader_api::check(&pack)
         .map_err(|errs| errs.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))?;
     let bytes = pack.package()?;
@@ -298,7 +303,7 @@ pub fn install_horizon_builtin_shader(
         checksum: format!("SHA-256:{sha}"),
         page: project.page.clone(),
         dependency: false,
-        verdict: Some("Verified Freedom Shader (.hshader)".into()),
+        verdict: Some("Verified Horizon Shader (.hshader)".into()),
         skipped: vec![],
         namespaces: vec![],
     });

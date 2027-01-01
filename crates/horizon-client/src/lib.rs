@@ -185,3 +185,4 @@ pub mod glb_avatars;
 #[cfg(not(target_os = "android"))]
 pub mod freedom_pc;
 pub mod governor;
+pub mod instances;

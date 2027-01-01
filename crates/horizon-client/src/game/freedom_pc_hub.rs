@@ -616,77 +616,54 @@ fn draw_shaders_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {
     let [cx, cy, cw, ch] = rect;
     let active_pack = st.cfg.shader_pack.clone();
     let is_off = active_pack.is_empty();
-    let is_native = active_pack == "freedom_native.hshader";
-    let bw3 = ((cw - 16.0) / 3.0).min(180.0);
+    let is_golden = active_pack == "golden_hour.hshader";
+    let bw2 = ((cw - 116.0) / 2.0).min(190.0);
     draw_btn(
-        ui,
-        st,
-        [cx, cy, bw3, 28.0],
-        "OFF (Vanilla)",
+        ui, st, [cx, cy, bw2, 28.0], "OFF (Vanilla)",
         if is_off { EMERALD } else { BG_CARD },
         if is_off { ON_ACCENT } else { TEXT },
         HitAct::SetShaderPack(String::new()),
     );
     draw_btn(
-        ui,
-        st,
-        [cx + bw3 + 8.0, cy, bw3, 28.0],
-        "Freedom Native",
-        if is_native { ACCENT } else { BG_CARD },
-        if is_native { ON_ACCENT } else { TEXT },
-        HitAct::SetShaderPack("freedom_native.hshader".to_owned()),
+        ui, st, [cx + bw2 + 8.0, cy, bw2, 28.0], "Golden Hour (Horizon)",
+        if is_golden { ACCENT } else { BG_CARD },
+        if is_golden { ON_ACCENT } else { TEXT },
+        HitAct::SetShaderPack("golden_hour.hshader".to_owned()),
     );
-    draw_btn(ui, st, [cx + (bw3 + 8.0) * 2.0, cy, 100.0, 28.0], "Refresh", BG_CARD, SKY, HitAct::RefreshShaders);
-    ui.text(Face::Mono, 9.0, cx + (bw3 + 8.0) * 2.0 + 110.0, cy + 9.0, TEXT_SEC, "Import packs in the PC launcher's Shaders page.");
+    draw_btn(ui, st, [cx + (bw2 + 8.0) * 2.0, cy, 92.0, 28.0], "Refresh", BG_CARD, SKY, HitAct::RefreshShaders);
+    ui.text(Face::Mono, 9.0, cx, cy + 38.0, TEXT_SEC, "OFF is the default for low-end GPUs/iGPUs. Real Horizon packs + Modrinth/Iris .zip packs are listed below.");
 
-    let body_y = cy + 38.0;
-    let body_h = (ch - 38.0).max(80.0);
-    let total = 260.0 + st.shader_packs.len() as f32 * 20.0;
-    let max_scroll = (total - body_h).max(0.0);
-    if st.scroll > max_scroll {
-        st.scroll = max_scroll;
+    ui.text(Face::Medium, 9.5, cx, cy + 66.0, TEXT_SEC, "Frame Pacing:");
+    for (i, (id, lbl)) in [("fifo", "Smooth (VSync)"), ("mailbox", "Low-Latency"), ("immediate", "Max FPS")].into_iter().enumerate() {
+        let sel = st.cfg.present_mode == id;
+        draw_btn(ui, st, [cx + 82.0 + i as f32 * 136.0, cy + 62.0, 128.0, 24.0], lbl, if sel { EMERALD } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT_SEC }, HitAct::SetPresentMode(id.to_owned()));
     }
-    let clip = [cx, body_y, cw, body_h];
-    st.hit_clip = Some(clip);
-    ui.clipped(clip, |ui| {
-        let y0 = body_y - st.scroll;
-        ui.text(Face::SemiBold, 10.5, cx, y0, TEXT, "Freedom Native Tier & Style");
-        for (i, (tier, lbl)) in [("Fast (Shadowless)", 0u8), ("Balanced", 1), ("Ultra", 2)].into_iter().enumerate() {
-            let sel = st.cfg.shader_tier == lbl;
-            draw_btn(ui, st, [cx + i as f32 * 150.0, y0 + 20.0, 140.0, 26.0], tier, if sel { ACCENT } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetShaderTier(lbl));
-        }
-        for (i, style) in SHADER_STYLES.iter().enumerate() {
-            let sel = st.cfg.shader_style == i as u8;
-            draw_btn(ui, st, [cx + i as f32 * 150.0, y0 + 52.0, 140.0, 26.0], style, if sel { SKY } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetShaderStyle(i as u8));
-        }
-        let wav = st.cfg.waving_world;
-        let blm = st.cfg.bloom;
-        draw_btn(ui, st, [cx, y0 + 86.0, 170.0, 26.0], &format!("Waving World: {}", if wav { "ON" } else { "OFF" }), if wav { EMERALD } else { BG_CARD }, if wav { ON_ACCENT } else { TEXT }, HitAct::ToggleWaving);
-        draw_btn(ui, st, [cx + 180.0, y0 + 86.0, 170.0, 26.0], &format!("Bloom: {}", if blm { "ON" } else { "OFF" }), if blm { EMERALD } else { BG_CARD }, if blm { ON_ACCENT } else { TEXT }, HitAct::ToggleBloom);
-
-        ui.text(Face::Medium, 9.5, cx, y0 + 128.0, TEXT_SEC, "Frame Pacing:");
-        for (i, (id, lbl)) in [("fifo", "Smooth (VSync)"), ("mailbox", "Low-Latency"), ("immediate", "Max FPS")].into_iter().enumerate() {
-            let sel = st.cfg.present_mode == id;
-            draw_btn(ui, st, [cx + 96.0 + i as f32 * 136.0, y0 + 124.0, 128.0, 24.0], lbl, if sel { EMERALD } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT_SEC }, HitAct::SetPresentMode(id.to_owned()));
-        }
-
-        ui.text(Face::SemiBold, 10.5, cx, y0 + 164.0, TEXT, &format!("Installed Packs ({})", st.shader_packs.len()));
+    let _ = ch;
+    st.hit_clip = Some([cx, cy + 98.0, cw, (ch - 98.0).max(30.0)]);
+    ui.clipped([cx, cy + 98.0, cw, (ch - 98.0).max(30.0)], |ui| {
+        ui.text(Face::SemiBold, 10.5, cx, cy + 98.0, TEXT, &format!("Installed Packs ({})", st.shader_packs.len()));
         let packs = st.shader_packs.clone();
+        let mut py = cy + 120.0;
         if packs.is_empty() {
-            ui.text(Face::Regular, 10.0, cx, y0 + 186.0, TEXT_SEC, "No packs found. Drop .hshader or Java .zip packs in shaderpacks/ and click Refresh.");
-        } else {
-            let mut py = y0 + 184.0;
-            for entry in &packs {
+            ui.text(Face::Regular, 10.0, cx, py, TEXT_SEC, "Import .hshader or Java .zip packs in the PC launcher's Shaders page.");
+            return;
+        }
+        let card_w = (cw - 10.0) * 0.5;
+        for row in packs.chunks(2) {
+            if py + 32.0 > cy + ch {
+                break;
+            }
+            for (c, entry) in row.iter().enumerate() {
+                let px = cx + c as f32 * (card_w + 10.0);
                 let sel = active_pack == entry.file;
                 let tag = if entry.kind == ShaderKind::Classic { "[JAVA]" } else { "[WGSL]" };
-                let lbl = format!("{tag} {}", entry.title);
-                draw_btn(ui, st, [cx, py, cw, 28.0], &lbl, if sel { ACCENT } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetShaderPack(entry.file.clone()));
-                py += 32.0;
+                let lbl = ui.fit_text(Face::Medium, 10.0, &format!("{tag} {}", entry.title), card_w - 16.0);
+                draw_btn(ui, st, [px, py, card_w, 28.0], &lbl, if sel { ACCENT } else { BG_CARD }, if sel { ON_ACCENT } else { TEXT }, HitAct::SetShaderPack(entry.file.clone()));
             }
+            py += 34.0;
         }
     });
     st.hit_clip = None;
-    draw_scrollbar(ui, [cx + cw - 2.0, body_y, 4.0, body_h], st.scroll, max_scroll);
 }
 
 fn draw_skins_tab(ui: &mut Ui, st: &mut FreedomPcState, rect: [f32; 4]) {

@@ -1467,7 +1467,18 @@ fn backend_order(api: GraphicsApi, os: &str, wgpu_backend: bool) -> Vec<wgpu::Ba
     }
     let windows = os == "windows";
     match api {
-        GraphicsApi::Auto if windows => vec![Backends::VULKAN, Backends::DX12, Backends::GL],
+        GraphicsApi::Auto if windows => {
+            let prefer = std::fs::read_to_string("gpu_profile.json")
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("prefer_backend").and_then(|b| b.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            match prefer.as_str() {
+                "dx12" => vec![Backends::DX12, Backends::GL, Backends::VULKAN],
+                "opengl" | "gl" => vec![Backends::GL, Backends::DX12, Backends::VULKAN],
+                _ => vec![Backends::VULKAN, Backends::DX12, Backends::GL],
+            }
+        }
         GraphicsApi::Auto => vec![Backends::VULKAN, Backends::GL],
         GraphicsApi::Dx12 if windows => vec![Backends::DX12],
         GraphicsApi::Vulkan | GraphicsApi::Dx12 => vec![Backends::VULKAN],

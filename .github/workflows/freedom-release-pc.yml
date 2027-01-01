@@ -9,7 +9,7 @@ on:
       version:
         description: 'PC release version (without pc-v prefix)'
         required: false
-        default: '3.0.19'
+        default: '3.0.21'
       publish_release:
         description: 'Create/update GitHub Release on this repository'
         type: boolean
@@ -62,7 +62,7 @@ jobs:
           rustup default "$channel"
           rustc --version && cargo --version
 
-      - name: Validate freedom_native.hshader across Vulkan, DX12, and OpenGL targets
+      - name: Validate golden_hour.hshader across Vulkan, DX12, and OpenGL targets
         env:
           CARGO_PROFILE_DEV_DEBUG: '0'
           CARGO_PROFILE_TEST_DEBUG: '0'
@@ -139,13 +139,13 @@ jobs:
       - name: Package Linux portable archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.19' }}"
+          ver="${{ inputs.version || '3.0.21' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-x64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/x86_64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
           chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
           cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
-          cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
+          cp -f .local/android/gradle-assets/shaderpacks/golden_hour.hshader "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
           cp -f packaging/linux/freedom-smp-launcher.desktop "dist/$pkg/"
@@ -215,14 +215,14 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.19" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.21" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-x64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
           New-Item -ItemType Directory -Force -Path "$dst\assets\shaderpacks", "$dst\assets\starter_skins" | Out-Null
           Copy-Item "target\x86_64-pc-windows-msvc\release\horizon-client.exe" "$dst\Freedom-SMP-Launcher.exe"
           Copy-Item ".local\android\gradle-assets\engine-data.zip" "$dst\assets\engine-data.zip"
-          Copy-Item ".local\android\gradle-assets\shaderpacks\freedom_native.hshader" "$dst\assets\shaderpacks\"
+          Copy-Item ".local\android\gradle-assets\shaderpacks\golden_hour.hshader" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\shaderpacks\catalog.json" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\starter_skins\*.png" "$dst\assets\starter_skins\"
           Copy-Item "packaging\windows\README.txt" "$dst\"
@@ -297,13 +297,13 @@ jobs:
       - name: Package Linux ARM64 archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.19' }}"
+          ver="${{ inputs.version || '3.0.21' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-arm64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/aarch64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
           chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
           cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
-          cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
+          cp -f .local/android/gradle-assets/shaderpacks/golden_hour.hshader "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
           cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
           cp -f packaging/linux/freedom-smp-launcher.desktop "dist/$pkg/"
@@ -374,7 +374,7 @@ jobs:
       - name: Package macOS archives & checksums
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.19' }}"
+          ver="${{ inputs.version || '3.0.21' }}"
           for spec in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x64"; do
             target="${spec%%:*}"
             tag="${spec##*:}"
@@ -383,7 +383,7 @@ jobs:
             cp -f "target/${target}/release/horizon-client" "dist/$pkg/Freedom-SMP-Launcher"
             chmod 755 "dist/$pkg/Freedom-SMP-Launcher"
             cp -f .local/android/gradle-assets/engine-data.zip "dist/$pkg/assets/engine-data.zip"
-            cp -f .local/android/gradle-assets/shaderpacks/freedom_native.hshader "dist/$pkg/assets/shaderpacks/"
+            cp -f .local/android/gradle-assets/shaderpacks/golden_hour.hshader "dist/$pkg/assets/shaderpacks/"
             cp -f .local/android/gradle-assets/shaderpacks/catalog.json "dist/$pkg/assets/shaderpacks/"
             cp -f .local/android/gradle-assets/starter_skins/*.png "dist/$pkg/assets/starter_skins/"
             cp -f packaging/icons/hicolor/512x512/apps/horizon.png "dist/$pkg/freedom-smp.png"
@@ -454,14 +454,14 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.19" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.21" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-arm64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
           New-Item -ItemType Directory -Force -Path "$dst\assets\shaderpacks", "$dst\assets\starter_skins" | Out-Null
           Copy-Item "target\aarch64-pc-windows-msvc\release\horizon-client.exe" "$dst\Freedom-SMP-Launcher.exe"
           Copy-Item ".local\android\gradle-assets\engine-data.zip" "$dst\assets\engine-data.zip"
-          Copy-Item ".local\android\gradle-assets\shaderpacks\freedom_native.hshader" "$dst\assets\shaderpacks\"
+          Copy-Item ".local\android\gradle-assets\shaderpacks\golden_hour.hshader" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\shaderpacks\catalog.json" "$dst\assets\shaderpacks\"
           Copy-Item ".local\android\gradle-assets\starter_skins\*.png" "$dst\assets\starter_skins\"
           Copy-Item "packaging\windows\README.txt" "$dst\"
@@ -519,7 +519,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.19' }}"
+          ver="${{ inputs.version || '3.0.21' }}"
           tag="pc-v${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist-out/* --clobber -R "$GITHUB_REPOSITORY"

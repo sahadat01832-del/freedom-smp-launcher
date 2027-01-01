@@ -444,7 +444,7 @@ mod tests {
             ..PerfContext::default()
         };
         let mut sh = base.clone();
-        sh.shader = "freedom_native.hshader".to_owned();
+        sh.shader = "golden_hour.hshader".to_owned();
         let (b, _) = classify_bottleneck(22.0, 6.0, 28.0, &sh, &[]);
         assert_eq!(b, "GPU_SHADER_BOUND");
 

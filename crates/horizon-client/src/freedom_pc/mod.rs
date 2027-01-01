@@ -11,13 +11,14 @@ pub mod session;
 pub mod skins;
 pub mod voice;
 pub mod world_map;
+pub mod store;
 
 use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.19";
-pub const LAUNCHER_VERSION_CODE: u32 = 72;
+pub const LAUNCHER_VERSION: &str = "3.0.21";
+pub const LAUNCHER_VERSION_CODE: u32 = 74;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -45,6 +46,43 @@ pub const FREEDOM_BRIDGE_URL: &str =
 pub const RELEASES_PAGE_URL: &str =
     "https://sahadat01832-del.github.io/freedom-smp-config/";
 pub const CONFIG_FILE_NAME: &str = "freedom-pc.json";
+pub const GPU_PROFILE_FILE: &str = "gpu_profile.json";
+
+/// Read the cached adaptive GPU profile (`gpu_profile.json` in the game folder).
+pub fn read_gpu_profile(home: &Path) -> serde_json::Value {
+    std::fs::read_to_string(home.join(GPU_PROFILE_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// Merge fields into the cached adaptive GPU profile.
+pub fn update_gpu_profile(home: &Path, patch: serde_json::Value) {
+    let mut cur = read_gpu_profile(home);
+    if let (Some(dst), Some(src)) = (cur.as_object_mut(), patch.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+        let _ = std::fs::write(
+            home.join(GPU_PROFILE_FILE),
+            serde_json::to_string_pretty(&cur).unwrap_or_default(),
+        );
+    }
+}
+
+/// Classify integrated GPUs so the launcher never auto-picks Ultra from RAM alone.
+pub fn gpu_name_is_integrated(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    if n.trim().is_empty() {
+        return false;
+    }
+    [
+        "intel", "uhd graphics", "iris", "hd graphics", "radeon(tm) graphics",
+        "radeon graphics", "vega", "mali", "adreno", "powervr", "llvmpipe",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
 
 pub const OFFICIAL_MODS: [(&str, &str, &str); 6] = [
     ("fps-overlay", "FPS Overlay", "Live FPS, min, and 1% low counter"),
@@ -86,7 +124,7 @@ pub struct PcConfig {
     pub server_port: u16,
     pub skin_id: String,
     pub skin_model: String, // "classic" | "slim"
-    pub shader_pack: String, // "freedom_native.hshader" | "" (OFF) | custom
+    pub shader_pack: String, // "" (OFF default) | real .hshader | Java .zip
     pub shader_tier: u8,     // 0=Fast, 1=Balanced (desktop default), 2=Ultra
     pub shader_style: u8,    // 0=Reimagined, 1=Unbound, 2=Spooky
     pub waving_world: bool,
@@ -162,8 +200,8 @@ impl Default for PcConfig {
             simulation_distance: if low_ram { 6 } else { 8 },
             pipeline_cache: true,
             cave_culling: true,
-            entity_culling: false,
-            shadow_cache: false,
+            entity_culling: true,
+            shadow_cache: true,
             visual_polish: false,
             nameplate_hud: true,
             show_floating_hub_btn: true,
@@ -203,6 +241,23 @@ impl PcConfig {
             .ok()
             .and_then(|t| serde_json::from_str::<PcConfig>(&t).ok())
             .unwrap_or_default();
+        // Adaptive GPU profile: a backend demoted by the freeze watchdog or a
+        // probed backend choice takes effect while the user keeps Auto.
+        let profile = read_gpu_profile(home);
+        if cfg.graphics_api == "auto"
+            && let Some(be) = profile["prefer_backend"].as_str()
+            && !be.trim().is_empty()
+        {
+            cfg.graphics_api = be.to_owned();
+        }
+        if cfg.present_mode == "auto"
+            && profile["present_mode"].as_str() == Some("fifo")
+        {
+            cfg.present_mode = "fifo".to_owned();
+            if cfg.max_fps == 0 {
+                cfg.max_fps = 120;
+            }
+        }
         // One-time migration to v3.0.3 safe PC defaults: Auto present mode
         // (avoids OpenGL Fifo 30/15 FPS cliffs), 100% native scale on all PCs (avoids offscreen
         // world_post FBO overhead on low-RAM iGPUs), and upstream culling/shadow_cache defaults.
@@ -215,7 +270,10 @@ impl PcConfig {
             }
             if cfg.perf_profile_version < 3 {
                 cfg.show_floating_hub_btn = true;
-                if cfg.shader_pack == "freedom_native.hshader"
+                if cfg.shader_pack == "freedom_native.hshader" {
+                    cfg.shader_pack = String::new(); // Legacy fake shader removed; OFF by default
+                }
+                if cfg.shader_pack.is_empty()
                     && cfg.shader_tier == 1
                     && cfg.waving_world
                     && cfg.bloom
@@ -336,28 +394,9 @@ impl PcConfig {
             .collect();
     }
 
-    /// Writes `freedom_native.hshader.txt` beside the shader pack so tier, style, shadows,
-    /// and planar water mirror stay strictly synchronized.
-    pub fn write_native_shader_options(&self, shaderpacks_dir: &Path) {
-        let pack_path = shaderpacks_dir.join("freedom_native.hshader");
-        if !pack_path.exists() {
-            return;
-        }
-        let (shadow_mode, shadow_res, shadow_dist, water_mirror) = match self.shader_tier {
-            0 => (0, 0, 0, 0), // Fast: shadowless
-            1 => (1, 0, 0, 0), // Balanced: 512px shadows, 56m
-            _ => (1, 1, 1, 1), // Ultra: 1024px shadows, 96m + planar water mirror
-        };
-        let bloom_val = if self.shader_tier == 0 { 0 } else { u8::from(self.bloom) };
-        let text = format!(
-            "perf_tier={}\nvisual_style={}\nwaving_world={}\nbloom={bloom_val}\nfog_density={:.1}\nshadow_mode={shadow_mode}\nshadow_res={shadow_res}\nshadow_dist={shadow_dist}\nwater_mirror={water_mirror}\n",
-            self.shader_tier,
-            self.shader_style,
-            u8::from(self.waving_world),
-            self.fog_density,
-        );
-        let _ = std::fs::write(crate::shader_pack_list::values_path(&pack_path), text);
-    }
+    /// Legacy hook kept for callers: real Horizon packs save their own option values
+    /// through `shader_pack_list`; there is no fake `freedom_native` values file any more.
+    pub fn write_native_shader_options(&self, _shaderpacks_dir: &Path) {}
 
     /// Seeds runtime freedom_bridge atomics before renderer and game initialization.
     pub fn seed_freedom_bridge(&self) {
@@ -402,14 +441,14 @@ pub fn find_bundled_file(rel: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Ensure `freedom_native.hshader`, `catalog.json`, and `engine-data.zip` exist in `<game_home>`
+/// Ensure the bundled Horizon `.hshader` packs, `catalog.json`, and `engine-data.zip` exist in `<game_home>`
 /// and apply desktop defaults on first install without touching any existing Android config.
 pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
     let sp_dir = home.join("shaderpacks");
     let _ = std::fs::create_dir_all(&sp_dir);
-    let target = sp_dir.join("freedom_native.hshader");
+    let target = sp_dir.join("golden_hour.hshader");
     let mut installed = target.is_file();
-    if let Some(bundled) = find_bundled_file("shaderpacks/freedom_native.hshader")
+    if let Some(bundled) = find_bundled_file("shaderpacks/golden_hour.hshader")
         && let Some(dir) = bundled.parent()
         && let Ok(entries) = std::fs::read_dir(dir)
     {
@@ -441,12 +480,7 @@ pub fn install_bundled_assets(home: &Path, cfg: &PcConfig) -> bool {
             let _ = std::fs::copy(&ed_src, &ed_dst);
         }
     }
-    if installed {
-        let opts_path = crate::shader_pack_list::values_path(&target);
-        if !opts_path.is_file() {
-            cfg.write_native_shader_options(&sp_dir);
-        }
-    }
+    let _ = cfg;
     installed
 }
 

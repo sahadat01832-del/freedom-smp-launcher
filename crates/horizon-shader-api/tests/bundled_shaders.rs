@@ -20,16 +20,16 @@ fn all_bundled_hshaders_validate_with_naga_and_zero_missing_wgsl() {
 
     assert!(
         !hshaders.is_empty(),
-        "Expected at least 1 bundled .hshader pack (freedom_native.hshader), found 0"
+        "Expected official Horizon bundled .hshader packs, found 0"
     );
 
-    let mut found_flagship = false;
+    let mut found_golden = false;
     let mut passed = 0usize;
     let mut failures = Vec::new();
     for path in &hshaders {
         let fname = path.file_name().unwrap().to_string_lossy().to_string();
-        if fname == "freedom_native.hshader" {
-            found_flagship = true;
+        if fname == "golden_hour.hshader" {
+            found_golden = true;
         }
         match horizon_shader_api::Pack::read(path) {
             Err(err) => failures.push(format!("{fname}: Pack::read failed: {err}")),
@@ -58,8 +58,8 @@ fn all_bundled_hshaders_validate_with_naga_and_zero_missing_wgsl() {
     }
 
     assert!(
-        found_flagship,
-        "Expected freedom_native.hshader in {}",
+        found_golden,
+        "Expected golden_hour.hshader in {}",
         shader_dir.display()
     );
     assert!(

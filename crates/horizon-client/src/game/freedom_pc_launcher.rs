@@ -57,6 +57,8 @@ enum NavPage {
     Home,
     Shaders,
     Mods,
+    Store,
+    Instances,
     Skins,
     Graphics,
     Voice,
@@ -64,10 +66,12 @@ enum NavPage {
 }
 
 impl NavPage {
-    const ALL: [NavPage; 7] = [
+    const ALL: [NavPage; 9] = [
         NavPage::Home,
         NavPage::Shaders,
         NavPage::Mods,
+        NavPage::Store,
+        NavPage::Instances,
         NavPage::Skins,
         NavPage::Graphics,
         NavPage::Voice,
@@ -78,6 +82,8 @@ impl NavPage {
             NavPage::Home => "Dashboard",
             NavPage::Shaders => "Shaders",
             NavPage::Mods => "Mods & Content",
+            NavPage::Store => "Browse & Install",
+            NavPage::Instances => "Instances",
             NavPage::Skins => "Skins",
             NavPage::Graphics => "Graphics",
             NavPage::Voice => "Voice Chat",
@@ -88,7 +94,9 @@ impl NavPage {
         match self {
             NavPage::Home => "One-click play, live server status, profile and release notes",
             NavPage::Shaders => "Freedom Native WGSL shader plus Java zip and Iris packs",
-            NavPage::Mods => "Built-in performance mods and local resource pack manager",
+            NavPage::Mods => "Installed mods, resource packs and per-item controls",
+            NavPage::Store => "One-tap Modrinth and Horizon installs with checksum verification",
+            NavPage::Instances => "Isolated worlds, mods, packs and shaders per instance",
             NavPage::Skins => "30+ starter skins with custom PNG import, synced to Android",
             NavPage::Graphics => "Backend, render scale, VSync, FPS cap, pipeline cache and RAM tuning",
             NavPage::Voice => "Desktop 3D and team voice with per-server isolation",
@@ -100,6 +108,8 @@ impl NavPage {
             NavPage::Home => Icon::Play,
             NavPage::Shaders => Icon::Shaders,
             NavPage::Mods => Icon::Mods,
+            NavPage::Store => Icon::Installed,
+            NavPage::Instances => Icon::Folder,
             NavPage::Skins => Icon::Skins,
             NavPage::Graphics => Icon::Monitor,
             NavPage::Voice => Icon::Settings,
@@ -114,6 +124,8 @@ enum EditField {
     Username,
     ResourcesPath,
     FeedbackComment,
+    StoreQuery,
+    InstanceName,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +156,20 @@ enum ClickAct {
     DeletePack(String),
     OpenModsDir,
     OpenPacksDir,
+    TogglePack(String),
+    MovePack(String, i8),
+    StoreKind(freedom_pc::store::Kind),
+    StoreSearch,
+    StoreHorizon,
+    StoreInstall(freedom_pc::store::Project),
+    StoreUninstall(String),
+    StoreCheckUpdates,
+    InstanceCreate,
+    InstanceClone,
+    InstanceRename,
+    InstanceDelete(String),
+    InstanceSwitch(String),
+    InstanceOpenFolder,
     SetSkinGroup(usize),
     SelectSkin(String),
     ToggleSkinModel,
@@ -269,16 +295,23 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         .spawn(move || {
             let _ = mic_tx.send(voice::list_input_devices());
         });
-    let sp = home.join("shaderpacks/freedom_native.hshader");
+    let sp = home.join("shaderpacks/golden_hour.hshader");
     let _ = std::thread::Builder::new()
         .name("freedom-pc-shader-check".into())
         .spawn(move || {
             let _ = shader_tx.send(check_bundled_shader(&sp, shader_installed));
         });
 
+    let instances = horizon_client::instances::ensure(&home);
+    let root_home = home.clone();
     let mut app = PcLauncherApp {
         home,
+        root_home,
         cfg,
+        store: freedom_pc::store::StoreView::new(),
+        store_query: String::new(),
+        instances,
+        instance_input: String::new(),
         page: NavPage::Home,
         window: None,
         renderer: None,
@@ -506,7 +539,12 @@ fn spawn_remote_cfg_fetch(tx: mpsc::Sender<Option<RemotePcConfig>>) {
 
 struct PcLauncherApp {
     home: PathBuf,
+    root_home: PathBuf,
     cfg: PcConfig,
+    store: freedom_pc::store::StoreView,
+    store_query: String,
+    instances: Vec<horizon_client::instances::Instance>,
+    instance_input: String,
     page: NavPage,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -612,14 +650,26 @@ impl PcLauncherApp {
     }
 
     /// Applies a complete graphics profile tuned for 2 GB, 8 GB or 12 GB+ PCs.
+    fn active_gpu_is_integrated(&self) -> bool {
+        let name = self.renderer.as_ref().map(|r| r.info.name.clone()).unwrap_or_else(|| {
+            freedom_pc::read_gpu_profile(&self.home)
+                .get("gpu")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned()
+        });
+        freedom_pc::gpu_name_is_integrated(&name)
+    }
+
     fn apply_preset_profile(&mut self, requested: &str) {
         let ram_gb = Self::hardware_ram_gb();
+        let integrated = self.active_gpu_is_integrated();
         let mode = if requested == "auto" {
             if ram_gb > 0 && ram_gb <= 3 {
                 "potato"
-            } else if ram_gb > 0 && ram_gb <= 6 {
+            } else if (ram_gb > 0 && ram_gb <= 6) || (integrated && ram_gb > 0 && ram_gb <= 8) {
                 "lite"
-            } else if ram_gb >= 11 {
+            } else if ram_gb >= 11 && !integrated {
                 "ultra"
             } else {
                 "balanced"
@@ -633,8 +683,8 @@ impl PcLauncherApp {
         self.cfg.cave_culling = true;
         match mode {
             "potato" => {
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.shader_tier = 0; // Fast: shadowless real WGSL shader
+                self.cfg.shader_pack = String::new(); // OFF (Vanilla) on weak devices
+                self.cfg.shader_tier = 0;
                 self.cfg.shader_style = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
@@ -650,9 +700,8 @@ impl PcLauncherApp {
                 self.cfg.show_perf_profiler = false;
             }
             "lite" => {
-                // 4-6 GB PCs (incl. 4 GB Intel HD 4000 iGPU): Fast real shader without
-                // shadows, full 100% native scale, shorter RD and entity culling.
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                // 4-6 GB PCs and iGPUs: OFF (Vanilla), full 100% native scale.
+                self.cfg.shader_pack = String::new();
                 self.cfg.shader_tier = 0;
                 self.cfg.shader_style = 0;
                 self.cfg.waving_world = false;
@@ -669,14 +718,18 @@ impl PcLauncherApp {
                 self.cfg.show_perf_profiler = false;
             }
             "ultra" => {
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_pack = if self.home.join("shaderpacks/golden_hour.hshader").is_file() {
+                    "golden_hour.hshader".to_owned()
+                } else {
+                    String::new()
+                };
                 self.cfg.shader_tier = 2;
                 self.cfg.shader_style = 1;
                 self.cfg.waving_world = true;
                 self.cfg.bloom = true;
                 self.cfg.visual_polish = true;
                 self.cfg.render_scale = 100;
-                self.cfg.max_fps = 0;
+                self.cfg.max_fps = 120;
                 self.cfg.render_distance = 12;
                 self.cfg.simulation_distance = 10;
                 self.cfg.entity_culling = true;
@@ -685,14 +738,14 @@ impl PcLauncherApp {
                 self.cfg.models_quality = 3;
             }
             _ => {
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.shader_tier = 1; // Balanced: 512px shadows
+                self.cfg.shader_pack = String::new(); // OFF default for balanced / iGPU
+                self.cfg.shader_tier = 1;
                 self.cfg.shader_style = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.visual_polish = false;
                 self.cfg.render_scale = 100;
-                self.cfg.max_fps = 0;
+                self.cfg.max_fps = 120;
                 self.cfg.render_distance = 8;
                 self.cfg.simulation_distance = 8;
                 self.cfg.entity_culling = false;
@@ -737,10 +790,11 @@ impl PcLauncherApp {
         if name.is_empty() {
             return ("OFF", TEXT_MUTED, "Vanilla Rendering".to_owned());
         }
-        if name == "freedom_native.hshader" {
-            let tier = SHADER_TIERS[usize::from(self.cfg.shader_tier.min(2))];
-            let style = SHADER_STYLES[usize::from(self.cfg.shader_style.min(2))];
-            return ("NATIVE", ACCENT, format!("Freedom Native • {tier} ({style})"));
+        if name == "golden_hour.hshader" {
+            return ("HORIZON", ACCENT, "Golden Hour (official Horizon pack)".to_owned());
+        }
+        if name == "golden_hour_0_2.hshader" {
+            return ("HORIZON", ACCENT, "Golden Hour API 0.2 (experimental HDR)".to_owned());
         }
         if name.to_ascii_lowercase().ends_with(".hshader") {
             return ("NATIVE", ACCENT, name.to_owned());
@@ -833,6 +887,9 @@ impl PcLauncherApp {
     }
 
     fn poll_bg(&mut self) -> Option<bool> {
+        if self.store.poll() {
+            self.dirty = true;
+        }
         let mut auto_launch = None;
         if let Some(rx) = self.install_rx.take() {
             let mut keep = true;
@@ -1295,6 +1352,8 @@ impl PcLauncherApp {
                 NavPage::Home => self.draw_home(ui, content_x, content_y, content_w),
                 NavPage::Shaders => self.draw_shaders(ui, content_x, content_y, content_w),
                 NavPage::Mods => self.draw_mods(ui, content_x, content_y, content_w),
+                NavPage::Store => self.draw_store(ui, content_x, content_y, content_w),
+                NavPage::Instances => self.draw_instances(ui, content_x, content_y, content_w),
                 NavPage::Skins => self.draw_skins(ui, content_x, content_y, content_w),
                 NavPage::Graphics => self.draw_graphics(ui, content_x, content_y, content_w),
                 NavPage::Voice => self.draw_voice(ui, content_x, content_y, content_w),
@@ -1490,10 +1549,9 @@ impl PcLauncherApp {
         // 1-Click Smoothness / Performance Mode switcher pill (top-right inside Hero)
         if w >= 660.0 {
             let is_max_fps = self.cfg.shader_pack.is_empty() && self.cfg.present_mode == "immediate";
-            let is_smooth = self.cfg.shader_pack == "freedom_native.hshader"
-                && self.cfg.shader_tier == 0
+            let is_smooth = self.cfg.shader_pack.is_empty()
                 && self.cfg.present_mode == "fifo";
-            let is_ultra = self.cfg.shader_pack == "freedom_native.hshader" && self.cfg.shader_tier >= 1;
+            let is_ultra = self.cfg.shader_pack == "golden_hour.hshader";
             let pw = 258.0;
             let px = x + w - pw - 20.0;
             let py = y + 18.0;
@@ -1502,7 +1560,7 @@ impl PcLauncherApp {
             let modes = [
                 ("SMOOTH", is_smooth, ClickAct::ApplyIgpuPreset),
                 ("MAX FPS", is_max_fps, ClickAct::ApplyMaxFpsPreset),
-                ("SHADOWS", is_ultra, ClickAct::SetShaderTier(1)),
+                ("SHADERS", is_ultra, ClickAct::SetShaderPack("golden_hour.hshader".to_owned())),
             ];
             for (idx, (lbl, active, act)) in modes.into_iter().enumerate() {
                 let mx = px + 3.0 + idx as f32 * 84.0;
@@ -1804,23 +1862,23 @@ impl PcLauncherApp {
     }
 
     fn draw_shaders(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
-        let active_native = self.cfg.shader_pack == "freedom_native.hshader";
-        ui.rounded(x, y, w, 158.0, 12.0, if active_native { BG_CARD_SEL } else { BG_CARD });
-        ui.border(x, y, w, 158.0, 12.0, if active_native { ACCENT_BORDER } else { BORDER_SUBTLE });
-        ui.text(Face::SemiBold, 16.0, x + 18.0, y + 14.0, TEXT, "Freedom Native Shader");
-        self.badge(ui, x + 210.0, y + 16.0, "WGSL NATIVE", ACCENT, ACCENT_SOFT);
+        let active_pack = self.cfg.shader_pack.clone();
+        let golden_active = active_pack == "golden_hour.hshader";
+        ui.rounded(x, y, w, 112.0, 12.0, if golden_active { BG_CARD_SEL } else { BG_CARD });
+        ui.border(x, y, w, 112.0, 12.0, if golden_active { ACCENT_BORDER } else { BORDER_SUBTLE });
+        ui.text(Face::SemiBold, 16.0, x + 18.0, y + 14.0, TEXT, "Horizon Shader Packs");
+        self.badge(ui, x + 226.0, y + 16.0, "REAL WGSL", ACCENT, ACCENT_SOFT);
         ui.text(Face::Mono, 10.0, x + 18.0, y + 39.0, EMERALD, &self.shader_check_text);
-
         self.btn(
             ui,
             x + w - 278.0,
             y + 16.0,
             128.0,
             32.0,
-            if active_native { "Active" } else { "Enable Native" },
-            active_native,
+            if golden_active { "Active" } else { "Golden Hour" },
+            golden_active,
             None,
-            ClickAct::SetShaderPack("freedom_native.hshader".to_owned()),
+            ClickAct::SetShaderPack("golden_hour.hshader".to_owned()),
         );
         self.btn(
             ui,
@@ -1829,73 +1887,44 @@ impl PcLauncherApp {
             120.0,
             32.0,
             "OFF (Vanilla)",
-            self.cfg.shader_pack.is_empty(),
+            active_pack.is_empty(),
             None,
             ClickAct::SetShaderPack(String::new()),
         );
-
-        ui.text(Face::Medium, 11.0, x + 18.0, y + 66.0, TEXT_SEC, "Performance Tier");
-        let mut tx = x + 18.0;
-        let tw = ((w - 56.0) / 3.0).min(196.0);
-        for i in 0..3u8 {
-            let extra = match i {
-                0 => "Fast • No Shadows",
-                1 => "Balanced • 512px",
-                _ => "Ultra • 1024px + Mirror",
-            };
-            self.chip(ui, tx, y + 86.0, tw, 32.0, extra, self.cfg.shader_tier == i, ClickAct::SetShaderTier(i));
-            tx += tw + 10.0;
-        }
-
-        ui.text(Face::Medium, 11.0, x + 18.0, y + 128.0, TEXT_MUTED, "Style:");
-        let mut sx = x + 64.0;
-        for (i, label) in SHADER_STYLES.iter().enumerate() {
-            self.chip(ui, sx, y + 124.0, 112.0, 24.0, label, self.cfg.shader_style == i as u8, ClickAct::SetShaderStyle(i as u8));
-            sx += 120.0;
-        }
-
-        let mut ry = y + 170.0;
-        self.toggle_row(ui, x, ry, w, "Waving World", "Gentle wind animation on leaves, crops, plants and water", self.cfg.waving_world, ClickAct::ToggleWaving);
-        ry += 54.0;
-        self.toggle_row(ui, x, ry, w, "Quarter-Res Bloom", "Soft 0.25x glow on sun, torches, lava and glowing ores", self.cfg.bloom, ClickAct::ToggleBloom);
-        ry += 54.0;
-
-        ui.rounded(x, ry, w, 46.0, 10.0, BG_CARD);
-        ui.border(x, ry, w, 46.0, 10.0, BORDER_SUBTLE);
-        ui.text(Face::Medium, 12.5, x + 15.0, ry + 13.0, TEXT, &format!("Atmospheric Fog Density: {:.1}", self.cfg.fog_density));
-        self.btn(ui, x + w - 120.0, ry + 8.0, 48.0, 30.0, "-", false, None, ClickAct::StepFog(-1));
-        self.btn(ui, x + w - 62.0, ry + 8.0, 48.0, 30.0, "+", false, None, ClickAct::StepFog(1));
-        ry += 62.0;
-
+        ui.text(
+            Face::Regular,
+            10.5,
+            x + 18.0,
+            y + 70.0,
+            TEXT_MUTED,
+            "Off (Vanilla) is the clean default for low-end GPUs and iGPUs. Real Horizon packs and Modrinth/Iris .zip packs work from Installed Shader Packs below.",
+        );
+        let mut ry = y + 128.0;
         if let Some(err) = self.shader_error() {
             ui.rounded(x, ry, w, 58.0, 10.0, CORAL_BG);
             ui.border(x, ry, w, 58.0, 10.0, CORAL);
             ui.text(Face::SemiBold, 11.0, x + 14.0, ry + 8.0, CORAL, "Last shader error (pack fell back to vanilla)");
             let l1 = ui.fit_text(Face::Mono, 10.0, &err, w - 28.0);
             ui.text(Face::Mono, 10.0, x + 14.0, ry + 27.0, TEXT_SEC, &l1);
-            ui.text(Face::Regular, 9.0, x + 14.0, ry + 42.0, TEXT_MUTED, "Fix or replace the pack, or switch to Freedom Native / OFF. Full details are in logs/latest.log.");
             ry += 68.0;
         }
-
-        // Java (.zip / Iris / OptiFine) & Native shader packs browser
         ui.text(Face::SemiBold, 14.5, x, ry + 2.0, TEXT, "Installed Shader Packs");
         if w >= 680.0 {
-            self.badge(ui, x + 176.0, ry + 4.0, "NATIVE + JAVA .ZIP", SKY, SKY_SOFT);
+            self.badge(ui, x + 184.0, ry + 4.0, "NATIVE + JAVA .ZIP", SKY, SKY_SOFT);
         }
         self.btn(ui, x + w - 384.0, ry, 188.0, 32.0, "Import (.zip / .hshader)", true, Some(Icon::Plus), ClickAct::ImportShader);
         self.btn(ui, x + w - 186.0, ry, 112.0, 32.0, "Open Folder", false, Some(Icon::Folder), ClickAct::OpenShaderDir);
         self.btn(ui, x + w - 64.0, ry, 64.0, 32.0, "Refresh", false, None, ClickAct::RefreshShaders);
         ry += 38.0;
-    ui.text(
+        ui.text(
             Face::Regular,
             10.5,
             x,
             ry,
             TEXT_MUTED,
-            "Supports Iris / OptiFine Java .zip packs (BSL, Complementary, MakeUp) & .hshader — drag & drop onto this window!",
+            "Supports real Horizon .hshader packs and Iris / OptiFine .zip packs (BSL, Complementary, MakeUp) — drag & drop onto this window.",
         );
         ry += 22.0;
-
         let packs = self.shader_packs.clone();
         if packs.is_empty() {
             ui.rounded(x, ry, w, 64.0, 10.0, BG_CARD);
@@ -1919,17 +1948,13 @@ impl PcLauncherApp {
                 let active = self.cfg.shader_pack == entry.file;
                 let hov = hit_rect(ui.cursor, [cx, ry, card_w, 60.0]);
                 ui.rounded(cx, ry, card_w, 60.0, 10.0, if active { BG_CARD_SEL } else if hov { BG_CARD_HOVER } else { BG_CARD });
-                ui.border(cx, ry, card_w, 60.0, 10.0, if active { ACCENT_BORDER } else if hov { BORDER_STRONG } else { BORDER_SUBTLE });
-                let (ktxt, kfg, kbg) = match entry.kind {
-                    ShaderKind::Classic => ("JAVA .ZIP", SKY, SKY_SOFT),
-                    ShaderKind::Horizon => ("NATIVE", ACCENT, ACCENT_SOFT),
-                };
-                let kw = self.badge(ui, cx + 12.0, ry + 10.0, ktxt, kfg, kbg);
+                ui.border(cx, ry, card_w, 60.0, 10.0, if active { ACCENT_BORDER } else { BORDER_SUBTLE });
+                ui.text(Face::SemiBold, 12.0, cx + 12.0, ry + 10.0, TEXT, &ui.fit_text(Face::SemiBold, 12.0, &entry.title, card_w - 92.0));
+                let kind = if entry.kind == shader_pack_list::Kind::Classic { "Java .zip" } else { "Horizon WGSL" };
+                ui.text(Face::Regular, 9.5, cx + 12.0, ry + 32.0, TEXT_MUTED, kind);
                 if active {
-                    self.badge(ui, cx + 18.0 + kw, ry + 10.0, "ACTIVE", EMERALD, EMERALD_SOFT);
+                    self.badge(ui, cx + card_w - 66.0, ry + 10.0, "ON", EMERALD, EMERALD_SOFT);
                 }
-                let tfit = ui.fit_text(Face::Medium, 12.0, &entry.title, card_w - 24.0);
-                ui.text(Face::Medium, 12.0, cx + 12.0, ry + 34.0, if active { TEXT } else { TEXT_SEC }, &tfit);
                 self.hits.push(([cx, ry, card_w, 60.0], ClickAct::SetShaderPack(entry.file.clone())));
             }
             ry += 70.0;
@@ -2003,14 +2028,153 @@ impl PcLauncherApp {
             ry += 28.0;
         }
         for name in &packs {
+            let opt_path = self.home.join("options.txt");
+            let opts = horizon_client::settings::Settings::load(&opt_path);
+            let enabled = opts.resource_packs.iter().any(|p| p == &format!("file/{name}"));
             ui.rounded(x, ry, w, 34.0, 7.0, BG_CARD);
             ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, name);
-            self.btn(ui, x + w - 110.0, ry + 4.0, 98.0, 26.0, "Delete", false, None, ClickAct::DeletePack(name.clone()));
+            self.btn(ui, x + w - 246.0, ry + 4.0, 86.0, 26.0, if enabled { "Enabled" } else { "Enable" }, enabled, None, ClickAct::TogglePack(name.clone()));
+            self.btn(ui, x + w - 156.0, ry + 4.0, 30.0, 26.0, "Up", false, None, ClickAct::MovePack(name.clone(), -1));
+            self.btn(ui, x + w - 122.0, ry + 4.0, 38.0, 26.0, "Down", false, None, ClickAct::MovePack(name.clone(), 1));
+            self.btn(ui, x + w - 80.0, ry + 4.0, 72.0, 26.0, "Delete", false, None, ClickAct::DeletePack(name.clone()));
             ry += 40.0;
         }
         ry += 10.0;
         self.btn(ui, x, ry, 182.0, 36.0, "Open Mods Folder", false, Some(Icon::Folder), ClickAct::OpenModsDir);
         self.btn(ui, x + 194.0, ry, 218.0, 36.0, "Open Resource Packs", false, Some(Icon::Folder), ClickAct::OpenPacksDir);
+    }
+
+    fn draw_store(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
+        let mut ry = y;
+        let kinds = freedom_pc::store::Kind::ALL;
+        let selected = self.store.kind;
+        let mut bx = x;
+        for k in kinds {
+            let bw = 132.0;
+            self.chip(ui, bx, ry, bw, 30.0, k.label(), k == selected, ClickAct::StoreKind(k));
+            bx += bw + 8.0;
+        }
+        ry += 42.0;
+        let field_w = (w - 268.0).max(180.0);
+        ui.rounded(x, ry, field_w, 34.0, 8.0, BG_CARD);
+        ui.border(x, ry, field_w, 34.0, 8.0, if self.focus == EditField::StoreQuery { ACCENT_BORDER } else { BORDER_SUBTLE });
+        let qtext = if self.store_query.is_empty() { "Search Modrinth...".to_owned() } else { self.store_query.clone() };
+        ui.text(Face::Regular, 11.0, x + 12.0, ry + 10.0, if self.store_query.is_empty() { TEXT_MUTED } else { TEXT }, &qtext);
+        self.hits.push(([x, ry, field_w, 34.0], ClickAct::FocusField(EditField::StoreQuery)));
+        let can_act = self.store.can_act();
+        if can_act {
+            self.btn(ui, x + field_w + 8.0, ry, 110.0, 34.0, "Search", true, None, ClickAct::StoreSearch);
+            self.btn(ui, x + field_w + 126.0, ry, 134.0, 34.0, "Horizon Official", false, None, ClickAct::StoreHorizon);
+        } else {
+            self.btn(ui, x + field_w + 8.0, ry, 110.0, 34.0, "Working...", false, None, ClickAct::StoreSearch);
+            self.btn(ui, x + field_w + 126.0, ry, 134.0, 34.0, "Horizon Official", false, None, ClickAct::StoreHorizon);
+        }
+        ry += 44.0;
+        if !self.store.status.is_empty() {
+            let col = if self.store.status_is_error { CORAL } else { TEXT_SEC };
+            ui.text(Face::Regular, 10.5, x, ry, col, &self.store.status);
+            ry += 20.0;
+        }
+        if self.store.busy {
+            let p = self.store.progress.clamp(0.0, 1.0);
+            ui.rounded(x, ry, w, 8.0, 4.0, BG_CARD);
+            if p > 0.01 {
+                ui.rounded(x, ry, (w * p).max(4.0), 8.0, 4.0, ACCENT);
+            }
+            ry += 18.0;
+        }
+        let results = self.store.results.clone();
+        let home = self.home.clone();
+        let busy = self.store.busy || self.store.loading;
+        let mut shown = 0usize;
+        for project in results.iter().take(8) {
+            ui.rounded(x, ry, w, 52.0, 8.0, BG_CARD);
+            ui.border(x, ry, w, 52.0, 8.0, BORDER_SUBTLE);
+            let title = ui.fit_text(Face::SemiBold, 11.5, &project.title, w - 220.0);
+            ui.text(Face::SemiBold, 11.5, x + 12.0, ry + 7.0, TEXT, &title);
+            let source = if project.source == freedom_pc::store::Source::Horizon { "Horizon" } else { "Modrinth" };
+            ui.text(Face::Regular, 9.5, x + 12.0, ry + 25.0, TEXT_MUTED, &format!("{source} | {}", project.kind.label()));
+            let desc = ui.fit_text(Face::Regular, 9.5, &project.description, w - 190.0);
+            ui.text(Face::Regular, 9.5, x + 12.0, ry + 38.0, TEXT_SEC, &desc);
+            if !busy {
+                self.btn(ui, x + w - 120.0, ry + 10.0, 108.0, 32.0, "1-Tap Install", true, None, ClickAct::StoreInstall(project.clone()));
+            } else {
+                self.btn(ui, x + w - 120.0, ry + 10.0, 108.0, 32.0, "Installing", false, None, ClickAct::StoreInstall(project.clone()));
+            }
+            ry += 58.0;
+            shown += 1;
+            if ry > 470.0 {
+                break;
+            }
+        }
+        if shown == 0 {
+            ui.text(Face::Regular, 10.5, x, ry, TEXT_MUTED, "Search Modrinth or open Horizon Official for one-tap shaders and mods.");
+            ry += 26.0;
+        }
+        let _ = home;
+        ry += 8.0;
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Installed from Store");
+        if ry < 640.0 {
+            self.btn(ui, x + w - 150.0, ry - 4.0, 140.0, 26.0, "Check Updates", false, None, ClickAct::StoreCheckUpdates);
+        }
+        ry += 22.0;
+        let records = freedom_pc::store::installed_records(&self.home);
+        if records.is_empty() {
+            ui.text(Face::Regular, 10.0, x, ry, TEXT_MUTED, "Nothing installed from the store yet.");
+        }
+        for rec in records.into_iter().take(4) {
+            if ry > 690.0 {
+                break;
+            }
+            let label = format!("{}  |  {}  |  {}", rec.title, rec.kind, rec.version);
+            ui.text(Face::Medium, 10.0, x, ry + 4.0, TEXT, &label);
+            self.btn(ui, x + w - 104.0, ry - 2.0, 96.0, 24.0, "Uninstall", false, None, ClickAct::StoreUninstall(rec.id.clone()));
+            ry += 30.0;
+        }
+    }
+
+    fn draw_instances(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
+        let mut ry = y;
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "New Instance Name");
+        ry += 20.0;
+        let field_w = (w - 320.0).max(180.0);
+        ui.rounded(x, ry, field_w, 34.0, 8.0, BG_CARD);
+        ui.border(x, ry, field_w, 34.0, 8.0, if self.focus == EditField::InstanceName { ACCENT_BORDER } else { BORDER_SUBTLE });
+        let itext = if self.instance_input.is_empty() { "Type a name (Create / Clone / Rename)...".to_owned() } else { self.instance_input.clone() };
+        ui.text(Face::Regular, 11.0, x + 12.0, ry + 10.0, if self.instance_input.is_empty() { TEXT_MUTED } else { TEXT }, &itext);
+        self.hits.push(([x, ry, field_w, 34.0], ClickAct::FocusField(EditField::InstanceName)));
+        self.btn(ui, x + field_w + 8.0, ry, 100.0, 34.0, "Create", true, Some(Icon::Plus), ClickAct::InstanceCreate);
+        self.btn(ui, x + field_w + 116.0, ry, 94.0, 34.0, "Clone", false, None, ClickAct::InstanceClone);
+        self.btn(ui, x + field_w + 218.0, ry, 94.0, 34.0, "Rename", false, None, ClickAct::InstanceRename);
+        ry += 48.0;
+        self.btn(ui, x, ry, 180.0, 32.0, "Open Folder", false, Some(Icon::Folder), ClickAct::InstanceOpenFolder);
+        ry += 44.0;
+        ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Instances (isolated worlds, mods, packs and shaders)");
+        ry += 24.0;
+        let list = self.instances.clone();
+        for inst in list {
+            if ry > 690.0 {
+                break;
+            }
+            let active = inst.id == horizon_client::instances::active_id(&self.root_home);
+            ui.rounded(x, ry, w, 46.0, 8.0, if active { BG_CARD_SEL } else { BG_CARD });
+            ui.border(x, ry, w, 46.0, 8.0, if active { ACCENT_BORDER } else { BORDER_SUBTLE });
+            ui.text(Face::SemiBold, 11.5, x + 12.0, ry + 8.0, TEXT, &inst.name);
+            let path = if inst.id == horizon_client::instances::DEFAULT_ID { "Default root folder".to_owned() } else { format!("instances/{}", inst.id) };
+            ui.text(Face::Regular, 9.5, x + 12.0, ry + 25.0, TEXT_MUTED, &format!("MC {} | {}", inst.mc_version, path));
+            if active {
+                self.badge(ui, x + w - 264.0, ry + 11.0, "ACTIVE", EMERALD, BG_CARD);
+                self.btn(ui, x + w - 110.0, ry + 8.0, 98.0, 30.0, "Switch", false, None, ClickAct::InstanceSwitch(inst.id.clone()));
+            } else {
+                self.btn(ui, x + w - 200.0, ry + 8.0, 92.0, 30.0, "Switch", true, None, ClickAct::InstanceSwitch(inst.id.clone()));
+            }
+            if inst.id != horizon_client::instances::DEFAULT_ID {
+                self.btn(ui, x + w - 102.0, ry + 8.0, 90.0, 30.0, "Delete", false, None, ClickAct::InstanceDelete(inst.id.clone()));
+            }
+            ry += 54.0;
+        }
+        ry += 8.0;
+        ui.text(Face::Regular, 10.0, x, ry, TEXT_MUTED, "Each instance keeps its own mods, horizon-mods, resourcepacks, shaderpacks, saves and options.txt.");
     }
 
     fn draw_skins(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -2441,21 +2605,14 @@ impl PcLauncherApp {
                     self.show_toast(format!("Active shader: {name}"), EMERALD);
                 }
             }
-            ClickAct::SetShaderTier(t) => {
-                let idx = t.min(2);
-                self.cfg.shader_tier = idx;
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
+            ClickAct::SetShaderTier(_) | ClickAct::SetShaderStyle(_) => {
+                self.cfg.shader_pack = if self.home.join("shaderpacks/golden_hour.hshader").is_file() {
+                    "golden_hour.hshader".to_owned()
+                } else {
+                    String::new()
+                };
                 self.cfg.save(&self.home);
-                self.show_toast(format!("Shader Tier: {}", SHADER_TIERS[idx as usize]), ACCENT);
-            }
-            ClickAct::SetShaderStyle(s) => {
-                let idx = s.min(2);
-                self.cfg.shader_style = idx;
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
-                self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
-                self.cfg.save(&self.home);
-                self.show_toast(format!("Shader Style: {}", SHADER_STYLES[idx as usize]), SKY);
+                self.show_toast("Legacy fake shader presets were removed; using Golden Hour / OFF.", SKY);
             }
             ClickAct::ToggleWaving => {
                 self.cfg.waving_world = !self.cfg.waving_world;
@@ -2536,9 +2693,141 @@ impl PcLauncherApp {
                 if !name.contains('/') && !name.contains('\\') {
                     let p = self.home.join("resourcepacks").join(&name);
                     let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                    if ok {
+                        let opt_path = self.home.join("options.txt");
+                        let mut opts = horizon_client::settings::Settings::load(&opt_path);
+                        opts.resource_packs.retain(|x| x != &format!("file/{name}"));
+                        opts.save(&opt_path);
+                    }
                     self.show_toast(if ok { format!("Deleted {name}") } else { format!("Could not delete {name}") }, if ok { SKY } else { CORAL });
                 }
             }
+            ClickAct::TogglePack(name) => {
+                let opt_path = self.home.join("options.txt");
+                let mut opts = horizon_client::settings::Settings::load(&opt_path);
+                let id = format!("file/{name}");
+                if let Some(pos) = opts.resource_packs.iter().position(|x| x == &id) {
+                    opts.resource_packs.remove(pos);
+                    opts.save(&opt_path);
+                    self.show_toast(format!("Disabled {name}"), SKY);
+                } else {
+                    opts.resource_packs.push(id);
+                    opts.save(&opt_path);
+                    self.show_toast(format!("Enabled {name}"), EMERALD);
+                }
+            }
+            ClickAct::MovePack(name, dir) => {
+                let opt_path = self.home.join("options.txt");
+                let mut opts = horizon_client::settings::Settings::load(&opt_path);
+                let id = format!("file/{name}");
+                if let Some(pos) = opts.resource_packs.iter().position(|x| x == &id) {
+                    let files: Vec<usize> = opts.resource_packs.iter().enumerate()
+                        .filter(|(_, x)| x.starts_with("file/"))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if let Some(order) = files.iter().position(|&i| i == pos) {
+                        let other = if dir < 0 { order.checked_sub(1) } else { (order + 1 < files.len()).then_some(order + 1) };
+                        if let Some(other) = other {
+                            opts.resource_packs.swap(pos, files[other]);
+                            opts.save(&opt_path);
+                            self.show_toast(format!("Moved {name}"), SKY);
+                        }
+                    }
+                }
+            }
+            ClickAct::StoreKind(k) => {
+                self.store.kind = k;
+                let q = self.store_query.clone();
+                self.store.search(k, q);
+            }
+            ClickAct::StoreSearch => {
+                let q = self.store_query.clone();
+                self.store.search(self.store.kind, q);
+            }
+            ClickAct::StoreHorizon => {
+                self.store.search_horizon(self.store.kind);
+            }
+            ClickAct::StoreInstall(project) => {
+                let home = self.home.clone();
+                self.store.install(&home, project);
+            }
+            ClickAct::StoreUninstall(id) => {
+                match freedom_pc::store::uninstall(&self.home, &id) {
+                    Ok(msg) => self.show_toast(msg, EMERALD),
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::StoreCheckUpdates => self.store.check_updates(&self.home),
+            ClickAct::InstanceCreate => {
+                match horizon_client::instances::create(&self.root_home, &self.instance_input, None) {
+                    Ok(inst) => {
+                        self.instance_input.clear();
+                        self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.show_toast(format!("Created instance {}", inst.name), EMERALD);
+                    }
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::InstanceClone => {
+                let active = horizon_client::instances::active_id(&self.root_home);
+                let name = if self.instance_input.trim().is_empty() {
+                    let base = horizon_client::instances::find(&self.root_home, &active)
+                        .map(|i| i.name)
+                        .unwrap_or_else(|| "Instance".to_owned());
+                    format!("{base} Copy")
+                } else {
+                    self.instance_input.clone()
+                };
+                match horizon_client::instances::create(&self.root_home, &name, Some(&active)) {
+                    Ok(inst) => {
+                        self.instance_input.clear();
+                        self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.show_toast(format!("Cloned into {}", inst.name), EMERALD);
+                    }
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::InstanceRename => {
+                let active = horizon_client::instances::active_id(&self.root_home);
+                match horizon_client::instances::rename(&self.root_home, &active, &self.instance_input) {
+                    Ok(()) => {
+                        self.instance_input.clear();
+                        self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.show_toast("Instance renamed", EMERALD);
+                    }
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::InstanceSwitch(id) => {
+                match horizon_client::instances::switch(&self.root_home, &id) {
+                    Ok(new_home) => {
+                        self.cfg.save(&self.home);
+                        self.home = new_home;
+                        self.cfg = PcConfig::load(&self.home);
+                        self.instance_input.clear();
+                        self.focus = EditField::None;
+                        self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.show_toast("Instance switched", EMERALD);
+                    }
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::InstanceDelete(id) => {
+                match horizon_client::instances::delete(&self.root_home, &id) {
+                    Ok(new_active) => {
+                        let active_home = horizon_client::instances::instance_home(&self.root_home, &new_active);
+                        if active_home != self.home {
+                            self.cfg.save(&self.home);
+                            self.home = active_home;
+                            self.cfg = PcConfig::load(&self.home);
+                        }
+                        self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.show_toast("Instance deleted", SKY);
+                    }
+                    Err(e) => self.show_toast(e, CORAL),
+                }
+            }
+            ClickAct::InstanceOpenFolder => freedom_pc::open_folder(&self.home),
             ClickAct::OpenModsDir => freedom_pc::open_folder(&self.home.join("horizon-mods")),
             ClickAct::OpenPacksDir => freedom_pc::open_folder(&self.home.join("resourcepacks")),
             ClickAct::SetSkinGroup(i) => self.skin_group = i.min(SKIN_GROUPS.len() - 1),
@@ -2674,7 +2963,7 @@ impl PcLauncherApp {
             ClickAct::ApplyIgpuPreset => {
                 let low_ram = freedom_pc::is_low_ram_pc();
                 self.cfg.graphics_api = "auto".to_owned();
-                self.cfg.shader_pack = "freedom_native.hshader".to_owned();
+                self.cfg.shader_pack = String::new();
                 self.cfg.shader_tier = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
@@ -3138,6 +3427,8 @@ impl ApplicationHandler for PcLauncherApp {
                         EditField::Username => 16,
                         EditField::ResourcesPath => 260,
                         EditField::FeedbackComment => 500,
+                        EditField::StoreQuery => 80,
+                        EditField::InstanceName => 32,
                         EditField::None => unreachable!(),
                     };
                     let is_paste =
@@ -3146,12 +3437,19 @@ impl ApplicationHandler for PcLauncherApp {
                         EditField::Username => &mut self.cfg.username,
                         EditField::ResourcesPath => &mut self.cfg.custom_resources_path,
                         EditField::FeedbackComment => &mut self.feedback_comment,
+                        EditField::StoreQuery => &mut self.store_query,
+                        EditField::InstanceName => &mut self.instance_input,
                         EditField::None => unreachable!(),
                     };
                     if event.physical_key == PhysicalKey::Code(KeyCode::Backspace) {
                         target.pop();
                     } else if event.physical_key == PhysicalKey::Code(KeyCode::Enter) {
-                        if self.focus != EditField::FeedbackComment {
+                        if self.focus == EditField::StoreQuery {
+                            let q = self.store_query.clone();
+                            let k = self.store.kind;
+                            self.store.search(k, q);
+                        }
+                        if !matches!(self.focus, EditField::FeedbackComment | EditField::StoreQuery | EditField::InstanceName) {
                             self.cfg.save(&self.home);
                         }
                         if self.focus == EditField::ResourcesPath {
@@ -3202,7 +3500,7 @@ impl ApplicationHandler for PcLauncherApp {
             return;
         }
         let animating_page = self.page_changed_at.elapsed() < Duration::from_millis(280);
-        if self.installing || animating_page {
+        if self.installing || animating_page || self.store.busy || self.store.loading {
             self.dirty = true;
         }
         if let Some((_, _, until)) = &self.toast

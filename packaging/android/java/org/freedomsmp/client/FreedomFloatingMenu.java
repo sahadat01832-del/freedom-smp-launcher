@@ -389,7 +389,7 @@ public final class FreedomFloatingMenu {
         int tier = 0;
         int style = 0;
         try {
-            File f = new File(activity.getFilesDir(), "shaderpacks/freedom_native.hshader.txt");
+            File f = new File(activity.getFilesDir(), "shaderpacks/golden_hour.hshader.txt");
             if (f.isFile()) {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
                     String line;
@@ -425,7 +425,7 @@ public final class FreedomFloatingMenu {
         try {
             File sp = new File(activity.getFilesDir(), "shaderpacks");
             if (!sp.exists()) sp.mkdirs();
-            try (FileOutputStream fos = new FileOutputStream(new File(sp, "freedom_native.hshader.txt"))) {
+            try (FileOutputStream fos = new FileOutputStream(new File(sp, "golden_hour.hshader.txt"))) {
                 fos.write(txt.getBytes(StandardCharsets.UTF_8));
             }
             File profiles = new File(activity.getFilesDir(), "profiles");
@@ -436,7 +436,7 @@ public final class FreedomFloatingMenu {
                         if (!p.isDirectory()) continue;
                         File psp = new File(p, "shaderpacks");
                         if (!psp.exists()) psp.mkdirs();
-                        try (FileOutputStream fos = new FileOutputStream(new File(psp, "freedom_native.hshader.txt"))) {
+                        try (FileOutputStream fos = new FileOutputStream(new File(psp, "golden_hour.hshader.txt"))) {
                             fos.write(txt.getBytes(StandardCharsets.UTF_8));
                         }
                     }
@@ -3836,7 +3836,7 @@ public final class FreedomFloatingMenu {
         final int[] curOpts = readFreedomNativeShaderOptions();
         final int curTier = curOpts[0];
         final int curStyle = curOpts[1];
-        final boolean fnActive = "freedom_native.hshader".equals(activeShader);
+        final boolean fnActive = "golden_hour.hshader".equals(activeShader);
         final String[] tierNames = {"Fast (Default)", "Balanced", "Ultra"};
         final String[] styleNames = {"Reimagined", "Unbound", "Spooky"};
 
@@ -3866,15 +3866,15 @@ public final class FreedomFloatingMenu {
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         writeFreedomNativeShaderOptions(curTier, curStyle);
-                        writeFreedomActiveShaderFile("freedom_native.hshader");
-                        FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                        writeFreedomActiveShaderFile("golden_hour.hshader");
+                        FreedomGraphicsProbe.saveActiveShader(activity, "golden_hour.hshader");
                         visualPolishFlags = 0;
                         activity.getSharedPreferences(UI_PREFS, Context.MODE_PRIVATE)
                                 .edit().putInt(KEY_VISUAL_POLISH, 0).apply();
                         try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
-                        activeShader = "freedom_native.hshader";
+                        activeShader = "golden_hour.hshader";
                         shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[curStyle] + ")";
-                        callbacks.onApplyShader("freedom_native.hshader");
+                        callbacks.onApplyShader("golden_hour.hshader");
                         lastTabRenderSig = "";
                         renderGraphicsTab();
                     }
@@ -3892,13 +3892,13 @@ public final class FreedomFloatingMenu {
                     new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             writeFreedomNativeShaderOptions(tVal, curStyle);
-                            writeFreedomActiveShaderFile("freedom_native.hshader");
-                            FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                            writeFreedomActiveShaderFile("golden_hour.hshader");
+                            FreedomGraphicsProbe.saveActiveShader(activity, "golden_hour.hshader");
                             visualPolishFlags = 0;
                             try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
-                            activeShader = "freedom_native.hshader";
+                            activeShader = "golden_hour.hshader";
                             shaderRuntimeStatus = "Freedom Native (" + tierNames[tVal] + " • " + styleNames[curStyle] + ")";
-                            callbacks.onApplyShader("freedom_native.hshader");
+                            callbacks.onApplyShader("golden_hour.hshader");
                             lastTabRenderSig = "";
                             renderGraphicsTab();
                         }
@@ -3917,13 +3917,13 @@ public final class FreedomFloatingMenu {
                     new View.OnClickListener() {
                         @Override public void onClick(View v) {
                             writeFreedomNativeShaderOptions(curTier, sVal);
-                            writeFreedomActiveShaderFile("freedom_native.hshader");
-                            FreedomGraphicsProbe.saveActiveShader(activity, "freedom_native.hshader");
+                            writeFreedomActiveShaderFile("golden_hour.hshader");
+                            FreedomGraphicsProbe.saveActiveShader(activity, "golden_hour.hshader");
                             visualPolishFlags = 0;
                             try { callbacks.onSetVisualPolish(0); } catch (Throwable ignored) {}
-                            activeShader = "freedom_native.hshader";
+                            activeShader = "golden_hour.hshader";
                             shaderRuntimeStatus = "Freedom Native (" + tierNames[curTier] + " • " + styleNames[sVal] + ")";
-                            callbacks.onApplyShader("freedom_native.hshader");
+                            callbacks.onApplyShader("golden_hour.hshader");
                             lastTabRenderSig = "";
                             renderGraphicsTab();
                         }
