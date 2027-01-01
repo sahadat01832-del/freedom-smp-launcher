@@ -913,6 +913,7 @@ impl VoiceEngine {
         let _ = tx_sock.send_to(&auth, addr);
 
         let shared = self.shared.clone();
+        let stop_rx = stop.clone();
         let user = user_trim.to_owned();
         let _ = thread::Builder::new()
             .name("freedom-pc-voice-rx".into())
@@ -921,7 +922,7 @@ impl VoiceEngine {
                     rx_sock,
                     addr,
                     shared,
-                    stop,
+                    stop_rx,
                     my_gen,
                     RetryMode::Token { token, user },
                 );
@@ -1080,10 +1081,11 @@ impl VoiceEngine {
         let _ = tx_sock.send_to(&join_pkt, addr);
 
         let shared = self.shared.clone();
+        let stop_rx = stop.clone();
         let room = room_trim.to_owned();
         let user = username.to_owned();
         let _ = thread::Builder::new().name("freedom-pc-voice-rx".into()).spawn(move || {
-            recv_loop(rx_sock, addr, shared, stop, my_gen, RetryMode::External { room, user });
+            recv_loop(rx_sock, addr, shared, stop_rx, my_gen, RetryMode::External { room, user });
         });
 
         #[cfg(feature = "desktop-voice")]
@@ -1167,6 +1169,7 @@ impl VoiceEngine {
         let _ = tx_sock.send_to(&pair, addr);
 
         let shared = self.shared.clone();
+        let stop_rx = stop.clone();
         let host_owned = host_trim.to_owned();
         let code_owned = code_trim.to_owned();
         let user_owned = user_trim.to_owned();
@@ -1175,7 +1178,7 @@ impl VoiceEngine {
                 rx_sock,
                 addr,
                 shared,
-                stop,
+                stop_rx,
                 my_gen,
                 RetryMode::Pair {
                     host: host_owned,
