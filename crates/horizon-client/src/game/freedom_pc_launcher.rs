@@ -290,10 +290,11 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         cfg.server_port,
     );
     spawn_remote_cfg_fetch(cfg_tx.clone());
+    let mic_tx_init = mic_tx.clone();
     let _ = std::thread::Builder::new()
         .name("freedom-pc-mics".into())
         .spawn(move || {
-            let _ = mic_tx.send(voice::list_input_devices());
+            let _ = mic_tx_init.send(voice::list_input_devices());
         });
     let sp = home.join("shaderpacks/golden_hour.hshader");
     let _ = std::thread::Builder::new()
@@ -304,6 +305,8 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
 
     let instances = horizon_client::instances::ensure(&home);
     let root_home = home.clone();
+    let initial_active_inst = horizon_client::instances::active_id(&root_home);
+    let initial_shader_error = read_shader_error(&home);
     let mut app = PcLauncherApp {
         home,
         root_home,
@@ -312,6 +315,16 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         store_query: String::new(),
         instances,
         instance_input: String::new(),
+        cached_active_instance_id: initial_active_inst,
+        cached_mods: Vec::new(),
+        cached_enabled_mods: std::collections::BTreeSet::new(),
+        cached_packs: Vec::new(),
+        cached_enabled_packs: Vec::new(),
+        cached_store_records: Vec::new(),
+        cached_skins: Vec::new(),
+        cached_skins_group: usize::MAX,
+        shader_error_cached: initial_shader_error,
+        prev_store_busy: false,
         page: NavPage::Home,
         window: None,
         renderer: None,
@@ -337,6 +350,7 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         shader_check_text: "Checking shader...".to_owned(),
         shader_packs,
         mic_devices: Vec::new(),
+        mic_tx,
         mic_rx,
         shader_rx,
         crash_rx,
@@ -479,11 +493,45 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
             }
             #[cfg(not(unix))]
             {
-                cmd.spawn()
+                let mut child = cmd
+                    .spawn()
                     .map_err(|err| format!("failed to launch game process: {err}"))?;
+                // Verify the child game process survives startup (~500ms) instead of exiting silently.
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(50));
+                    match child.try_wait() {
+                        Ok(Some(status)) if !status.success() => {
+                            let dll_hint = if status.code() == Some(-1073741515_i32) {
+                                " (0xC0000135: missing runtime DLL)"
+                            } else {
+                                ""
+                            };
+                            return Err(format!(
+                                "Game process exited immediately with status {status}{dll_hint}. Check logs/startup_error.txt and logs/latest.log."
+                            )
+                            .into());
+                        }
+                        Ok(Some(_)) => return Ok(false),
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
                 Ok(false)
             }
         }
+    }
+}
+
+fn read_shader_error(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(
+        home.join("shaderpacks").join(freedom_pc::SHADER_ERROR_FILE),
+    )
+    .ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(700).collect())
     }
 }
 
@@ -545,6 +593,16 @@ struct PcLauncherApp {
     store_query: String,
     instances: Vec<horizon_client::instances::Instance>,
     instance_input: String,
+    cached_active_instance_id: String,
+    cached_mods: Vec<String>,
+    cached_enabled_mods: std::collections::BTreeSet<String>,
+    cached_packs: Vec<String>,
+    cached_enabled_packs: Vec<String>,
+    cached_store_records: Vec<freedom_pc::store::InstalledRecord>,
+    cached_skins: Vec<skins::SkinEntry>,
+    cached_skins_group: usize,
+    shader_error_cached: Option<String>,
+    prev_store_busy: bool,
     page: NavPage,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -567,6 +625,7 @@ struct PcLauncherApp {
     shader_check_text: String,
     shader_packs: Vec<ShaderEntry>,
     mic_devices: Vec<String>,
+    mic_tx: mpsc::Sender<Vec<String>>,
     mic_rx: Receiver<Vec<String>>,
     shader_rx: Receiver<String>,
     crash_rx: Receiver<Option<(String, String)>>,
@@ -678,7 +737,12 @@ impl PcLauncherApp {
             requested
         };
         self.cfg.graphics_api = "auto".to_owned();
-        self.cfg.present_mode = "auto".to_owned();
+        let low_ram = freedom_pc::is_low_ram_pc();
+        self.cfg.present_mode = if low_ram || integrated {
+            "fifo".to_owned()
+        } else {
+            "auto".to_owned()
+        };
         self.cfg.pipeline_cache = true;
         self.cfg.cave_culling = true;
         match mode {
@@ -694,13 +758,13 @@ impl PcLauncherApp {
                 self.cfg.render_distance = 4;
                 self.cfg.simulation_distance = 4;
                 self.cfg.entity_culling = true;
-                self.cfg.shadow_cache = false;
+                self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.models_quality = 1;
                 self.cfg.show_perf_profiler = false;
             }
             "lite" => {
-                // 4-6 GB PCs and iGPUs: OFF (Vanilla), full 100% native scale.
+                // 4-6 GB PCs and iGPUs: OFF (Vanilla), full 100% native scale, FIFO + capped FPS.
                 self.cfg.shader_pack = String::new();
                 self.cfg.shader_tier = 0;
                 self.cfg.shader_style = 0;
@@ -708,11 +772,12 @@ impl PcLauncherApp {
                 self.cfg.bloom = false;
                 self.cfg.visual_polish = false;
                 self.cfg.render_scale = 100;
-                self.cfg.max_fps = 60;
+                self.cfg.present_mode = "fifo".to_owned();
+                self.cfg.max_fps = if low_ram { 60 } else { 120 };
                 self.cfg.render_distance = 6;
                 self.cfg.simulation_distance = 5;
                 self.cfg.entity_culling = true;
-                self.cfg.shadow_cache = false;
+                self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.models_quality = 1;
                 self.cfg.show_perf_profiler = false;
@@ -748,41 +813,76 @@ impl PcLauncherApp {
                 self.cfg.max_fps = 120;
                 self.cfg.render_distance = 8;
                 self.cfg.simulation_distance = 8;
-                self.cfg.entity_culling = false;
-                self.cfg.shadow_cache = false;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = true;
                 self.cfg.models_quality = 0;
             }
         }
-        self.cfg.perf_profile_version = 4;
+        self.cfg.perf_profile_version = 5;
         self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
         self.cfg.save(&self.home);
         let note = match mode {
-            "potato" => "2 GB Lite applied: Fast real shader, 75% scale, RD 4, 60 FPS cap, entity culling",
-            "lite" => "4-6 GB Auto Lite applied: Fast shader (no shadows), 100% scale, RD 6, entity culling",
+            "potato" => "2 GB Lite applied: Vanilla, FIFO 60 FPS, 75% scale, RD 4, culling ON",
+            "lite" => "4-6 GB Auto Lite applied: Vanilla, FIFO capped, 100% scale, RD 6, culling ON",
             "ultra" => "12 GB+ Ultra applied: Native Ultra shader, shadows + mirror, RD 12",
-            _ => "Balanced applied: Native Balanced shader, 100% scale, RD 8",
+            _ => "Balanced applied: Vanilla, 100% scale, RD 8",
         };
         self.show_toast(note, EMERALD);
     }
 
     fn shader_error(&self) -> Option<String> {
-        let text = std::fs::read_to_string(
-            self.home
-                .join("shaderpacks")
-                .join(freedom_pc::SHADER_ERROR_FILE),
-        )
-        .ok()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.chars().take(700).collect())
-        }
+        read_shader_error(&self.home)
     }
 
     fn refresh_shader_packs(&mut self) {
         self.shader_packs = shader_pack_list::scan(&self.home.join("shaderpacks"));
+        self.shader_error_cached = read_shader_error(&self.home);
+    }
+
+    fn refresh_content_cache(&mut self) {
+        let mut mods: Vec<String> = std::fs::read_dir(self.home.join("horizon-mods"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let n = p.file_name()?.to_string_lossy().to_string();
+                        let ok = n.ends_with(".hmod")
+                            || n.ends_with(".hnmod")
+                            || (p.is_dir() && p.join("horizon-mod.toml").is_file());
+                        ok.then_some(n)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        mods.sort();
+        self.cached_mods = mods;
+        self.cached_enabled_mods = horizon_client::mod_list::ModList::load(&self.home).enabled;
+
+        let mut packs: Vec<String> = std::fs::read_dir(self.home.join("resourcepacks"))
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let n = p.file_name()?.to_string_lossy().to_string();
+                        (n.ends_with(".zip") || p.is_dir()).then_some(n)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        packs.sort();
+        self.cached_packs = packs;
+        self.cached_enabled_packs =
+            horizon_client::settings::Settings::load(&self.home.join("options.txt")).resource_packs;
+    }
+
+    fn refresh_store_records_cache(&mut self) {
+        self.cached_store_records = freedom_pc::store::installed_records(&self.home);
+    }
+
+    fn refresh_skins_cache(&mut self) {
+        self.cached_skins = skins::list_skins(&self.home, SKIN_GROUPS[self.skin_group]);
+        self.cached_skins_group = self.skin_group;
     }
 
     fn active_shader_meta(&self) -> (&'static str, u32, String) {
@@ -890,6 +990,12 @@ impl PcLauncherApp {
         if self.store.poll() {
             self.dirty = true;
         }
+        if self.prev_store_busy && !self.store.busy {
+            self.refresh_store_records_cache();
+            self.refresh_content_cache();
+            self.refresh_shader_packs();
+        }
+        self.prev_store_busy = self.store.busy;
         let mut auto_launch = None;
         if let Some(rx) = self.install_rx.take() {
             let mut keep = true;
@@ -1900,7 +2006,7 @@ impl PcLauncherApp {
             "Off (Vanilla) is the clean default for low-end GPUs and iGPUs. Real Horizon packs and Modrinth/Iris .zip packs work from Installed Shader Packs below.",
         );
         let mut ry = y + 128.0;
-        if let Some(err) = self.shader_error() {
+        if let Some(err) = self.shader_error_cached.clone() {
             ui.rounded(x, ry, w, 58.0, 10.0, CORAL_BG);
             ui.border(x, ry, w, 58.0, 10.0, CORAL);
             ui.text(Face::SemiBold, 11.0, x + 14.0, ry + 8.0, CORAL, "Last shader error (pack fell back to vanilla)");
@@ -1978,31 +2084,17 @@ impl PcLauncherApp {
 
         ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Installed Mods");
         ry += 22.0;
-        let mut mods: Vec<String> = std::fs::read_dir(self.home.join("horizon-mods"))
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let p = e.path();
-                        let n = p.file_name()?.to_string_lossy().to_string();
-                        let ok = n.ends_with(".hmod")
-                            || n.ends_with(".hnmod")
-                            || (p.is_dir() && p.join("horizon-mod.toml").is_file());
-                        ok.then_some(n)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        mods.sort();
-        let list = horizon_client::mod_list::ModList::load(&self.home);
+        let mods = self.cached_mods.clone();
+        let enabled_mods = self.cached_enabled_mods.clone();
         if mods.is_empty() {
             ui.text(Face::Regular, 10.0, x, ry + 4.0, TEXT_MUTED, "No custom mods yet. Drop a .hmod here or click Import.");
             ry += 28.0;
         }
         for name in &mods {
             let id = name.trim_end_matches(".hmod").trim_end_matches(".hnmod").to_owned();
-            let on = list.enabled.contains(&id);
+            let on = enabled_mods.contains(&id);
             ui.rounded(x, ry, w, 34.0, 7.0, BG_CARD);
-            ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, &name);
+            ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, name);
             self.btn(ui, x + w - 208.0, ry + 4.0, 90.0, 26.0, if on { "Enabled" } else { "Disabled" }, on, None, ClickAct::ToggleInstalledMod(id));
             self.btn(ui, x + w - 110.0, ry + 4.0, 98.0, 26.0, "Delete", false, None, ClickAct::DeleteMod(name.clone()));
             ry += 40.0;
@@ -2011,26 +2103,14 @@ impl PcLauncherApp {
 
         ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Resource Packs (resourcepacks/)");
         ry += 22.0;
-        let mut packs: Vec<String> = std::fs::read_dir(self.home.join("resourcepacks"))
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| {
-                        let p = e.path();
-                        let n = p.file_name()?.to_string_lossy().to_string();
-                        (n.ends_with(".zip") || p.is_dir()).then_some(n)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        packs.sort();
+        let packs = self.cached_packs.clone();
+        let enabled_packs = self.cached_enabled_packs.clone();
         if packs.is_empty() {
             ui.text(Face::Regular, 10.0, x, ry + 4.0, TEXT_MUTED, "No resource packs yet. Drop a .zip here or click Import.");
             ry += 28.0;
         }
         for name in &packs {
-            let opt_path = self.home.join("options.txt");
-            let opts = horizon_client::settings::Settings::load(&opt_path);
-            let enabled = opts.resource_packs.iter().any(|p| p == &format!("file/{name}"));
+            let enabled = enabled_packs.iter().any(|p| p == &format!("file/{name}"));
             ui.rounded(x, ry, w, 34.0, 7.0, BG_CARD);
             ui.text(Face::Medium, 10.5, x + 12.0, ry + 9.0, TEXT, name);
             self.btn(ui, x + w - 246.0, ry + 4.0, 86.0, 26.0, if enabled { "Enabled" } else { "Enable" }, enabled, None, ClickAct::TogglePack(name.clone()));
@@ -2118,7 +2198,7 @@ impl PcLauncherApp {
             self.btn(ui, x + w - 150.0, ry - 4.0, 140.0, 26.0, "Check Updates", false, None, ClickAct::StoreCheckUpdates);
         }
         ry += 22.0;
-        let records = freedom_pc::store::installed_records(&self.home);
+        let records = self.cached_store_records.clone();
         if records.is_empty() {
             ui.text(Face::Regular, 10.0, x, ry, TEXT_MUTED, "Nothing installed from the store yet.");
         }
@@ -2152,11 +2232,12 @@ impl PcLauncherApp {
         ui.text(Face::SemiBold, 11.0, x, ry, TEXT, "Instances (isolated worlds, mods, packs and shaders)");
         ry += 24.0;
         let list = self.instances.clone();
+        let active_id = self.cached_active_instance_id.clone();
         for inst in list {
             if ry > 690.0 {
                 break;
             }
-            let active = inst.id == horizon_client::instances::active_id(&self.root_home);
+            let active = inst.id == active_id;
             ui.rounded(x, ry, w, 46.0, 8.0, if active { BG_CARD_SEL } else { BG_CARD });
             ui.border(x, ry, w, 46.0, 8.0, if active { ACCENT_BORDER } else { BORDER_SUBTLE });
             ui.text(Face::SemiBold, 11.5, x + 12.0, ry + 8.0, TEXT, &inst.name);
@@ -2194,7 +2275,10 @@ impl PcLauncherApp {
             gx += cw + 8.0;
         }
 
-        let entries = skins::list_skins(&self.home, SKIN_GROUPS[self.skin_group]);
+        if self.cached_skins_group != self.skin_group {
+            self.refresh_skins_cache();
+        }
+        let entries = self.cached_skins.clone();
         let cols = ((w / 118.0).floor() as usize).max(4);
         let card_w = (w - (cols as f32 - 1.0) * 10.0) / cols as f32;
         let mut sy = gy + 42.0;
@@ -2559,6 +2643,15 @@ impl PcLauncherApp {
                 self.focus = EditField::None;
                 if p == NavPage::Shaders {
                     self.refresh_shader_packs();
+                } else if p == NavPage::Mods {
+                    self.refresh_content_cache();
+                } else if p == NavPage::Store {
+                    self.refresh_store_records_cache();
+                } else if p == NavPage::Instances {
+                    self.cached_active_instance_id =
+                        horizon_client::instances::active_id(&self.root_home);
+                } else if p == NavPage::Skins {
+                    self.refresh_skins_cache();
                 }
             }
             ClickAct::PlaySmp => self.try_launch(true, event_loop),
@@ -2597,6 +2690,7 @@ impl PcLauncherApp {
                         .join("shaderpacks")
                         .join(freedom_pc::SHADER_ERROR_FILE),
                 );
+                self.shader_error_cached = None;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
                 if name.is_empty() {
@@ -2656,6 +2750,7 @@ impl PcLauncherApp {
                     list.enabled.insert(id.clone());
                 }
                 list.save(&self.home);
+                self.cached_enabled_mods = list.enabled;
                 self.show_toast(format!("Mod {} toggled", id), SKY);
             }
             ClickAct::ImportMod => {
@@ -2664,7 +2759,10 @@ impl PcLauncherApp {
                         let dir = self.home.join("horizon-mods");
                         let _ = std::fs::create_dir_all(&dir);
                         match std::fs::copy(&p, dir.join(name)) {
-                            Ok(_) => self.show_toast(format!("Imported mod {name}"), EMERALD),
+                            Ok(_) => {
+                                self.refresh_content_cache();
+                                self.show_toast(format!("Imported mod {name}"), EMERALD);
+                            }
                             Err(e) => self.show_toast(format!("Import failed: {e}"), CORAL),
                         }
                     }
@@ -2676,7 +2774,10 @@ impl PcLauncherApp {
                         let dir = self.home.join("resourcepacks");
                         let _ = std::fs::create_dir_all(&dir);
                         match std::fs::copy(&p, dir.join(name)) {
-                            Ok(_) => self.show_toast(format!("Imported resource pack {name}"), EMERALD),
+                            Ok(_) => {
+                                self.refresh_content_cache();
+                                self.show_toast(format!("Imported resource pack {name}"), EMERALD);
+                            }
                             Err(e) => self.show_toast(format!("Import failed: {e}"), CORAL),
                         }
                     }
@@ -2686,6 +2787,7 @@ impl PcLauncherApp {
                 if !name.contains('/') && !name.contains('\\') {
                     let p = self.home.join("horizon-mods").join(&name);
                     let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+                    self.refresh_content_cache();
                     self.show_toast(if ok { format!("Deleted {name}") } else { format!("Could not delete {name}") }, if ok { SKY } else { CORAL });
                 }
             }
@@ -2699,6 +2801,7 @@ impl PcLauncherApp {
                         opts.resource_packs.retain(|x| x != &format!("file/{name}"));
                         opts.save(&opt_path);
                     }
+                    self.refresh_content_cache();
                     self.show_toast(if ok { format!("Deleted {name}") } else { format!("Could not delete {name}") }, if ok { SKY } else { CORAL });
                 }
             }
@@ -2715,6 +2818,7 @@ impl PcLauncherApp {
                     opts.save(&opt_path);
                     self.show_toast(format!("Enabled {name}"), EMERALD);
                 }
+                self.cached_enabled_packs = opts.resource_packs;
             }
             ClickAct::MovePack(name, dir) => {
                 let opt_path = self.home.join("options.txt");
@@ -2734,6 +2838,7 @@ impl PcLauncherApp {
                         }
                     }
                 }
+                self.cached_enabled_packs = opts.resource_packs;
             }
             ClickAct::StoreKind(k) => {
                 self.store.kind = k;
@@ -2753,7 +2858,12 @@ impl PcLauncherApp {
             }
             ClickAct::StoreUninstall(id) => {
                 match freedom_pc::store::uninstall(&self.home, &id) {
-                    Ok(msg) => self.show_toast(msg, EMERALD),
+                    Ok(msg) => {
+                        self.refresh_store_records_cache();
+                        self.refresh_content_cache();
+                        self.refresh_shader_packs();
+                        self.show_toast(msg, EMERALD);
+                    }
                     Err(e) => self.show_toast(e, CORAL),
                 }
             }
@@ -2807,6 +2917,11 @@ impl PcLauncherApp {
                         self.instance_input.clear();
                         self.focus = EditField::None;
                         self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.cached_active_instance_id = id;
+                        self.refresh_shader_packs();
+                        self.refresh_content_cache();
+                        self.refresh_store_records_cache();
+                        self.refresh_skins_cache();
                         self.show_toast("Instance switched", EMERALD);
                     }
                     Err(e) => self.show_toast(e, CORAL),
@@ -2822,6 +2937,11 @@ impl PcLauncherApp {
                             self.cfg = PcConfig::load(&self.home);
                         }
                         self.instances = horizon_client::instances::ensure(&self.root_home);
+                        self.cached_active_instance_id = new_active;
+                        self.refresh_shader_packs();
+                        self.refresh_content_cache();
+                        self.refresh_store_records_cache();
+                        self.refresh_skins_cache();
                         self.show_toast("Instance deleted", SKY);
                     }
                     Err(e) => self.show_toast(e, CORAL),
@@ -2830,7 +2950,10 @@ impl PcLauncherApp {
             ClickAct::InstanceOpenFolder => freedom_pc::open_folder(&self.home),
             ClickAct::OpenModsDir => freedom_pc::open_folder(&self.home.join("horizon-mods")),
             ClickAct::OpenPacksDir => freedom_pc::open_folder(&self.home.join("resourcepacks")),
-            ClickAct::SetSkinGroup(i) => self.skin_group = i.min(SKIN_GROUPS.len() - 1),
+            ClickAct::SetSkinGroup(i) => {
+                self.skin_group = i.min(SKIN_GROUPS.len() - 1);
+                self.refresh_skins_cache();
+            }
             ClickAct::SelectSkin(id) => {
                 self.cfg.skin_id = id.clone();
                 self.cfg.save(&self.home);
@@ -2903,22 +3026,33 @@ impl PcLauncherApp {
             }
             ClickAct::ApplyMaxFpsPreset => {
                 let low_ram = freedom_pc::is_low_ram_pc();
+                let integrated = self.active_gpu_is_integrated();
                 self.cfg.graphics_api = "auto".to_owned();
                 self.cfg.shader_pack = String::new();
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 // Keep 100% native scale so desktop OpenGL/iGPUs skip the offscreen world_post FBO pass.
                 self.cfg.render_scale = 100;
-                self.cfg.present_mode = "immediate".to_owned();
-                self.cfg.max_fps = 0;
+                if low_ram || integrated {
+                    self.cfg.present_mode = "fifo".to_owned();
+                    self.cfg.max_fps = if low_ram { 60 } else { 120 };
+                } else {
+                    self.cfg.present_mode = "immediate".to_owned();
+                    self.cfg.max_fps = 0;
+                }
                 self.cfg.render_distance = if low_ram { 5 } else { 8 };
                 self.cfg.simulation_distance = if low_ram { 5 } else { 8 };
-                self.cfg.entity_culling = false;
-                self.cfg.shadow_cache = false;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 4;
+                self.cfg.perf_profile_version = 5;
                 self.cfg.save(&self.home);
-                self.show_toast("MAX FPS enabled (Vanilla, 100% Native, Immediate, Uncapped)", EMERALD);
+                let msg = if low_ram || integrated {
+                    format!("MAX FPS safe mode (Vanilla, FIFO, {} FPS cap)", self.cfg.max_fps)
+                } else {
+                    "MAX FPS enabled (Vanilla, 100% Native, Immediate, Uncapped)".to_owned()
+                };
+                self.show_toast(msg, EMERALD);
             }
             ClickAct::ApplyLowRamPreset => {
                 self.cfg.graphics_api = "auto".to_owned();
@@ -2926,19 +3060,19 @@ impl PcLauncherApp {
                 self.cfg.shader_tier = 0;
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
-                // Keep 100% native scale + Auto pacing + Vanilla (no FBO/shader/Fifo-cliff overhead on 4GB iGPUs).
+                // Keep 100% native scale + FIFO 60 FPS + Vanilla (prevents stalls on 4-6 GB iGPUs).
                 self.cfg.render_scale = 100;
-                self.cfg.present_mode = "auto".to_owned();
-                self.cfg.max_fps = 0;
+                self.cfg.present_mode = "fifo".to_owned();
+                self.cfg.max_fps = 60;
                 self.cfg.render_distance = 5;
                 self.cfg.simulation_distance = 5;
-                self.cfg.entity_culling = false;
-                self.cfg.shadow_cache = false;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 4;
+                self.cfg.perf_profile_version = 5;
                 self.cfg.save(&self.home);
-                self.show_toast("Applied 4 GB Safe Preset (Vanilla, 100% Native, Auto, RD 5)", EMERALD);
+                self.show_toast("Applied 4-6 GB Safe Preset (Vanilla, 100% Native, FIFO 60 FPS, RD 5)", EMERALD);
             }
             ClickAct::ApplyAutoPreset => {
                 let ram_gb = Self::hardware_ram_gb();
@@ -2968,24 +3102,31 @@ impl PcLauncherApp {
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.render_scale = 100;
-                self.cfg.present_mode = "auto".to_owned();
-                self.cfg.max_fps = 0;
+                self.cfg.present_mode = "fifo".to_owned();
+                self.cfg.max_fps = if low_ram { 60 } else { 120 };
                 self.cfg.render_distance = if low_ram { 6 } else { 8 };
                 self.cfg.simulation_distance = if low_ram { 6 } else { 8 };
-                self.cfg.entity_culling = false;
-                self.cfg.shadow_cache = false;
+                self.cfg.entity_culling = true;
+                self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 4;
+                self.cfg.perf_profile_version = 5;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
-                self.show_toast("Smooth iGPU mode (Auto Pacing, Fast Shader, 100% Native)", EMERALD);
+                let msg = format!(
+                    "Smooth iGPU mode (Vanilla, FIFO {} FPS cap, 100% Native)",
+                    self.cfg.max_fps
+                );
+                self.show_toast(msg, EMERALD);
             }
             ClickAct::CycleMicDevice => {
                 if self.mic_devices.is_empty() {
-                    self.mic_devices = voice::list_input_devices();
-                }
-                if self.mic_devices.is_empty() {
-                    self.show_toast("No microphone detected on this system", ACCENT);
+                    let mic_tx = self.mic_tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("freedom-pc-mics".into())
+                        .spawn(move || {
+                            let _ = mic_tx.send(voice::list_input_devices());
+                        });
+                    self.show_toast("Scanning microphones in background...", ACCENT);
                 } else {
                     let cur = self.mic_devices.iter().position(|d| d == &self.cfg.mic_device);
                     let next = match cur {
@@ -3185,6 +3326,7 @@ impl PcLauncherApp {
                     self.faces.clear();
                     self.cfg.skin_id = id.clone();
                     self.cfg.save(&self.home);
+                    self.refresh_skins_cache();
                     if let Ok(bytes) = skins::apply_active_skin(&self.home, &self.cfg.username, &id, &self.cfg.skin_model) {
                         self.sync_skin_bg(bytes);
                     }
@@ -3256,8 +3398,9 @@ impl PcLauncherApp {
                     r.info.driver.clone(),
                 )
             };
-            // Windows AMD integrated GPU (Radeon(TM) Graphics / Vega / APU): auto-select
-            // DX12 + FIFO (capped 120 FPS) on the next launch when the user kept Auto.
+            // Windows AMD / Intel integrated GPUs: persist detected GPU name and safe
+            // FIFO pacing asynchronously (never block the render thread with disk I/O).
+            let mut gpu_profile_patch: Option<serde_json::Value> = None;
             if cfg!(windows)
                 && self.cfg.graphics_api == "auto"
                 && freedom_pc::gpu_name_is_amd_integrated(&gpu_name)
@@ -3266,19 +3409,34 @@ impl PcLauncherApp {
                     .and_then(|v| v.as_str())
                     .is_none()
             {
-                freedom_pc::update_gpu_profile(
-                    &self.home,
-                    serde_json::json!({
-                        "prefer_backend": "dx12",
-                        "present_mode": "fifo",
-                        "auto_detected": true,
-                        "gpu": gpu_name,
-                    }),
-                );
+                gpu_profile_patch = Some(serde_json::json!({
+                    "prefer_backend": "dx12",
+                    "present_mode": "fifo",
+                    "auto_detected": true,
+                    "gpu": gpu_name,
+                }));
                 self.show_toast(
                     "AMD iGPU detected: DX12 + VSync (120 FPS cap) set for next launch",
                     SKY,
                 );
+            } else if freedom_pc::should_default_fifo(&gpu_name, &backend_str) {
+                gpu_profile_patch = Some(serde_json::json!({
+                    "present_mode": "fifo",
+                    "auto_detected": true,
+                    "gpu": gpu_name,
+                }));
+            } else if !gpu_name.trim().is_empty() {
+                gpu_profile_patch = Some(serde_json::json!({
+                    "gpu": gpu_name,
+                }));
+            }
+            if let Some(patch) = gpu_profile_patch {
+                let home = self.home.clone();
+                let _ = std::thread::Builder::new()
+                    .name("freedom-pc-gpu-profile".into())
+                    .spawn(move || {
+                        freedom_pc::update_gpu_profile(&home, patch);
+                    });
             }
             log::info!(
                 "[FreedomPC] v{LAUNCHER_VERSION} backend={backend_str} gpu=\"{gpu_name}\" driver=\"{driver_str}\" shader=\"{}\" ram_mb={} total_ram_mb={}",

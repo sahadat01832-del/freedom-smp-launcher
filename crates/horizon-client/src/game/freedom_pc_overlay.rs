@@ -853,6 +853,7 @@ impl Game<'_> {
                     )
                 };
                 let home = self.freedom_pc.home.clone();
+                let mut gpu_profile_patch: Option<serde_json::Value> = None;
                 if stall_trigger && gap >= Duration::from_secs(3) {
                     let count = PC_STALL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                     if count >= 2 {
@@ -875,7 +876,7 @@ impl Game<'_> {
                         if !prefer.is_empty() {
                             patch["prefer_backend"] = serde_json::Value::String(prefer.to_owned());
                         }
-                        freedom_pc::update_gpu_profile(&home, patch);
+                        gpu_profile_patch = Some(patch);
                     }
                 }
                 let host = self.freedom_pc.cfg.security_udp_host.clone();
@@ -890,6 +891,9 @@ impl Game<'_> {
                 let _ = std::thread::Builder::new()
                     .name("freedom-pc-autolog".into())
                     .spawn(move || {
+                        if let Some(patch) = gpu_profile_patch {
+                            freedom_pc::update_gpu_profile(&home, patch);
+                        }
                         let perf = horizon_client::perf_telemetry::latest_snapshot_json();
                         let _ = net_api::auto_upload_session_log(
                             &home, &host, port, &user, &gpu, &backend, &shader, kind, &summary, rd,

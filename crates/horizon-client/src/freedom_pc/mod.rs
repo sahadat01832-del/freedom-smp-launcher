@@ -17,8 +17,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.21";
-pub const LAUNCHER_VERSION_CODE: u32 = 74;
+pub const LAUNCHER_VERSION: &str = "3.0.22";
+pub const LAUNCHER_VERSION_CODE: u32 = 75;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -82,6 +82,20 @@ pub fn gpu_name_is_integrated(name: &str) -> bool {
     ]
     .iter()
     .any(|k| n.contains(k))
+}
+
+/// Classify Intel HD / UHD / Iris integrated GPUs that stutter or stall under
+/// uncapped Immediate present mode on Windows/OpenGL.
+pub fn gpu_name_is_intel_hd(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("intel")
+        && (n.contains("hd graphics") || n.contains("uhd graphics") || n.contains("iris"))
+}
+
+/// True when the system should default to FIFO + capped FPS rather than uncapped Auto/Immediate.
+pub fn should_default_fifo(gpu_name: &str, api: &str) -> bool {
+    let api_low = api.trim().to_ascii_lowercase();
+    is_low_ram_pc() || gpu_name_is_intel_hd(gpu_name) || api_low == "opengl" || api_low == "gl"
 }
 
 /// Windows AMD integrated GPUs (Radeon(TM) Graphics / Vega / APU) are stable on
@@ -205,9 +219,13 @@ impl Default for PcConfig {
             bloom: false,
             fog_density: 1.0,
             graphics_api: "auto".to_owned(),
-            present_mode: "auto".to_owned(),
+            present_mode: if low_ram {
+                "fifo".to_owned()
+            } else {
+                "auto".to_owned()
+            },
             render_scale: 100,
-            max_fps: 0,
+            max_fps: if low_ram { 60 } else { 0 },
             render_distance: if low_ram { 6 } else { 8 },
             simulation_distance: if low_ram { 6 } else { 8 },
             pipeline_cache: true,
@@ -217,7 +235,7 @@ impl Default for PcConfig {
             visual_polish: false,
             nameplate_hud: true,
             show_floating_hub_btn: true,
-            perf_profile_version: 4,
+            perf_profile_version: 5,
             show_xyz_hud: true,
             show_fps_pill: true,
             show_corner_minimap: !low_ram,
@@ -256,28 +274,34 @@ impl PcConfig {
         // Adaptive GPU profile: a backend demoted by the freeze watchdog or a
         // probed backend choice takes effect while the user keeps Auto.
         let profile = read_gpu_profile(home);
-        if cfg.graphics_api == "auto"
+        let low_ram = is_low_ram_pc();
+        let gpu_hint = profile["gpu"].as_str().unwrap_or("");
+        let integrated = gpu_name_is_integrated(gpu_hint);
+        if profile["startup_safe_mode"].as_bool() == Some(true) {
+            cfg.graphics_api = "opengl".to_owned();
+            cfg.present_mode = "fifo".to_owned();
+            if cfg.max_fps == 0 || cfg.max_fps > 60 {
+                cfg.max_fps = 60;
+            }
+        } else if cfg.graphics_api == "auto"
             && let Some(be) = profile["prefer_backend"].as_str()
             && !be.trim().is_empty()
         {
             cfg.graphics_api = be.to_owned();
         }
-        if cfg.present_mode == "auto"
-            && profile["present_mode"].as_str() == Some("fifo")
-        {
+        let safe_fifo = should_default_fifo(gpu_hint, &cfg.graphics_api);
+        if cfg.present_mode == "auto" && profile["present_mode"].as_str() == Some("fifo") {
             cfg.present_mode = "fifo".to_owned();
             if cfg.max_fps == 0 {
-                cfg.max_fps = 120;
+                cfg.max_fps = if low_ram { 60 } else { 120 };
             }
         }
-        // One-time migration to v3.0.3 safe PC defaults: Auto present mode
-        // (avoids OpenGL Fifo 30/15 FPS cliffs), 100% native scale on all PCs (avoids offscreen
-        // world_post FBO overhead on low-RAM iGPUs), and upstream culling/shadow_cache defaults.
-        if cfg.perf_profile_version < 4 {
-            if cfg.present_mode == "fifo" || (cfg.present_mode == "mailbox" && cfg.max_fps == 0) {
-                cfg.present_mode = "auto".to_owned();
-            }
-            if cfg.render_scale == 75 && is_low_ram_pc() {
+        // One-time migration to v5 safe PC defaults (v3.0.22):
+        // - Never let legacy perf_profile_version < 4 overwrite FIFO to Auto/Immediate
+        //   or disable entity_culling / shadow_cache (fixed 4GB / Intel HD 4000 stalls).
+        // - Default <=6GB RAM, Intel HD, or OpenGL PCs to FIFO + 60 FPS (120 on >6GB iGPUs).
+        if cfg.perf_profile_version < 5 {
+            if cfg.render_scale == 75 && low_ram {
                 cfg.render_scale = 100;
             }
             if cfg.perf_profile_version < 3 {
@@ -295,9 +319,29 @@ impl PcConfig {
                     cfg.bloom = false;
                 }
             }
-            cfg.entity_culling = false;
-            cfg.shadow_cache = false;
-            cfg.perf_profile_version = 4;
+            cfg.entity_culling = true;
+            cfg.shadow_cache = true;
+            if safe_fifo {
+                if cfg.present_mode == "auto" || cfg.present_mode == "immediate" {
+                    cfg.present_mode = "fifo".to_owned();
+                }
+                if cfg.max_fps == 0 || (low_ram && cfg.max_fps > 60) {
+                    cfg.max_fps = if low_ram { 60 } else { 120 };
+                }
+            } else if integrated && (cfg.present_mode == "auto" || cfg.present_mode == "immediate") {
+                cfg.present_mode = "fifo".to_owned();
+                if cfg.max_fps == 0 {
+                    cfg.max_fps = 120;
+                }
+            }
+            cfg.perf_profile_version = 5;
+        }
+        // Even on v5+, never leave Auto resolving to uncapped Immediate on low-RAM / Intel HD / OpenGL PCs.
+        if (safe_fifo || integrated) && cfg.present_mode == "auto" {
+            cfg.present_mode = "fifo".to_owned();
+            if cfg.max_fps == 0 {
+                cfg.max_fps = if low_ram { 60 } else { 120 };
+            }
         }
         cfg.sanitize();
         cfg
@@ -1102,10 +1146,10 @@ pub fn build_device_specs_json(
     })
 }
 
-/// True when running on a low-memory PC (<= 5 GB total RAM, e.g., 4 GB Windows laptops).
+/// True when running on a low-memory PC (<= 6 GB total RAM, e.g., 4-6 GB Windows laptops).
 pub fn is_low_ram_pc() -> bool {
     let total = system_total_ram_mb();
-    total > 0 && total <= 5120
+    total > 0 && total <= 6144
 }
 
 /// Human-readable OS label for Freedom Security Hub device/crash reports.
@@ -1154,12 +1198,13 @@ mod tests {
     fn desktop_config_clamps_bounds() {
         let mut cfg = PcConfig::default();
         assert_eq!(cfg.shader_pack, "");
-        assert_eq!(cfg.present_mode, "auto");
+        let expected_pm = if is_low_ram_pc() { "fifo" } else { "auto" };
+        assert_eq!(cfg.present_mode, expected_pm);
         assert_eq!(cfg.render_scale, 100);
         assert!(cfg.entity_culling);
         assert!(cfg.shadow_cache);
         assert!(cfg.enabled_mods.is_empty());
-        assert_eq!(cfg.perf_profile_version, 4);
+        assert_eq!(cfg.perf_profile_version, 5);
         assert_eq!(cfg.shader_style, 0);
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;

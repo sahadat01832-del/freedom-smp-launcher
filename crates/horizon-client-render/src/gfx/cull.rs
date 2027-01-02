@@ -359,8 +359,17 @@ impl Cull {
 
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
-    pub fn begin(&mut self, device: &wgpu::Device) -> bool {
-        let _ = device.poll(wgpu::PollType::Poll);
+    pub fn begin(
+        &mut self,
+        device: &wgpu::Device,
+        device_lost: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        if matches!(
+            super::poll_device(device, device_lost, wgpu::PollType::Poll),
+            Ok(None)
+        ) {
+            return false;
+        }
         for i in 0..READBACKS {
             let r = &mut self.readbacks[(self.next + i) % READBACKS];
             if r.state.load(Ordering::Acquire) != MAPPED {

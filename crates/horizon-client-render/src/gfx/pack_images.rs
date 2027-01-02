@@ -398,10 +398,17 @@ impl Dump {
             return;
         };
         buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }))
+        .is_err()
+        {
+            log::warn!("shader pack image {}: poll panicked (device lost)", self.name);
+            return;
+        }
         let Ok(data) = buffer.slice(..).get_mapped_range() else {
             return;
         };

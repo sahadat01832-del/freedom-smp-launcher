@@ -140,12 +140,19 @@ pub extern "system" fn freedom_native_set_show_coordinates(
     horizon_client::freedom_bridge::set_show_coordinates(enabled != 0);
 }
 
+const TRIM_MEMORY_RUNNING_MODERATE: i32 = 5;
+const TRIM_MEMORY_RUNNING_LOW: i32 = 10;
+const TRIM_MEMORY_RUNNING_CRITICAL: i32 = 15;
+const TRIM_MEMORY_COMPLETE: i32 = 80;
+
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeOnLowMemory")]
 pub extern "system" fn freedom_native_on_low_memory(
     _env: jni::JNIEnv<'_>,
     _class: jni::objects::JObject<'_>,
 ) {
-    horizon_client::freedom_bridge::trigger_memory_trim(15);
+    let _ = horizon_client::memory_governor::notify_memory_pressure(TRIM_MEMORY_COMPLETE);
+    log::warn!("Android onLowMemory() received; triggering aggressive cache and chunk trim");
+    horizon_client::freedom_bridge::trigger_memory_trim(TRIM_MEMORY_COMPLETE);
 }
 
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeTrimMemory")]
@@ -154,7 +161,27 @@ pub extern "system" fn freedom_native_trim_memory(
     _class: jni::objects::JObject<'_>,
     level: jni::sys::jint,
 ) {
-    horizon_client::freedom_bridge::trigger_memory_trim(level);
+    if level < TRIM_MEMORY_RUNNING_MODERATE {
+        return;
+    }
+    // Pass the raw Android level to memory_governor so arena caps step down
+    // proportionally (RUNNING_LOW=10 vs RUNNING_CRITICAL=15+), and immediately
+    // gate mesh-pool/audio eviction from the JNI thread.
+    let aggressive = horizon_client::memory_governor::notify_memory_pressure(level);
+    // Escalate TRIM_MEMORY_RUNNING_LOW (10) and higher (RUNNING_CRITICAL/UI_HIDDEN/
+    // BACKGROUND/MODERATE/COMPLETE) to aggressive trimming so stale chunks beyond
+    // radius+1, minimap, OIT/TAA/frame_scale targets, and upload staging buffers
+    // are dropped before LMKD/RMS hits the 730-895 MB OOM zone.
+    let effective = if aggressive || level >= TRIM_MEMORY_RUNNING_LOW {
+        let escalated = level.max(TRIM_MEMORY_RUNNING_CRITICAL);
+        log::warn!(
+            "Android onTrimMemory(level={level}) escalated to aggressive trim (effective={escalated})"
+        );
+        escalated
+    } else {
+        level
+    };
+    horizon_client::freedom_bridge::trigger_memory_trim(effective);
 }
 
 #[unsafe(export_name = "Java_dev_horizon_android_HorizonActivity_nativeSetTargetFps")]

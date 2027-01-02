@@ -271,6 +271,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
         try {
             boolean isBudget = org.freedomsmp.client.FreedomGraphicsProbe.isBudgetDevice(this);
             boolean isLowRam4Gb = org.freedomsmp.client.FreedomGraphicsProbe.isLowRamOrPowerVr(this);
+            boolean isConstrainedMaliG57 = org.freedomsmp.client.FreedomGraphicsProbe.isConstrainedMaliG57Device(this);
             boolean isSafeMode = org.freedomsmp.client.FreedomGraphicsProbe.isSafeUltraLowMode(this);
             String backendOverride = org.freedomsmp.client.FreedomGraphicsProbe.getBackendOverride(this);
 
@@ -290,7 +291,7 @@ public final class HorizonActivity extends android.app.NativeActivity {
             long totalRamMb = org.freedomsmp.client.FreedomGraphicsProbe.getTotalRamMb(this);
             int cores = Runtime.getRuntime().availableProcessors();
             int workerThreads;
-            if (isSafeMode || isLowRam4Gb) {
+            if (isSafeMode || isLowRam4Gb || isConstrainedMaliG57) {
                 workerThreads = 2;
             } else if (totalRamMb >= 7500L && cores >= 8
                     && freedomTier == org.freedomsmp.client.FreedomGraphicsProbe.TIER_1_VULKAN_FAST) {
@@ -346,6 +347,10 @@ public final class HorizonActivity extends android.app.NativeActivity {
             android.system.Os.setenv("FREEDOM_DISPLAY_HZ", String.valueOf(displayHz), true);
             android.system.Os.setenv("FREEDOM_RENDER_DISTANCE",
                     String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderDistancePref(this)), true);
+            android.system.Os.setenv("FREEDOM_SIMULATION_DISTANCE",
+                    String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getSimulationDistancePref(this)), true);
+            android.system.Os.setenv("FREEDOM_ZERO_EXTRA_FBO",
+                    org.freedomsmp.client.FreedomGraphicsProbe.requiresZeroExtraFbos(this) ? "1" : "0", true);
             // Restore the saved built-in shader across relaunches ("" = OFF).
             // Sync any quick-toggle made inside the pre-game Rust launcher.
             String savedShader = org.freedomsmp.client.FreedomGraphicsProbe.getActiveShader(this);
@@ -395,9 +400,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
             // emergency only (<=3.5GB or Safe Mode) — budget Vulkan keeps 2.
             boolean oomEmergency = isSafeMode || (totalRamMb > 0 && totalRamMb <= 3500L);
             android.system.Os.setenv("FREEDOM_OOM_EMERGENCY", oomEmergency ? "1" : "0", true);
-            if (isLowRam4Gb || isSafeMode) {
+            if (isLowRam4Gb || isSafeMode || isConstrainedMaliG57) {
                 android.system.Os.setenv("FREEDOM_LOW_RAM_BUDGET", "1", true);
-                // Keep <=4.2GB/PowerVR phones within safe RSS thresholds (~500 MB)
+                // Keep <=4.2GB/PowerVR/Mali-G57 r41p0/TECNO KL4 phones within safe RSS thresholds
                 // by capping default max chunks to 4 (3 in safe mode).
                 android.system.Os.setenv("FREEDOM_MAX_CHUNKS", isSafeMode ? "3" : "4", true);
                 android.system.Os.setenv("FREEDOM_TARGET_FPS", String.valueOf(targetFps), true);

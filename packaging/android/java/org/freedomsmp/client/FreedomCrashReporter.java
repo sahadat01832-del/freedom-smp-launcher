@@ -35,6 +35,7 @@ public final class FreedomCrashReporter {
     private static final String KEY_LAUNCH_IN_PROGRESS = "launch_in_progress";
     private static final String KEY_LAST_SHOWN_TS = "last_shown_crash_ts";
     private static final String KEY_LAST_QUEUED_FILE_TS = "last_queued_file_ts";
+    private static final String KEY_LAST_VK_FALLBACK_FILE_TS = "last_vk_fallback_file_ts";
     private static final String KEY_LAST_EXIT_TS = "last_exit_info_ts";
     private static final int MAX_PENDING_REPORTS = 10;
     private static final int MAX_LOG_CHARS = 14_000;
@@ -134,9 +135,16 @@ public final class FreedomCrashReporter {
             }
             SharedPreferences sp = ctx.getApplicationContext()
                     .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            long modMs = file.lastModified();
+            if (modMs > sp.getLong(KEY_LAST_VK_FALLBACK_FILE_TS, 0L)) {
+                String text = readLastCrash(ctx);
+                if (!text.isEmpty() && isVulkanDeviceLostPanic(text)) {
+                    applyVulkanFallbackIfNeeded(ctx, modMs, text);
+                }
+            }
             boolean crashedBeforeFirstFrame = sp.getBoolean(KEY_LAUNCH_IN_PROGRESS, false);
             long lastShown = sp.getLong(KEY_LAST_SHOWN_TS, 0L);
-            return crashedBeforeFirstFrame || file.lastModified() > lastShown;
+            return crashedBeforeFirstFrame || modMs > lastShown;
         } catch (Throwable ignored) {
             return false;
         }
@@ -225,6 +233,9 @@ public final class FreedomCrashReporter {
                 String text = readLastCrash(ctx);
                 if (text.isEmpty()) return;
                 String crashType = text.contains("JAVA UNCAUGHT") ? "JAVA_CRASH" : "RUST_PANIC";
+                if ("RUST_PANIC".equals(crashType) && isVulkanDeviceLostPanic(text)) {
+                    applyVulkanFallbackIfNeeded(ctx, modMs, text);
+                }
                 String summary = extractSummary(text, crashType);
                 String reportId = "file_" + (modMs / 1000L) + "_" + Math.abs(text.hashCode());
                 JSONObject report = buildBaseReport(ctx, reportId, modMs / 1000L, crashType, 0, summary, text);
@@ -232,6 +243,33 @@ public final class FreedomCrashReporter {
                 sp.edit().putLong(KEY_LAST_QUEUED_FILE_TS, modMs).apply();
             } catch (Throwable err) {
                 Log.w(TAG, "queueCrashFileIfNeeded failed: " + err);
+            }
+        }
+    }
+
+    private static boolean isVulkanDeviceLostPanic(String text) {
+        if (text == null || text.isEmpty() || text.contains("JAVA UNCAUGHT")) {
+            return false;
+        }
+        String lower = text.toLowerCase(Locale.ROOT);
+        return lower.contains("parent device is lost")
+                || lower.contains("device::poll")
+                || lower.contains("device is lost");
+    }
+
+    private static void applyVulkanFallbackIfNeeded(Context ctx, long modMs, String text) {
+        synchronized (QUEUE_LOCK) {
+            try {
+                SharedPreferences sp = ctx.getApplicationContext()
+                        .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                if (modMs <= sp.getLong(KEY_LAST_VK_FALLBACK_FILE_TS, 0L)) {
+                    return;
+                }
+                String reason = extractSummary(text, "Parent device is lost");
+                FreedomGraphicsProbe.recordVulkanDeviceLostCrash(ctx, reason);
+                sp.edit().putLong(KEY_LAST_VK_FALLBACK_FILE_TS, modMs).commit();
+            } catch (Throwable err) {
+                Log.w(TAG, "applyVulkanFallbackIfNeeded failed: " + err);
             }
         }
     }

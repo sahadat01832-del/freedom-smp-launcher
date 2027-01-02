@@ -305,6 +305,12 @@ impl MeshPool {
     fn put(&mut self, mut mesh: SectionMesh) -> Option<SectionMesh> {
         let bytes = mesh.capacity_bytes();
         #[cfg(target_os = "android")]
+        if crate::memory_governor::should_trim_aggressively(
+            crate::memory_governor::current_trim_level(),
+        ) {
+            return Some(mesh);
+        }
+        #[cfg(target_os = "android")]
         let budget = crate::android_runtime::mesh_cache_budget();
         #[cfg(not(target_os = "android"))]
         let budget: usize = 16 << 20;

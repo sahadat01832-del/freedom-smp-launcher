@@ -115,6 +115,10 @@ pub fn set_texture_budget(mib: u32) {
         0 => DEFAULT_TEXTURE_BUDGET,
         mib => u64::from(mib) << 20,
     };
+    #[cfg(target_os = "android")]
+    let bytes = bytes.min(crate::memory_governor::sprite_texture_budget_bytes(
+        crate::memory_governor::total_ram_mb(),
+    ));
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 /// Whether resource loads read the resource packs' LabPBR maps (`set_labpbr_maps`).
@@ -246,6 +250,10 @@ impl Sprites {
         let largest = self.native.iter().map(|n| n.0).max().unwrap_or(SPRITE_SIZE);
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
         let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        let budget = budget.min(crate::memory_governor::sprite_texture_budget_bytes(
+            crate::memory_governor::total_ram_mb(),
+        ));
         let size = side_within(largest, layers, budget);
         if pixels {
             log::info!(

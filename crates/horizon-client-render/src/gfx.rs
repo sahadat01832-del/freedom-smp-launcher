@@ -1480,9 +1480,11 @@ fn backend_order(api: GraphicsApi, os: &str, wgpu_backend: bool) -> Vec<wgpu::Ba
             }
         }
         GraphicsApi::Auto => vec![Backends::VULKAN, Backends::GL],
-        GraphicsApi::Dx12 if windows => vec![Backends::DX12],
-        GraphicsApi::Vulkan | GraphicsApi::Dx12 => vec![Backends::VULKAN],
-        GraphicsApi::OpenGl => vec![Backends::GL],
+        GraphicsApi::Dx12 if windows => vec![Backends::DX12, Backends::VULKAN, Backends::GL],
+        GraphicsApi::Vulkan if windows => vec![Backends::VULKAN, Backends::DX12, Backends::GL],
+        GraphicsApi::OpenGl if windows => vec![Backends::GL, Backends::DX12, Backends::VULKAN],
+        GraphicsApi::Vulkan | GraphicsApi::Dx12 => vec![Backends::VULKAN, Backends::GL],
+        GraphicsApi::OpenGl => vec![Backends::GL, Backends::VULKAN],
     }
 }
 fn backends_name(backends: wgpu::Backends) -> &'static str {
@@ -2000,8 +2002,66 @@ async fn open_backend(
                 log::warn!(
                     "Horizon renderer: the graphics device was lost ({reason:?}: {message})"
                 );
-                lost.store(true, std::sync::atomic::Ordering::Relaxed);
+                lost.store(true, std::sync::atomic::Ordering::Release);
             });
+            let uncaptured_lost = device_lost.clone();
+            device.on_uncaptured_error(Arc::new(move |error| match error {
+                wgpu::Error::OutOfMemory { source } => {
+                    let message = source.to_string();
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("device is lost")
+                        || lower.contains("device lost")
+                        || lower.contains("devicelost")
+                    {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU OOM reports lost device ({message})"
+                        );
+                        uncaptured_lost.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU out-of-memory error ({message})"
+                        );
+                    }
+                }
+                wgpu::Error::Validation {
+                    source: _,
+                    description,
+                } => {
+                    let lower = description.to_ascii_lowercase();
+                    if lower.contains("device is lost")
+                        || lower.contains("device lost")
+                        || lower.contains("devicelost")
+                    {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU validation error reports lost device ({description})"
+                        );
+                        uncaptured_lost.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU validation error ({description})"
+                        );
+                    }
+                }
+                wgpu::Error::Internal {
+                    source,
+                    description,
+                } => {
+                    let lower = description.to_ascii_lowercase();
+                    if lower.contains("device is lost")
+                        || lower.contains("device lost")
+                        || lower.contains("devicelost")
+                    {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU internal error reports lost device ({description}: {source})"
+                        );
+                        uncaptured_lost.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        log::warn!(
+                            "Horizon renderer: uncaptured GPU internal error ({description}: {source})"
+                        );
+                    }
+                }
+            }));
             Ok(Opened {
                 instance,
                 surface,
@@ -2026,6 +2086,35 @@ const NO_GPU_DRIVER: &str = "No Metal graphics device found";
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
+/// Polls a wgpu device safely without panicking when the GPU device is lost.
+/// Returns `Ok(None)` when `device_lost` is already set or polling detects a
+/// lost device (avoiding `wgpu-core`'s fatal `Device::poll: Parent device is lost` panic).
+pub(super) fn poll_device(
+    device: &wgpu::Device,
+    device_lost: &std::sync::atomic::AtomicBool,
+    poll_type: wgpu::PollType,
+) -> std::result::Result<Option<wgpu::PollStatus>, String> {
+    if device_lost.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(None);
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(poll_type))) {
+        Ok(Ok(status)) => Ok(Some(status)),
+        Ok(Err(e)) => {
+            if device_lost.load(std::sync::atomic::Ordering::Acquire) {
+                Ok(None)
+            } else {
+                Err(e.to_string())
+            }
+        }
+        Err(_) => {
+            device_lost.store(true, std::sync::atomic::Ordering::Release);
+            log::warn!(
+                "Horizon renderer: graphics device poll panicked (likely device lost); marking device lost"
+            );
+            Ok(None)
+        }
+    }
+}
 /// Logs a step of the renderer's start, for a native crash in the graphics
 /// driver: it leaves no panic or crash report, so the log's last line is the
 /// only sign of where the game stopped. The log file is written unbuffered;
@@ -2186,7 +2275,10 @@ impl Renderer {
             log::info!("Horizon: {split} block textures per array (the GPU's limit)");
         }
         #[cfg(target_os = "android")]
-        crate::android_runtime::configure_atlas_limit(device.limits().max_texture_dimension_2d);
+        crate::android_runtime::configure_atlas_limit(crate::memory_governor::hud_atlas_limit(
+            crate::memory_governor::total_ram_mb(),
+            device.limits().max_texture_dimension_2d,
+        ));
         let info = adapter.get_info();
         let pipeline_cache = pipeline_cache::PipelineCacheStore::create(&device, &info);
         crate::graphics::suggest_reduced_far_detail(crate::graphics::lod_capped(&info));
@@ -4455,7 +4547,11 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         if previous.suspended {
             return Err("cannot attach a renderer while the window is suspended".into());
         }
-        let _ = previous.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = poll_device(
+            &previous.device,
+            &previous.device_lost,
+            wgpu::PollType::wait_indefinitely(),
+        );
         previous.in_flight.clear();
         previous.release_surface();
         self.surface = previous
@@ -4488,7 +4584,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     pub fn suspend_surface(&mut self) {
         self.suspended = true;
         self.in_flight.clear();
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        let _ = poll_device(&self.device, &self.device_lost, wgpu::PollType::Poll);
         self.surface = None;
         self.spare_surface
             .get_mut()
@@ -4971,7 +5067,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         self.emission_stats = emission_stats;
         self.arena.prewarm(&self.device);
         self.queue.submit([]);
-        let _ = self.device.poll(wgpu::PollType::Poll);
+        let _ = poll_device(&self.device, &self.device_lost, wgpu::PollType::Poll);
         Ok(())
     }
     /// The world's depth, which occlusion culling's test and post effects may read.
@@ -6223,6 +6319,21 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
     /// Immediately releases unused GPU vertex/index arena pages, flat buffers,
     /// sorted index buffers, and completed staging uploads on Android memory pressure.
     pub fn trim_gpu_memory(&mut self, aggressive: bool) {
+        #[cfg(target_os = "android")]
+        if crate::memory_governor::target_budget_v2() {
+            let trim_level = if aggressive {
+                crate::memory_governor::current_trim_level().max(15)
+            } else {
+                crate::memory_governor::current_trim_level()
+            };
+            let cap = crate::memory_governor::effective_arena_budget_bytes(
+                crate::memory_governor::total_ram_mb(),
+                trim_level,
+            );
+            if cap > 0 {
+                self.arena.set_byte_budget(cap);
+            }
+        }
         // Compact first, flush queued copy commands, then trim emptied pages.
         self.compact_arena();
         if let Some(copies) = self.take_section_copies() {
@@ -6238,6 +6349,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         self.glb.trim(aggressive);
         if aggressive {
             self.oit = None;
+            self.mirror = None;
             // Phase 4 trim cascade: release TAA history, world target and the
             // scaled frame target too (all are recreated on demand).
             self.world_post.release_targets();
@@ -6246,7 +6358,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                 frame_scale.release();
             }
             self.invalidate_menu_blur();
-            let _ = self.device.poll(wgpu::PollType::Poll);
+            let _ = poll_device(&self.device, &self.device_lost, wgpu::PollType::Poll);
             self.uploads.recall();
             self.section_uploads.recall();
         }
@@ -6746,6 +6858,9 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         if self.suspended {
             return Ok(false);
         }
+        if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("the graphics device was lost".into());
+        }
         #[cfg(target_os = "android")]
         {
             // Fix C (v3.0.11): 1 in-flight frame ONLY for OOM emergency /
@@ -6755,14 +6870,24 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
             let max_in_flight =
                 max_in_flight_frames(oom_emergency(), self.config.present_mode);
             if self.in_flight.len() > max_in_flight {
-                let _ = self.device.poll(wgpu::PollType::Poll);
+                let _ = poll_device(&self.device, &self.device_lost, wgpu::PollType::Poll);
+                if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("the graphics device was lost".into());
+                }
             }
             while self.in_flight.len() > max_in_flight + 1 {
+                if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("the graphics device was lost".into());
+                }
                 let index = self.in_flight.pop_front();
-                let _ = self.device.poll(wgpu::PollType::Wait {
-                    submission_index: index,
-                    timeout: Some(std::time::Duration::from_millis(1)),
-                });
+                let _ = poll_device(
+                    &self.device,
+                    &self.device_lost,
+                    wgpu::PollType::Wait {
+                        submission_index: index,
+                        timeout: Some(std::time::Duration::from_millis(1)),
+                    },
+                );
             }
         }
         let started = Instant::now();
@@ -7422,7 +7547,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
                     && mirror.is_none()
                     && visible.len() >= c.min_sections
             })
-            .and_then(|cull| cull.begin(&self.device).then_some(cull));
+            .and_then(|cull| cull.begin(&self.device, &self.device_lost).then_some(cull));
         self.phase2_draws.clear();
         self.phase2_pages.clear();
         self.solid_runs.clear();
@@ -9748,7 +9873,7 @@ let pipeline_in = |layout: &wgpu::PipelineLayout,
         }
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(&self.queue);
-            timer.collect(&self.device, &mut self.gpu_times);
+            timer.collect(&self.device, &self.device_lost, &mut self.gpu_times);
         }
         if let Some(stages) = &mut self.gpu_stages {
             stages.submitted(&self.queue);
@@ -9897,13 +10022,25 @@ pub(crate) fn copy_frame(
 impl Renderer {
     /// No swapchain paces offscreen frames: keep two on the GPU at most.
     pub fn wait_in_flight(&mut self) {
+        if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+            self.in_flight.clear();
+            return;
+        }
         while self.in_flight.len() > 2 {
+            if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+                self.in_flight.clear();
+                return;
+            }
             let index = self.in_flight.pop_front();
             // Never block the CPU for long: a slow GPU frame must not freeze input.
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: index,
-                timeout: Some(std::time::Duration::from_millis(2)),
-            });
+            let _ = poll_device(
+                &self.device,
+                &self.device_lost,
+                wgpu::PollType::Wait {
+                    submission_index: index,
+                    timeout: Some(std::time::Duration::from_millis(2)),
+                },
+            );
         }
     }
     /// Compact read-only metrics for real-time bottleneck telemetry.
@@ -9957,13 +10094,22 @@ impl Renderer {
     }
     /// The pixels `copy_frame` read back into `buffer`, 4 bytes each, row after row.
     fn read_frame(&self, buffer: &wgpu::Buffer) -> Result<Vec<[u8; 4]>> {
+        if self.device_lost.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("the graphics device was lost".into());
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         buffer.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = sender.send(r);
         });
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| e.to_string())?;
+        if poll_device(
+            &self.device,
+            &self.device_lost,
+            wgpu::PollType::wait_indefinitely(),
+        )?
+        .is_none()
+        {
+            return Err("the graphics device was lost".into());
+        }
         receiver
             .recv()
             .map_err(|e| e.to_string())?
@@ -10772,15 +10918,30 @@ mod tests {
             order(GraphicsApi::Auto, "windows"),
             [Backends::VULKAN, Backends::DX12, Backends::GL]
         );
-        assert_eq!(order(GraphicsApi::Vulkan, "windows"), [Backends::VULKAN]);
-        assert_eq!(order(GraphicsApi::Dx12, "windows"), [Backends::DX12]);
-        assert_eq!(order(GraphicsApi::OpenGl, "windows"), [Backends::GL]);
+        assert_eq!(
+            order(GraphicsApi::Vulkan, "windows"),
+            [Backends::VULKAN, Backends::DX12, Backends::GL]
+        );
+        assert_eq!(
+            order(GraphicsApi::Dx12, "windows"),
+            [Backends::DX12, Backends::VULKAN, Backends::GL]
+        );
+        assert_eq!(
+            order(GraphicsApi::OpenGl, "windows"),
+            [Backends::GL, Backends::DX12, Backends::VULKAN]
+        );
         assert_eq!(
             order(GraphicsApi::Auto, "linux"),
             [Backends::VULKAN, Backends::GL]
         );
-        assert_eq!(order(GraphicsApi::Dx12, "linux"), [Backends::VULKAN]);
-        assert_eq!(order(GraphicsApi::OpenGl, "linux"), [Backends::GL]);
+        assert_eq!(
+            order(GraphicsApi::Dx12, "linux"),
+            [Backends::VULKAN, Backends::GL]
+        );
+        assert_eq!(
+            order(GraphicsApi::OpenGl, "linux"),
+            [Backends::GL, Backends::VULKAN]
+        );
         // WGPU_BACKEND picks the backends itself; macOS has Metal only.
         for api in GraphicsApi::ALL {
             assert_eq!(backend_order(api, "windows", true), [Backends::default()]);

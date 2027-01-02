@@ -246,8 +246,13 @@ impl GpuTimer {
         self.next = (slot + 1) % SLOTS;
     }
     /// GPU milliseconds of frames whose timestamps have arrived, oldest first.
-    pub fn collect(&mut self, device: &wgpu::Device, out: &mut Vec<f32>) {
-        let _ = device.poll(wgpu::PollType::Poll);
+    pub fn collect(
+        &mut self,
+        device: &wgpu::Device,
+        device_lost: &std::sync::atomic::AtomicBool,
+        out: &mut Vec<f32>,
+    ) {
+        let _ = super::poll_device(device, device_lost, wgpu::PollType::Poll);
         self.collect_ready(out);
     }
     /// Read completed mappings after the renderer has already polled the device.

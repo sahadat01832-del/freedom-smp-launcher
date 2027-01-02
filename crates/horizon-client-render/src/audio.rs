@@ -167,8 +167,11 @@ impl SoundCache {
         #[cfg(not(target_os = "android"))]
         let budget = CACHE_BYTES;
         // Playing channels own their Arc; eviction never interrupts a sound.
-        let strict =
-            cfg!(target_os = "android") && crate::android_runtime::cache_budget_overridden();
+        let strict = cfg!(target_os = "android")
+            && (crate::android_runtime::cache_budget_overridden()
+                || crate::memory_governor::should_trim_aggressively(
+                    crate::memory_governor::current_trim_level(),
+                ));
         while self.bytes > budget
             && (self.entries.len() > 1 || (strict && !self.entries.is_empty()))
         {

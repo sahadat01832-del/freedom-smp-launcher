@@ -18468,8 +18468,13 @@ impl Game<'_> {
                                             horizon_client::freedom_bridge::active_preset(),
                                         )
                                         .to_owned();
+                                        #[cfg(not(target_os = "android"))]
+                                        let default_app_ver =
+                                            horizon_client::freedom_pc::LAUNCHER_VERSION;
+                                        #[cfg(target_os = "android")]
+                                        let default_app_ver = "3.0.22";
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
-                                            .unwrap_or_else(|_| "3.0.8".to_owned());
+                                            .unwrap_or_else(|_| default_app_ver.to_owned());
                                         let state_lbl = if is_title {
                                             "TITLE_MENU".to_owned()
                                         } else {

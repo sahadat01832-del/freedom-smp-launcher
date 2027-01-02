@@ -2800,7 +2800,8 @@ public final class FreedomFloatingMenu {
 
     /** Evicts map/skin/economy caches cleanly when Android reports memory pressure. */
     public void onTrimMemory(int level) {
-        boolean aggressive = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        boolean aggressive = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
                 || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE;
         if (mapOverlay != null) {
             try { mapOverlay.trimMemory(aggressive); } catch (Throwable ignored) {}

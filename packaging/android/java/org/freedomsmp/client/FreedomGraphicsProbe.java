@@ -36,6 +36,7 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_LAST_GPU = "last_gpu";
     private static final String KEY_MODELS_QUALITY = "models_quality_3d";
     private static final String KEY_LAST_VENDOR = "last_vendor";
+    private static final String KEY_LAST_GL_VERSION = "last_gl_version";
     private static final String KEY_LAST_RAM_MB = "last_ram_mb";
     private static final String KEY_LAST_VULKAN_VER = "last_vulkan_ver";
     private static final String KEY_LAST_REFRESH_HZ = "last_refresh_hz";
@@ -46,6 +47,8 @@ public final class FreedomGraphicsProbe {
     private static final String KEY_LAST_SESSION_CLEAN_EXIT = "last_session_clean_exit";
     private static final String KEY_STARTUP_CRASH_COUNT = "startup_crash_count";
     private static final String KEY_VULKAN_CRASH_COUNT = "vulkan_startup_crash_count";
+    private static final String KEY_VULKAN_LOST_FALLBACK_AUTO = "vulkan_lost_fallback_auto";
+    private static final String KEY_VULKAN_LOST_REASON = "vulkan_lost_reason";
     private static final String KEY_BLACKLIST_APP_VERSION = "blacklist_app_version";
     private static final String KEY_LAST_SEEN_VERSION = "last_seen_version_code";
     private static final String KEY_SAFE_ULTRA_LOW_MODE = "safe_ultra_low_mode";
@@ -142,18 +145,24 @@ public final class FreedomGraphicsProbe {
             int blVersion = sp.getInt(KEY_BLACKLIST_APP_VERSION, 0);
             if (lastVersion != (int) version || blVersion != (int) version) {
                 // Any app update clears stale Vulkan blacklists & Safe Ultra-Low so
-                // updated builds get a fresh Vulkan test.
-                sp.edit()
+                // updated builds get a fresh Vulkan test. Only clear a GLES override
+                // that was installed automatically after a Vulkan device-lost crash.
+                SharedPreferences.Editor upEd = sp.edit()
                         .remove(KEY_BOOT_PENDING)
                         .remove(KEY_BLACKLIST_MASK)
+                        .remove(KEY_VULKAN_LOST_REASON)
                         .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
                         .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                         .putInt(KEY_STARTUP_CRASH_COUNT, 0)
                         .putInt(KEY_VULKAN_CRASH_COUNT, 0)
                         .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                         .putInt(KEY_LAST_SEEN_VERSION, (int) version)
-                        .putInt(KEY_BLACKLIST_APP_VERSION, (int) version)
-                        .apply();
+                        .putInt(KEY_BLACKLIST_APP_VERSION, (int) version);
+                if (sp.getBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, false)) {
+                    upEd.putString(KEY_BACKEND_OVERRIDE, "auto")
+                            .putBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, false);
+                }
+                upEd.apply();
             }
         } catch (Throwable ignored) {}
         int pending = sp.getInt(KEY_BOOT_PENDING, 0);
@@ -223,6 +232,7 @@ public final class FreedomGraphicsProbe {
         String[] gpuInfo = probeGpuEgl();
         String renderer = gpuInfo[0];
         String vendor = gpuInfo[1];
+        String glVersion = gpuInfo.length > 2 ? gpuInfo[2] : "";
         long ramMb = getTotalRamMb(ctx);
         int vulkanVer = getVulkanHardwareVersion(ctx);
         int maxHz = getMaxRefreshHz(ctx);
@@ -232,6 +242,7 @@ public final class FreedomGraphicsProbe {
         sp.edit()
                 .putString(KEY_LAST_GPU, renderer)
                 .putString(KEY_LAST_VENDOR, vendor)
+                .putString(KEY_LAST_GL_VERSION, glVersion)
                 .putLong(KEY_LAST_RAM_MB, ramMb)
                 .putInt(KEY_LAST_VULKAN_VER, vulkanVer)
                 .putInt(KEY_LAST_REFRESH_HZ, maxHz)
@@ -264,6 +275,7 @@ public final class FreedomGraphicsProbe {
         boolean lowRam4Gb = (ramMb > 0L && ramMb <= 4200L);
         boolean powerVr = isPowerVrGpu(renderer, vendor);
         boolean lowTierGpu = isLowTierGpu(renderer, vendor);
+        boolean constrainedMaliG57 = isConstrainedMaliG57Device(ctx, renderer, glVersion, ramMb);
         String gpuLower = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
         boolean maliBudget = gpuLower.contains("mali-g52") || gpuLower.contains("mali-g57");
         // Entry GPUs (Adreno 610/619, Mali-G31/T, Unisoc, Xclipse 5) ran at 9-16 FPS on
@@ -271,7 +283,7 @@ public final class FreedomGraphicsProbe {
         // Start them on Low (6 chunks, 75%, fast leaves, no entity shadows) instead.
         boolean entryGpu = lowTierGpu && !maliBudget && !powerVr;
         int defaultPreset;
-        if (safeMode || (lowRam4Gb && powerVr) || (ramMb > 0L && ramMb <= 3800L)) {
+        if (safeMode || constrainedMaliG57 || (lowRam4Gb && powerVr) || (ramMb > 0L && ramMb <= 3800L)) {
             defaultPreset = PRESET_VERY_LOW;
         } else if (lowRam4Gb || powerVr || entryGpu || chosenTier >= TIER_4_GLES_POTATO) {
             defaultPreset = PRESET_LOW;
@@ -416,6 +428,39 @@ public final class FreedomGraphicsProbe {
                 .putInt(KEY_BOOT_PENDING, 0)
                 .putInt(KEY_VULKAN_CRASH_COUNT, 0)
                 .apply();
+    }
+
+    /**
+     * Immediately records a fatal Vulkan device-lost / Device::poll panic so the
+     * very next launch boots safely into Tier 3 (OpenGL ES) instead of crash-looping.
+     * Uses synchronous commit() so the fallback survives an immediate restart/kill.
+     */
+    public static void recordVulkanDeviceLostCrash(Context ctx, String reason) {
+        if (ctx == null) return;
+        SharedPreferences sp = prefs(ctx);
+        int vkCrashes = Math.max(2, sp.getInt(KEY_VULKAN_CRASH_COUNT, 0) + 1);
+        int blacklist = sp.getInt(KEY_BLACKLIST_MASK, 0)
+                | (1 << TIER_1_VULKAN_FAST)
+                | (1 << TIER_2_VULKAN_COMPAT);
+        String cleanReason = reason != null ? reason.trim() : "Parent device is lost";
+        if (cleanReason.length() > 200) {
+            cleanReason = cleanReason.substring(0, 200);
+        }
+        String currentOverride = getBackendOverride(ctx);
+        SharedPreferences.Editor ed = sp.edit()
+                .putInt(KEY_BOOT_PENDING, 0)
+                .putInt(KEY_VULKAN_CRASH_COUNT, vkCrashes)
+                .putInt(KEY_BLACKLIST_MASK, blacklist)
+                .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, true)
+                .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, true)
+                .putString(KEY_VULKAN_LOST_REASON, cleanReason);
+        if (!"gles".equals(currentOverride)) {
+            ed.putString(KEY_BACKEND_OVERRIDE, "gles")
+                    .putBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, true);
+        }
+        ed.commit();
+        android.util.Log.w("FreedomGraphicsProbe",
+                "Recorded Vulkan device-lost panic; forcing Tier 3 GLES fallback on next launch: " + cleanReason);
     }
 
     public static void savePreset(Context ctx, int preset) {
@@ -569,6 +614,7 @@ public final class FreedomGraphicsProbe {
 
     public static int getDefaultRenderDistance(Context ctx) {
         if (isSafeUltraLowMode(ctx)) return 3;
+        if (isConstrainedMaliG57Device(ctx)) return 4;
         if (isLowRamOrPowerVr(ctx)) return 3;
         if (isBudgetDevice(ctx)) return 4;
         return 8;
@@ -576,18 +622,45 @@ public final class FreedomGraphicsProbe {
 
     public static int getRenderDistancePref(Context ctx) {
         SharedPreferences sp = prefs(ctx);
+        int rd;
         if (sp.contains(KEY_RENDER_DISTANCE)) {
-            return sanitizeRenderDistance(
+            rd = sanitizeRenderDistance(
                     sp.getInt(KEY_RENDER_DISTANCE, getDefaultRenderDistance(ctx)));
+        } else if (isSafeUltraLowMode(ctx)) {
+            rd = 4;
+        } else if (sp.contains(KEY_ACTIVE_PRESET)) {
+            int presetRd = presetRenderDistance(sp.getInt(KEY_ACTIVE_PRESET, -1));
+            rd = presetRd > 0 ? sanitizeRenderDistance(presetRd) : getDefaultRenderDistance(ctx);
+        } else {
+            rd = getDefaultRenderDistance(ctx);
         }
-        if (isSafeUltraLowMode(ctx)) {
+        if (isConstrainedMaliG57Device(ctx) && rd > 4) {
             return 4;
         }
-        if (sp.contains(KEY_ACTIVE_PRESET)) {
-            int rd = presetRenderDistance(sp.getInt(KEY_ACTIVE_PRESET, -1));
-            if (rd > 0) return sanitizeRenderDistance(rd);
+        return rd;
+    }
+
+    public static int getDefaultSimulationDistance(Context ctx) {
+        if (isSafeUltraLowMode(ctx) || isConstrainedMaliG57Device(ctx) || isLowRamOrPowerVr(ctx)) {
+            return 3;
         }
-        return getDefaultRenderDistance(ctx);
+        if (isBudgetDevice(ctx)) {
+            return 4;
+        }
+        return 6;
+    }
+
+    public static int getSimulationDistancePref(Context ctx) {
+        int sd = getDefaultSimulationDistance(ctx);
+        if (isSafeUltraLowMode(ctx) || isConstrainedMaliG57Device(ctx)) {
+            return Math.min(sd, 3);
+        }
+        return sd;
+    }
+
+    /** True when extra offscreen render targets/FBOs should be disabled to avoid driver loss and OOM. */
+    public static boolean requiresZeroExtraFbos(Context ctx) {
+        return isSafeUltraLowMode(ctx) || isConstrainedMaliG57Device(ctx) || isLowRamOrPowerVr(ctx);
     }
 
     /** Saves and returns the sanitized value (2..16). */
@@ -673,7 +746,8 @@ public final class FreedomGraphicsProbe {
     }
 
     public static void resetAutoGraphics(Context ctx) {
-        prefs(ctx).edit()
+        SharedPreferences sp = prefs(ctx);
+        SharedPreferences.Editor ed = sp.edit()
                 .remove(KEY_BOOT_PENDING)
                 .remove(KEY_BLACKLIST_MASK)
                 .remove(KEY_ACTIVE_PRESET)
@@ -681,13 +755,19 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_SHADER_PENDING)
                 .remove(KEY_ACTIVE_SHADER)
                 .remove(KEY_SHADER_BLACKLIST)
+                .remove(KEY_VULKAN_LOST_REASON)
                 // Reset must also leave Safe Ultra-Low: before this it stayed
                 // on and kept the game at 3-4 chunks after the user reset.
                 .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
                 .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                 .putInt(KEY_STARTUP_CRASH_COUNT, 0)
-                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
-                .apply();
+                .putInt(KEY_VULKAN_CRASH_COUNT, 0)
+                .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true);
+        if (sp.getBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, false)) {
+            ed.putString(KEY_BACKEND_OVERRIDE, "auto")
+                    .putBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, false);
+        }
+        ed.apply();
     }
 
     public static String tierLabel(int tier) {
@@ -715,6 +795,13 @@ public final class FreedomGraphicsProbe {
         sb.append("Vulkan Hardware: ").append(formatVulkanVersion(vk)).append("\n");
         sb.append("GPU Vendor: ").append(sp.getString(KEY_LAST_VENDOR, "unknown")).append("\n");
         sb.append("GPU Renderer: ").append(sp.getString(KEY_LAST_GPU, "unknown")).append("\n");
+        sb.append("GL Version: ").append(sp.getString(KEY_LAST_GL_VERSION, "unknown")).append("\n");
+        sb.append("Constrained Mali-G57 Profile: ").append(isConstrainedMaliG57Device(ctx)).append("\n");
+        sb.append("Zero Extra FBO: ").append(requiresZeroExtraFbos(ctx)).append("\n");
+        String vkLostReason = sp.getString(KEY_VULKAN_LOST_REASON, "");
+        if (vkLostReason != null && !vkLostReason.isEmpty()) {
+            sb.append("Vulkan Lost Fallback Reason: ").append(vkLostReason).append("\n");
+        }
         sb.append("Blacklisted Tiers Mask: 0x").append(Integer.toHexString(sp.getInt(KEY_BLACKLIST_MASK, 0))).append("\n");
         return sb.toString();
     }
@@ -734,6 +821,7 @@ public final class FreedomGraphicsProbe {
     private static String[] probeGpuEgl() {
         String renderer = "Unknown GPU";
         String vendor = "Unknown Vendor";
+        String glVersion = "";
         EGLDisplay dpy = EGL14.EGL_NO_DISPLAY;
         EGLContext ctx = EGL14.EGL_NO_CONTEXT;
         EGLSurface surf = EGL14.EGL_NO_SURFACE;
@@ -757,8 +845,10 @@ public final class FreedomGraphicsProbe {
                             && EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) {
                         String r = GLES20.glGetString(GLES20.GL_RENDERER);
                         String v = GLES20.glGetString(GLES20.GL_VENDOR);
+                        String gv = GLES20.glGetString(GLES20.GL_VERSION);
                         if (r != null && !r.isEmpty()) renderer = r;
                         if (v != null && !v.isEmpty()) vendor = v;
+                        if (gv != null && !gv.isEmpty()) glVersion = gv;
                     }
                 }
             }
@@ -773,7 +863,7 @@ public final class FreedomGraphicsProbe {
                 }
             } catch (Throwable ignored) {}
         }
-        return new String[]{renderer, vendor};
+        return new String[]{renderer, vendor, glVersion};
     }
 
     private static final String[] UNISOC_TOKENS = {
@@ -831,6 +921,37 @@ public final class FreedomGraphicsProbe {
         String renderer = sp.getString(KEY_LAST_GPU, "");
         String vendor = sp.getString(KEY_LAST_VENDOR, "");
         return isLowRam4Gb(ctx) || isPowerVrGpu(renderer, vendor);
+    }
+
+    /**
+     * Identifies Mali-G57 driver r41p0 and TECNO KL4 (Unisoc T615 + <= 4 GB RAM)
+     * devices that require conservative chunk/sim caps and zero extra FBOs.
+     */
+    public static boolean isConstrainedMaliG57Device(Context ctx) {
+        if (ctx == null) return false;
+        SharedPreferences sp = prefs(ctx);
+        String renderer = sp.getString(KEY_LAST_GPU, "");
+        String glVersion = sp.getString(KEY_LAST_GL_VERSION, "");
+        long ramMb = sp.getLong(KEY_LAST_RAM_MB, 0L);
+        if (ramMb <= 0L) ramMb = getTotalRamMb(ctx);
+        return isConstrainedMaliG57Device(ctx, renderer, glVersion, ramMb);
+    }
+
+    public static boolean isConstrainedMaliG57Device(
+            Context ctx, String renderer, String glVersion, long ramMb) {
+        String r = renderer != null ? renderer.toLowerCase(Locale.ROOT) : "";
+        String gv = glVersion != null ? glVersion.toLowerCase(Locale.ROOT) : "";
+        String model = Build.MODEL != null ? Build.MODEL.toLowerCase(Locale.ROOT) : "";
+        String device = Build.DEVICE != null ? Build.DEVICE.toLowerCase(Locale.ROOT) : "";
+        String mfg = Build.MANUFACTURER != null ? Build.MANUFACTURER.toLowerCase(Locale.ROOT) : "";
+        String soc = getSocSummary().toLowerCase(Locale.ROOT);
+        boolean isMaliG57 = r.contains("mali-g57");
+        boolean isR41p0 = gv.contains("r41p0") || r.contains("r41p0");
+        boolean isLowRam = ramMb > 0L && ramMb <= 4200L;
+        boolean isT615 = soc.contains("t615");
+        boolean isTecnoKl4 = (model.contains("kl4") || device.contains("kl4"))
+                && (mfg.contains("tecno") || isUnisocSoc() || isMaliG57);
+        return (isMaliG57 && (isR41p0 || isT615 || isLowRam)) || isTecnoKl4;
     }
 
     public static boolean isLowTierGpu(String renderer, String vendor) {
@@ -908,13 +1029,16 @@ public final class FreedomGraphicsProbe {
                 .remove(KEY_BOOT_PENDING)
                 .remove(KEY_BLACKLIST_MASK)
                 .remove(KEY_SHADER_PENDING)
+                .remove(KEY_VULKAN_LOST_REASON)
                 .putString(KEY_ACTIVE_SHADER, "")
                 .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
                 .putInt(KEY_ACTIVE_PRESET, PRESET_LOW)
                 .putString(KEY_BACKEND_OVERRIDE, "auto")
+                .putBoolean(KEY_VULKAN_LOST_FALLBACK_AUTO, false)
                 .putBoolean(KEY_SAFE_ULTRA_LOW_MODE, false)
                 .putBoolean(KEY_JUST_ENTERED_SAFE_MODE, false)
                 .putInt(KEY_STARTUP_CRASH_COUNT, 0)
+                .putInt(KEY_VULKAN_CRASH_COUNT, 0)
                 .putBoolean(KEY_LAST_SESSION_CLEAN_EXIT, true)
                 .apply();
     }
@@ -943,14 +1067,21 @@ public final class FreedomGraphicsProbe {
             o.put("cores", Runtime.getRuntime().availableProcessors());
             o.put("gpu", sp.getString(KEY_LAST_GPU, ""));
             o.put("vendor", sp.getString(KEY_LAST_VENDOR, ""));
+            o.put("gl_version", sp.getString(KEY_LAST_GL_VERSION, ""));
             o.put("backend", sp.getString(KEY_BACKEND_OVERRIDE, "auto"));
             o.put("vulkan_ver", sp.getInt(KEY_LAST_VULKAN_VER, 0));
             o.put("ram_total_mb", getTotalRamMb(ctx));
             o.put("max_hz", getMaxRefreshHz(ctx));
             o.put("preset", getSavedPreset(ctx, PRESET_STANDARD));
             o.put("render_distance", getRenderDistancePref(ctx));
+            o.put("simulation_distance", getSimulationDistancePref(ctx));
+            o.put("zero_extra_fbo", requiresZeroExtraFbos(ctx));
             o.put("render_scale", getRenderScalePref(ctx));
             o.put("active_shader", getActiveShader(ctx));
+            String vkLostReason = sp.getString(KEY_VULKAN_LOST_REASON, "");
+            if (vkLostReason != null && !vkLostReason.isEmpty()) {
+                o.put("vulkan_lost_reason", vkLostReason);
+            }
             o.put("app_version", dev.horizon.android.BuildConfig.VERSION_NAME);
         } catch (Throwable ignored) {}
         return o;

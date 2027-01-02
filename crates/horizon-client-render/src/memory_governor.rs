@@ -7,7 +7,7 @@
 //! pipeline cache default off until their own tasks pass verification.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI8, AtomicI32, AtomicU64, Ordering};
 
 static PIPELINE_CACHE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 
@@ -124,34 +124,121 @@ pub fn total_ram_mb() -> u64 {
     })
 }
 
+/// Last Android `ComponentCallbacks2.onTrimMemory(level)` pressure signal.
+static MEMORY_TRIM_LEVEL: AtomicI32 = AtomicI32::new(0);
+
+/// Android `ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW`.
+pub const TRIM_MEMORY_RUNNING_LOW: i32 = 10;
+/// Android `ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL`.
+pub const TRIM_MEMORY_RUNNING_CRITICAL: i32 = 15;
+
+/// Records the current Android memory pressure trim level.
+pub fn record_trim_level(level: i32) {
+    MEMORY_TRIM_LEVEL.store(level.max(0), Ordering::Release);
+}
+
+/// Returns the last recorded Android memory pressure trim level (0 = nominal).
+pub fn current_trim_level() -> i32 {
+    MEMORY_TRIM_LEVEL.load(Ordering::Acquire)
+}
+
+/// Resets the recorded Android memory pressure trim level to nominal (0).
+pub fn clear_trim_level() {
+    MEMORY_TRIM_LEVEL.store(0, Ordering::Release);
+}
+
+/// Returns `true` when an Android trim callback warrants aggressive cache eviction
+/// (`TRIM_MEMORY_RUNNING_LOW` = 10 or higher).
+pub fn should_trim_aggressively(trim_level: i32) -> bool {
+    trim_level >= TRIM_MEMORY_RUNNING_LOW
+}
+
+/// Entry point for Android `onLowMemory` / `onTrimMemory` JNI callbacks.
+/// Records the pressure level so the terrain arena, mesh pool, and sound cache
+/// tighten immediately without waiting on the render thread. Returns `true`
+/// when callers should also trigger aggressive renderer/chunk eviction.
+pub fn notify_memory_pressure(trim_level: i32) -> bool {
+    record_trim_level(trim_level);
+    should_trim_aggressively(trim_level)
+}
+
 /// Cache budget split `(mesh_mib, sound_mib)` for a device of `total_mb`:
-/// 24 MiB total (12 MiB mesh / 12 MiB sound) on <= 4.2 GB phones to prevent
-/// Vivo/Android RMS OOM kills, and 48 MiB (24/24) on 6 GB+ devices.
+/// - `<= 4200 MB` (4 GB phones): 14 MiB total (8 MiB mesh / 6 MiB sound)
+/// - `<= 7000 MB` (6 GB phones like TECNO KM5): 20 MiB total (12 MiB mesh / 8 MiB sound)
+/// - `> 7000 MB` (8 GB+) or unknown: 32 MiB total (16 MiB mesh / 16 MiB sound)
 pub fn cache_budget_split(total_mb: u64) -> (usize, usize) {
     if total_mb > 0 && total_mb <= 4200 {
-        (12, 12)
+        (8, 6)
+    } else if total_mb > 0 && total_mb <= 7000 {
+        (12, 8)
     } else {
-        (24, 24)
+        (16, 16)
     }
 }
 
-/// Hard terrain vertex arena cap in bytes: 48 MiB on <= 4.2 GB phones,
-/// 64 MiB on 4.2–4.6 GB, 128 MiB on 6 GB, 192 MiB on 8 GB and above.
+/// Audio cache budget in bytes for the current device RAM class.
+pub fn audio_cache_budget_bytes() -> usize {
+    cache_budget_split(total_ram_mb()).1 << 20
+}
+
+/// Block sprite array budget in bytes for Android resource packs:
+/// - `<= 4200 MB` (4 GB phones): 32 MiB
+/// - `<= 7000 MB` (6 GB phones like TECNO KM5): 64 MiB
+/// - `> 7000 MB` (8 GB+) or unknown: 128 MiB
+pub fn sprite_texture_budget_bytes(total_mb: u64) -> u64 {
+    if total_mb > 0 && total_mb <= 4200 {
+        32 << 20
+    } else if total_mb > 0 && total_mb <= 7000 {
+        64 << 20
+    } else {
+        128 << 20
+    }
+}
+
+/// Maximum HUD atlas texture dimension for Android devices:
+/// - `<= 4200 MB` (4 GB phones): capped at `4096` (uses `HudAtlas::mobile_layout`)
+/// - `<= 7000 MB` (6 GB phones like TECNO KM5): capped at `8192` (4x less texel memory than 16K)
+/// - `> 7000 MB` (8 GB+) or unknown: device limit
+pub fn hud_atlas_limit(total_mb: u64, device_max: u32) -> u32 {
+    if total_mb > 0 && total_mb <= 4200 {
+        device_max.min(4096)
+    } else if total_mb > 0 && total_mb <= 7000 {
+        device_max.min(8192)
+    } else {
+        device_max
+    }
+}
+
+/// Hard terrain vertex arena cap in bytes for Android RAM class and active trim level.
+/// Keeps RSS `< 400 MB` on 4 GB phones and `< 550 MB` on 6 GB phones (`TECNO KM5`).
+pub fn effective_arena_budget_bytes(total_mb: u64, trim_level: i32) -> u64 {
+    let base: u64 = if total_mb == 0 || total_mb <= 4200 {
+        32 << 20
+    } else if total_mb <= 4600 {
+        40 << 20
+    } else if total_mb <= 7000 {
+        64 << 20
+    } else {
+        128 << 20
+    };
+    if trim_level >= TRIM_MEMORY_RUNNING_CRITICAL {
+        (base * 3) / 4
+    } else if trim_level >= TRIM_MEMORY_RUNNING_LOW {
+        (base * 7) / 8
+    } else {
+        base
+    }
+}
+
+/// Hard terrain vertex arena cap in bytes: 32 MiB on <= 4.2 GB phones,
+/// 40 MiB on 4.2–4.6 GB, 64 MiB on 6 GB (`TECNO KM5`), 128 MiB on 8 GB and above.
+/// Tightens automatically when `current_trim_level()` indicates memory pressure.
 /// `0` means the legacy unlimited arena.
 pub fn terrain_arena_budget_bytes() -> u64 {
     if !target_budget_v2() || !cfg!(target_os = "android") {
         return 0;
     }
-    let total = total_ram_mb();
-    if total == 0 || total <= 4200 {
-        48 << 20
-    } else if total <= 4600 {
-        64 << 20
-    } else if total <= 7000 {
-        128 << 20
-    } else {
-        192 << 20
-    }
+    effective_arena_budget_bytes(total_ram_mb(), current_trim_level())
 }
 
 static ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -213,11 +300,29 @@ mod tests {
 
     #[test]
     fn cache_budget_split_matches_memory_class() {
-        assert_eq!(cache_budget_split(3623), (12, 12));
-        assert_eq!(cache_budget_split(4200), (12, 12));
-        assert_eq!(cache_budget_split(4600), (24, 24));
-        assert_eq!(cache_budget_split(6000), (24, 24));
-        assert_eq!(cache_budget_split(8192), (24, 24));
-        assert_eq!(cache_budget_split(0), (24, 24));
+        assert_eq!(cache_budget_split(3623), (8, 6));
+        assert_eq!(cache_budget_split(4200), (8, 6));
+        assert_eq!(cache_budget_split(4600), (12, 8));
+        assert_eq!(cache_budget_split(6000), (12, 8));
+        assert_eq!(cache_budget_split(8192), (16, 16));
+        assert_eq!(cache_budget_split(0), (16, 16));
+    }
+
+    #[test]
+    fn arena_sprite_and_atlas_caps_tighten_for_low_ram_and_pressure() {
+        assert_eq!(effective_arena_budget_bytes(3800, 0), 32 << 20);
+        assert_eq!(effective_arena_budget_bytes(3800, 10), 28 << 20);
+        assert_eq!(effective_arena_budget_bytes(3800, 15), 24 << 20);
+        assert_eq!(effective_arena_budget_bytes(5800, 0), 64 << 20);
+        assert_eq!(effective_arena_budget_bytes(5800, 15), 48 << 20);
+        assert_eq!(effective_arena_budget_bytes(8192, 0), 128 << 20);
+        assert_eq!(sprite_texture_budget_bytes(3800), 32 << 20);
+        assert_eq!(sprite_texture_budget_bytes(5800), 64 << 20);
+        assert_eq!(sprite_texture_budget_bytes(8192), 128 << 20);
+        assert_eq!(hud_atlas_limit(3800, 16384), 4096);
+        assert_eq!(hud_atlas_limit(5800, 16384), 8192);
+        assert_eq!(hud_atlas_limit(8192, 16384), 16384);
+        assert!(should_trim_aggressively(TRIM_MEMORY_RUNNING_LOW));
+        assert!(!should_trim_aggressively(5));
     }
 }
