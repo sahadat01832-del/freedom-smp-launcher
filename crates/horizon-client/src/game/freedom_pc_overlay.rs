@@ -1290,7 +1290,40 @@ impl Game<'_> {
                 if self.freedom_pc.session.mode == SessionMode::BridgePlugin {
                     session::send_sell_hand();
                 } else {
-                    self.freedom_pc.spawn_api_post("/api/economy/sell-hand", json!({}), &username);
+                    let sel_slot = u64::from(freedom_bridge::selected_hotbar_slot());
+                    let inv_raw = freedom_bridge::inventory_json();
+                    let held = serde_json::from_str::<Value>(&inv_raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.as_array().and_then(|arr| {
+                                arr.iter().find_map(|it| {
+                                    let slot = it.get("slot").and_then(Value::as_u64)?;
+                                    if slot != sel_slot {
+                                        return None;
+                                    }
+                                    let key = it
+                                        .get("key")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())?;
+                                    let qty = it.get("count").and_then(Value::as_u64).unwrap_or(0);
+                                    if qty == 0 {
+                                        return None;
+                                    }
+                                    Some((key.to_owned(), qty.clamp(1, 64)))
+                                })
+                            })
+                        });
+                    if let Some((item_key, qty)) = held {
+                        self.freedom_pc.spawn_api_post(
+                            "/api/economy/sell-hand",
+                            json!({ "item_key": item_key, "qty": qty }),
+                            &username,
+                        );
+                    } else {
+                        self.freedom_pc
+                            .show_toast("Hold a sellable item in your hand first", CORAL);
+                    }
                 }
             }
             HitAct::OpenQty(card) => self.freedom_pc.qty_card = Some((card, 1)),
