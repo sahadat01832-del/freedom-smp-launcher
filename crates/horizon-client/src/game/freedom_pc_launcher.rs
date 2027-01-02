@@ -194,6 +194,7 @@ enum ClickAct {
     ApplyBalancedPreset,
     ApplyUltraPreset,
     InstallUpdate,
+    DismissUpdateModal,
     SendDiagnostics,
     CopyLastCrash,
     CycleMicDevice,
@@ -387,6 +388,10 @@ pub(super) fn maybe_show(options: &mut Options, settings: &mut Settings) -> Resu
         update_busy: false,
         update_msg: None,
         update_progress: None,
+        update_started_at: None,
+        update_visual_pct: 0.0,
+        update_last_anim_at: Instant::now(),
+        update_modal_dismissed: false,
         update_prog_rx: None,
         update_rx: None,
         pending_update_restart: None,
@@ -662,6 +667,10 @@ struct PcLauncherApp {
     update_busy: bool,
     update_msg: Option<String>,
     update_progress: Option<freedom_pc::updater::UpdateProgress>,
+    update_started_at: Option<Instant>,
+    update_visual_pct: f32,
+    update_last_anim_at: Instant,
+    update_modal_dismissed: bool,
     update_prog_rx: Option<Receiver<freedom_pc::updater::UpdateProgress>>,
     update_rx: Option<Receiver<std::result::Result<freedom_pc::updater::PreparedUpdate, String>>>,
     pending_update_restart: Option<freedom_pc::updater::PreparedUpdate>,
@@ -1116,7 +1125,11 @@ impl PcLauncherApp {
                         downloaded: 1,
                         total: 1,
                     });
-                    self.update_msg = Some(format!("Verified PC v{} — restarting into the new version...", update.version));
+                    self.update_visual_pct = 1.0;
+                    self.update_msg = Some(format!(
+                        "Ready! Restarting into PC v{}...",
+                        update.version
+                    ));
                     self.pending_update_restart = Some(update);
                     self.dirty = true;
                 }
@@ -1125,6 +1138,8 @@ impl PcLauncherApp {
                     self.update_rx = None;
                     self.update_prog_rx = None;
                     self.update_progress = None;
+                    self.update_started_at = None;
+                    self.update_visual_pct = 0.0;
                     self.update_msg = Some(e.clone());
                     self.show_toast(format!("Update failed: {e}"), CORAL);
                     self.dirty = true;
@@ -1137,6 +1152,8 @@ impl PcLauncherApp {
                     self.update_rx = None;
                     self.update_prog_rx = None;
                     self.update_progress = None;
+                    self.update_started_at = None;
+                    self.update_visual_pct = 0.0;
                     self.update_msg = Some("Update download stopped unexpectedly".to_owned());
                     self.show_toast("Update download stopped unexpectedly", CORAL);
                     self.dirty = true;
@@ -1310,31 +1327,19 @@ impl PcLauncherApp {
         ui.fill(0.0, 0.0, w, h, BG_CANVAS);
         if let Some(msg) = self.block_reason() {
             let is_kill = self.remote_cfg.as_ref().is_some_and(|rc| rc.kill_switch);
+            if !is_kill {
+                self.draw_update_modal(ui, true);
+                return;
+            }
             let card_w = (w - 200.0).clamp(440.0, 680.0);
-            let card_h = if is_kill { 200.0 } else { 296.0 };
+            let card_h = 200.0;
             let cx = (w - card_w) * 0.5;
             let cy = (h - card_h) * 0.5;
             ui.rounded(cx, cy, card_w, card_h, 16.0, BG_CARD);
-            ui.border(cx, cy, card_w, card_h, 16.0, if is_kill { CORAL } else { ACCENT_BORDER });
-            let heading = if is_kill {
-                "Freedom SMP Launcher Disabled"
-            } else {
-                "Freedom SMP Update Required"
-            };
-            ui.text_centered(Face::SemiBold, 20.0, w * 0.5, cy + 28.0, if is_kill { CORAL } else { ACCENT }, heading);
+            ui.border(cx, cy, card_w, card_h, 16.0, CORAL);
+            ui.text_centered(Face::SemiBold, 20.0, w * 0.5, cy + 28.0, CORAL, "Freedom SMP Launcher Disabled");
             let body = ui.fit_text(Face::Regular, 12.5, &msg, card_w - 60.0);
             ui.text_centered(Face::Regular, 12.5, w * 0.5, cy + 68.0, TEXT, &body);
-            if !is_kill {
-                self.draw_update_progress_bar(ui, cx + 32.0, cy + 114.0, card_w - 64.0);
-                if let Some(status) = &self.update_msg {
-                    let sfit = ui.fit_text(Face::Mono, 10.5, status, card_w - 64.0);
-                    ui.text_centered(Face::Mono, 10.5, w * 0.5, cy + 162.0, if self.update_busy { SKY } else { TEXT_SEC }, &sfit);
-                }
-                let btn_y = cy + card_h - 68.0;
-                let lbl = if self.update_busy { "Updating... Please Wait" } else { "Download & Install Update" };
-                self.btn(ui, cx + 48.0, btn_y, card_w - 250.0, 40.0, lbl, true, None, ClickAct::InstallUpdate);
-                self.btn(ui, cx + card_w - 190.0, btn_y, 142.0, 40.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
-            }
             return;
         }
 
@@ -1519,6 +1524,18 @@ impl PcLauncherApp {
         let ulabel = ui.fit_text(Face::Medium, 11.0, &self.cfg.username, 86.0);
         ui.text(Face::Medium, 11.0, ux + 32.0, 21.0, TEXT, &ulabel);
         self.hits.push(([ux, 13.0, 124.0, 32.0], ClickAct::Nav(NavPage::Skins)));
+
+        // Auto-show floating Update Modal on Home/Launch when an update is available
+        // (and not dismissed this session) or while an update is actively downloading.
+        let show_optional_modal = !self.update_modal_dismissed
+            && self.remote_cfg.as_ref().is_some_and(|rc| rc.update_available)
+            && (self.page != NavPage::Updates
+                || self.update_busy
+                || self.update_progress.is_some());
+        if show_optional_modal {
+            self.hits.clear();
+            self.draw_update_modal(ui, false);
+        }
 
         // Toast pill
         if let Some((msg, col, until)) = &self.toast {
@@ -2478,43 +2495,303 @@ impl PcLauncherApp {
         );
     }
 
-    fn draw_update_progress_bar(&self, ui: &mut Ui, x: f32, y: f32, w: f32) {
+    fn update_stage_target(&self, p: &freedom_pc::updater::UpdateProgress) -> (f32, String) {
+        let elapsed = self
+            .update_started_at
+            .map_or(0.0, |t| t.elapsed().as_secs_f32())
+            .max(0.0);
+        let mb_done = p.downloaded as f32 / 1_048_576.0;
+        match p.stage {
+            freedom_pc::updater::UpdateStage::Connecting => {
+                let frac = 0.02 + 0.04 * (1.0 - (-elapsed / 1.4).exp());
+                (frac.clamp(0.02, 0.06), "Connecting to update server...".to_owned())
+            }
+            freedom_pc::updater::UpdateStage::Downloading if p.total > 0 => {
+                let raw = (p.downloaded as f32 / p.total as f32).clamp(0.0, 1.0);
+                let frac = 0.06 + raw * 0.74;
+                let mb_total = p.total as f32 / 1_048_576.0;
+                let speed = if elapsed > 0.15 { mb_done / elapsed } else { 0.0 };
+                let detail = if speed > 0.05 && p.downloaded < p.total {
+                    let eta_s = ((mb_total - mb_done) / speed).ceil().max(1.0) as u32;
+                    format!("{mb_done:.1} / {mb_total:.1} MB • {speed:.1} MB/s • ~{eta_s}s left")
+                } else if speed > 0.05 {
+                    format!("{mb_done:.1} / {mb_total:.1} MB • {speed:.1} MB/s")
+                } else {
+                    format!("{mb_done:.1} / {mb_total:.1} MB")
+                };
+                (frac.clamp(0.06, 0.80), detail)
+            }
+            freedom_pc::updater::UpdateStage::Downloading => {
+                // Smooth asymptotic curve when Content-Length is absent — never jumps backward.
+                let frac = 0.06 + 0.69 * (1.0 - (-mb_done / 25.0).exp());
+                let speed = if elapsed > 0.15 { mb_done / elapsed } else { 0.0 };
+                let detail = if speed > 0.05 {
+                    format!("{mb_done:.1} MB • {speed:.1} MB/s")
+                } else {
+                    format!("{mb_done:.1} MB downloaded")
+                };
+                (frac.clamp(0.06, 0.75), detail)
+            }
+            freedom_pc::updater::UpdateStage::Verifying => {
+                let frac = 0.80 + 0.10 * (1.0 - (-elapsed / 12.0).exp());
+                (frac.clamp(0.80, 0.90), "Verifying SHA-256 checksum...".to_owned())
+            }
+            freedom_pc::updater::UpdateStage::Extracting => {
+                let frac = 0.90 + 0.07 * (1.0 - (-elapsed / 15.0).exp());
+                (frac.clamp(0.90, 0.97), "Extracting launcher files...".to_owned())
+            }
+            freedom_pc::updater::UpdateStage::Restarting => {
+                (1.0, "Ready! Restarting...".to_owned())
+            }
+        }
+    }
+
+    fn advance_update_visual_pct(&mut self) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.update_last_anim_at)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.update_last_anim_at = now;
+        let Some(p) = self.update_progress.clone() else {
+            return;
+        };
+        let (target, _) = self.update_stage_target(&p);
+        let rate = if p.stage == freedom_pc::updater::UpdateStage::Restarting {
+            10.0
+        } else {
+            6.0
+        };
+        let next = self.update_visual_pct + (target - self.update_visual_pct) * (dt * rate).clamp(0.05, 0.4);
+        // Strictly monotonic forward smoothing — NEVER jumps backward.
+        if next > self.update_visual_pct {
+            self.update_visual_pct = next.min(1.0);
+        }
+        if p.stage == freedom_pc::updater::UpdateStage::Restarting && self.update_visual_pct >= 0.992 {
+            self.update_visual_pct = 1.0;
+        }
+    }
+
+    fn draw_update_stepper(&self, ui: &mut Ui, x: f32, y: f32, w: f32, stage: freedom_pc::updater::UpdateStage) {
+        let step_idx: usize = match stage {
+            freedom_pc::updater::UpdateStage::Connecting
+            | freedom_pc::updater::UpdateStage::Downloading => 0,
+            freedom_pc::updater::UpdateStage::Verifying => 1,
+            freedom_pc::updater::UpdateStage::Extracting
+            | freedom_pc::updater::UpdateStage::Restarting => 2,
+        };
+        let is_ready = stage == freedom_pc::updater::UpdateStage::Restarting;
+        let labels = ["1  Download", "2  Verify", "3  Install & Restart"];
+        let gap = 10.0;
+        let pw = (w - gap * 2.0) / 3.0;
+        for (i, label) in labels.iter().enumerate() {
+            let px = x + i as f32 * (pw + gap);
+            let done = i < step_idx || (i == 2 && is_ready);
+            let active = i == step_idx && !is_ready;
+            let (bg, rim, ink) = if done {
+                (EMERALD_SOFT, EMERALD, EMERALD)
+            } else if active {
+                (ACCENT_SOFT, ACCENT_BORDER, ACCENT)
+            } else {
+                (BG_BTN, BORDER_SUBTLE, TEXT_MUTED)
+            };
+            ui.rounded(px, y, pw, 26.0, 13.0, bg);
+            ui.border(px, y, pw, 26.0, 13.0, rim);
+            if done {
+                let tw = ui.measure(Face::SemiBold, 10.0, label);
+                let sx = px + (pw - (tw + 14.0)) * 0.5;
+                ui.icon(Icon::Check, sx, y + 7.0, 12.0, EMERALD);
+                ui.text(Face::SemiBold, 10.0, sx + 15.0, y + 6.0, ink, label);
+            } else {
+                ui.text_centered(Face::SemiBold, 10.0, px + pw * 0.5, y + 6.0, ink, label);
+            }
+        }
+    }
+
+    fn draw_update_progress_panel(&self, ui: &mut Ui, x: f32, y: f32, w: f32, show_spinner: bool) {
         let Some(p) = &self.update_progress else {
             return;
         };
-        let (frac, detail) = match p.stage {
-            freedom_pc::updater::UpdateStage::Connecting => {
-                let pulse = (self.started.elapsed().as_secs_f32() * 1.4).sin() * 0.5 + 0.5;
-                (0.15 + pulse * 0.25, "Connecting to server...".to_owned())
+        let (_, detail) = self.update_stage_target(p);
+        let frac = self.update_visual_pct.clamp(0.0, 1.0);
+        let pct_int = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+        let phase = (self.started.elapsed().as_secs_f32() * 0.65) % 1.0;
+        let is_ready = p.stage == freedom_pc::updater::UpdateStage::Restarting;
+        let mut cy = y;
+
+        if show_spinner {
+            let scx = x + w * 0.5;
+            let scy = cy + 38.0;
+            let glow = if is_ready {
+                color::hex(0x34D399, 44)
+            } else {
+                color::hex(0x2DD4BF, 34)
+            };
+            ui.rounded(scx - 42.0, scy - 42.0, 84.0, 84.0, 42.0, glow);
+            ui.rounded(scx - 32.0, scy - 32.0, 64.0, 64.0, 32.0, BG_INPUT);
+            ui.border(
+                scx - 32.0,
+                scy - 32.0,
+                64.0,
+                64.0,
+                32.0,
+                if is_ready { EMERALD } else { ACCENT_BORDER },
+            );
+            if is_ready {
+                ui.icon(Icon::Check, scx - 14.0, scy - 14.0, 28.0, EMERALD);
+            } else {
+                ui.m3_wavy_circular_spinner(scx, scy, 35.0, phase);
+                ui.text_centered(
+                    Face::SemiBold,
+                    15.5,
+                    scx,
+                    scy - 10.0,
+                    TEXT,
+                    &format!("{pct_int}%"),
+                );
             }
-            freedom_pc::updater::UpdateStage::Downloading if p.total > 0 => {
-                let f = (p.downloaded as f32 / p.total as f32).clamp(0.0, 1.0);
-                (
-                    f,
-                    format!(
-                        "{:.1} MB / {:.1} MB ({:.0}%)",
-                        p.downloaded as f32 / 1_048_576.0,
-                        p.total as f32 / 1_048_576.0,
-                        f * 100.0
-                    ),
-                )
-            }
-            freedom_pc::updater::UpdateStage::Downloading => {
-                let pulse = (self.started.elapsed().as_secs_f32() * 1.8).sin() * 0.5 + 0.5;
-                (
-                    0.2 + pulse * 0.55,
-                    format!("{:.1} MB downloaded...", p.downloaded as f32 / 1_048_576.0),
-                )
-            }
-            freedom_pc::updater::UpdateStage::Verifying => (1.0, "Verifying SHA-256...".to_owned()),
-            freedom_pc::updater::UpdateStage::Extracting => (1.0, "Extracting update...".to_owned()),
-            freedom_pc::updater::UpdateStage::Restarting => (1.0, "Restarting...".to_owned()),
+            cy += 90.0;
+        }
+
+        self.draw_update_stepper(ui, x, cy, w, p.stage);
+        cy += 38.0;
+
+        ui.m3_wavy_progress(x, cy, w, 12.0, frac, phase, is_ready);
+        cy += 19.0;
+
+        let stage_col = if is_ready { EMERALD } else { ACCENT };
+        let stage_lbl = if is_ready {
+            "Ready! Restarting into new version..."
+        } else {
+            p.stage.label()
         };
-        ui.rounded(x, y, w, 12.0, 6.0, BG_BTN);
-        ui.rounded(x, y, (w * frac).clamp(8.0_f32.min(w), w), 12.0, 6.0, ACCENT);
-        ui.text(Face::Mono, 10.0, x, y + 18.0, ACCENT, p.stage.label());
+        if !show_spinner && !is_ready {
+            ui.m3_wavy_circular_spinner(x + 7.0, cy + 7.0, 6.0, phase);
+            ui.text(Face::Mono, 10.0, x + 20.0, cy, stage_col, stage_lbl);
+        } else {
+            ui.text(Face::Mono, 10.0, x, cy, stage_col, stage_lbl);
+        }
         let dw = ui.measure(Face::Mono, 10.0, &detail);
-        ui.text(Face::Mono, 10.0, x + (w - dw).max(0.0), y + 18.0, TEXT_SEC, &detail);
+        ui.text(Face::Mono, 10.0, x + (w - dw).max(0.0), cy, TEXT_SEC, &detail);
+    }
+
+    fn draw_update_modal(&mut self, ui: &mut Ui, forced: bool) {
+        let Some(rc) = self.remote_cfg.clone() else {
+            return;
+        };
+        let (w, h) = (ui.w, ui.h);
+        ui.fill(0.0, 0.0, w, h, color::hex(0x03060C, 212));
+
+        let active = self.update_busy || self.update_progress.is_some();
+        let card_w = (w - 180.0).clamp(480.0, 640.0);
+        let card_h = if active { 378.0 } else { 316.0 };
+        let cx = (w - card_w) * 0.5;
+        let cy = (h - card_h) * 0.5;
+
+        // Soft outer glow + deep obsidian card
+        ui.rounded(cx - 4.0, cy - 4.0, card_w + 8.0, card_h + 8.0, 22.0, color::hex(0x2DD4BF, 22));
+        ui.rounded(cx, cy, card_w, card_h, 18.0, BG_CARD);
+        ui.border(
+            cx,
+            cy,
+            card_w,
+            card_h,
+            18.0,
+            if self.update_progress.as_ref().is_some_and(|p| p.stage == freedom_pc::updater::UpdateStage::Restarting) {
+                EMERALD
+            } else {
+                ACCENT_BORDER
+            },
+        );
+
+        // Header badge & title
+        let title = if forced {
+            format!("Required Update • PC v{}", rc.pc_version)
+        } else {
+            format!("New Update Available • PC v{}", rc.pc_version)
+        };
+        let pill_txt = format!("v{LAUNCHER_VERSION}  →  v{}", rc.pc_version);
+        let pill_w = (ui.measure(Face::SemiBold, 10.5, &pill_txt) + 22.0).max(112.0);
+        let pill_x = cx + (card_w - pill_w) * 0.5;
+        ui.rounded(pill_x, cy + 20.0, pill_w, 22.0, 11.0, ACCENT_SOFT);
+        ui.border(pill_x, cy + 20.0, pill_w, 22.0, 11.0, ACCENT_BORDER);
+        ui.text_centered(Face::SemiBold, 10.5, cx + card_w * 0.5, cy + 24.0, ACCENT, &pill_txt);
+
+        ui.text_centered(Face::SemiBold, 20.0, cx + card_w * 0.5, cy + 52.0, TEXT, &title);
+
+        if active {
+            self.draw_update_progress_panel(ui, cx + 30.0, cy + 94.0, card_w - 60.0, true);
+            if let Some(status) = &self.update_msg {
+                let sfit = ui.fit_text(Face::Regular, 10.5, status, card_w - 64.0);
+                ui.text_centered(Face::Regular, 10.5, cx + card_w * 0.5, cy + card_h - 82.0, TEXT_SEC, &sfit);
+            }
+            let bar_y = cy + card_h - 52.0;
+            let status_txt = if self.update_progress.as_ref().is_some_and(|p| p.stage == freedom_pc::updater::UpdateStage::Restarting) {
+                format!("Ready! Restarting into v{}...", rc.pc_version)
+            } else {
+                "Updating safely (SHA-256 verified) — please wait...".to_owned()
+            };
+            ui.rounded(cx + 30.0, bar_y, card_w - 60.0, 34.0, 9.0, BG_INPUT);
+            ui.border(cx + 30.0, bar_y, card_w - 60.0, 34.0, 9.0, BORDER_SUBTLE);
+            ui.text_centered(Face::Medium, 11.0, cx + card_w * 0.5, bar_y + 9.0, TEXT_SEC, &status_txt);
+        } else {
+            let log_box_y = cy + 94.0;
+            let log_box_h = 104.0;
+            ui.rounded(cx + 30.0, log_box_y, card_w - 60.0, log_box_h, 11.0, BG_INPUT);
+            ui.border(cx + 30.0, log_box_y, card_w - 60.0, log_box_h, 11.0, BORDER_SUBTLE);
+            ui.text(Face::SemiBold, 10.5, cx + 44.0, log_box_y + 12.0, ACCENT, "WHAT'S NEW");
+            let raw_notes = if rc.pc_changelog.trim().is_empty() {
+                "Performance improvements, stability fixes, and updated shaders."
+            } else {
+                rc.pc_changelog.trim()
+            };
+            // Render up to 3 readable wrapped lines cleanly inside the obsidian box.
+            let max_w = card_w - 88.0;
+            let mut words = raw_notes.split_whitespace();
+            let mut line = String::new();
+            let mut lines: Vec<String> = Vec::new();
+            while let Some(word) = words.next() {
+                let candidate = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+                if ui.measure(Face::Regular, 11.0, &candidate) <= max_w {
+                    line = candidate;
+                } else {
+                    lines.push(std::mem::replace(&mut line, word.to_owned()));
+                    if lines.len() == 3 {
+                        break;
+                    }
+                }
+            }
+            if lines.len() < 3 && !line.is_empty() {
+                lines.push(line);
+            }
+            for (i, l) in lines.iter().enumerate() {
+                let fit = ui.fit_text(Face::Regular, 11.0, l, max_w);
+                ui.text(Face::Regular, 11.0, cx + 44.0, log_box_y + 34.0 + i as f32 * 20.0, TEXT_SEC, &fit);
+            }
+
+            if let Some(err) = &self.update_msg {
+                let efit = ui.fit_text(Face::Mono, 10.0, err, card_w - 60.0);
+                ui.text_centered(Face::Mono, 10.0, cx + card_w * 0.5, cy + 210.0, CORAL, &efit);
+            } else {
+                ui.text_centered(
+                    Face::Regular,
+                    10.5,
+                    cx + card_w * 0.5,
+                    cy + 212.0,
+                    TEXT_MUTED,
+                    "Downloads the official archive, verifies SHA-256, and restarts automatically.",
+                );
+            }
+
+            let btn_y = cy + card_h - 62.0;
+            if forced {
+                self.btn(ui, cx + 30.0, btn_y, card_w - 220.0, 40.0, "Update Now", true, None, ClickAct::InstallUpdate);
+                self.btn(ui, cx + card_w - 178.0, btn_y, 148.0, 40.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
+            } else {
+                self.btn(ui, cx + 30.0, btn_y, card_w - 210.0, 40.0, "Update Now", true, None, ClickAct::InstallUpdate);
+                self.btn(ui, cx + card_w - 168.0, btn_y, 138.0, 40.0, "Later", false, None, ClickAct::DismissUpdateModal);
+            }
+        }
     }
 
     fn draw_updates(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) {
@@ -2523,7 +2800,8 @@ impl PcLauncherApp {
             .remote_cfg
             .as_ref()
             .is_some_and(|rc| rc.update_available);
-        let card_h = if self.update_progress.is_some() { 222.0 } else { 182.0 };
+        let has_progress = self.update_progress.is_some();
+        let card_h = if has_progress { 256.0 } else { 182.0 };
         ui.rounded(x, y, w, card_h, 12.0, BG_CARD);
         ui.border(x, y, w, card_h, 12.0, BORDER_SUBTLE);
         ui.text(
@@ -2545,8 +2823,8 @@ impl PcLauncherApp {
         };
         let fit = ui.fit_text(Face::Regular, 11.5, &msg, w - 36.0);
         ui.text(Face::Regular, 11.5, x + 18.0, y + 46.0, col, &fit);
-        if self.update_progress.is_some() {
-            self.draw_update_progress_bar(ui, x + 18.0, y + 70.0, w - 36.0);
+        if has_progress {
+            self.draw_update_progress_panel(ui, x + 18.0, y + 72.0, w - 36.0, false);
         } else if let Some(status) = &self.update_msg {
             let sfit = ui.fit_text(Face::Mono, 10.0, status, w - 36.0);
             ui.text(Face::Mono, 10.0, x + 18.0, y + 68.0, if self.update_busy { SKY } else { TEXT_SEC }, &sfit);
@@ -2560,12 +2838,17 @@ impl PcLauncherApp {
                 "One-click update downloads the official archive, requires a matching SHA-256, then restarts automatically.",
             );
         }
-        let btn_y = if self.update_progress.is_some() { y + 124.0 } else { y + 94.0 };
+        let btn_y = if has_progress { y + 170.0 } else { y + 94.0 };
         self.btn(ui, x + 18.0, btn_y, 140.0, 34.0, "Check Again", false, None, ClickAct::CheckUpdates);
         if let Some((url, _)) = &asset {
             if update_ready {
-                let label = if self.update_busy { "Downloading Update..." } else { "Install Update" };
-                self.btn(ui, x + 170.0, btn_y, 170.0, 34.0, label, true, None, ClickAct::InstallUpdate);
+                if self.update_busy {
+                    ui.rounded(x + 170.0, btn_y, 170.0, 34.0, 8.0, BG_BTN);
+                    ui.border(x + 170.0, btn_y, 170.0, 34.0, 8.0, BORDER_SUBTLE);
+                    ui.text_centered(Face::SemiBold, 11.5, x + 255.0, btn_y + 9.0, TEXT_MUTED, "Updating...");
+                } else {
+                    self.btn(ui, x + 170.0, btn_y, 170.0, 34.0, "Update Now", true, None, ClickAct::InstallUpdate);
+                }
                 self.btn(ui, x + 350.0, btn_y, 138.0, 34.0, "Release Page", false, None, ClickAct::OpenUrl(RELEASES_PAGE_URL.to_owned()));
             } else {
                 self.btn(ui, x + 170.0, btn_y, 170.0, 34.0, "Download Release", false, None, ClickAct::OpenUrl(url.clone()));
@@ -3174,7 +3457,16 @@ impl PcLauncherApp {
                 spawn_remote_cfg_fetch(self.cfg_tx.clone());
                 self.update_msg = None;
                 self.update_progress = None;
+                self.update_started_at = None;
+                self.update_visual_pct = 0.0;
+                self.update_modal_dismissed = false;
                 self.show_toast("Checking freedom-smp-config...", SKY);
+            }
+            ClickAct::DismissUpdateModal => {
+                if !self.update_busy {
+                    self.update_modal_dismissed = true;
+                    self.dirty = true;
+                }
             }
             ClickAct::InstallUpdate => {
                 if self.update_busy {
@@ -3190,6 +3482,10 @@ impl PcLauncherApp {
                     return;
                 };
                 self.update_busy = true;
+                self.update_modal_dismissed = false;
+                self.update_started_at = Some(Instant::now());
+                self.update_visual_pct = 0.02;
+                self.update_last_anim_at = Instant::now();
                 self.update_msg = Some(format!("Connecting to download PC v{}...", rc.pc_version));
                 self.update_progress = Some(freedom_pc::updater::UpdateProgress {
                     stage: freedom_pc::updater::UpdateStage::Connecting,
@@ -3374,6 +3670,9 @@ impl PcLauncherApp {
     }
 
     fn draw(&mut self) {
+        if self.update_progress.is_some() {
+            self.advance_update_visual_pct();
+        }
         let mut batch = Self::ui_batch(self.size());
         let cursor = (
             self.pointer.0 as f32 / batch.scale,
@@ -3690,7 +3989,13 @@ impl ApplicationHandler for PcLauncherApp {
             return;
         }
         let animating_page = self.page_changed_at.elapsed() < Duration::from_millis(280);
-        if self.installing || animating_page || self.store.busy || self.store.loading {
+        let animating_update = self.update_busy || self.update_progress.is_some();
+        if self.installing
+            || animating_page
+            || animating_update
+            || self.store.busy
+            || self.store.loading
+        {
             self.dirty = true;
         }
         if let Some((_, _, until)) = &self.toast
@@ -3780,7 +4085,7 @@ impl ApplicationHandler for PcLauncherApp {
         {
             w.request_redraw();
         }
-        let wait_ms = if self.smoke_test || animating_page {
+        let wait_ms = if self.smoke_test || animating_page || animating_update {
             16
         } else if self.installing {
             50

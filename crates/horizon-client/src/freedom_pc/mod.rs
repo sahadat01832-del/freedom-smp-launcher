@@ -17,8 +17,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.22";
-pub const LAUNCHER_VERSION_CODE: u32 = 75;
+pub const LAUNCHER_VERSION: &str = "3.0.23";
+pub const LAUNCHER_VERSION_CODE: u32 = 76;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -296,7 +296,7 @@ impl PcConfig {
                 cfg.max_fps = if low_ram { 60 } else { 120 };
             }
         }
-        // One-time migration to v5 safe PC defaults (v3.0.22):
+        // One-time migration to v5 safe PC defaults:
         // - Never let legacy perf_profile_version < 4 overwrite FIFO to Auto/Immediate
         //   or disable entity_culling / shadow_cache (fixed 4GB / Intel HD 4000 stalls).
         // - Default <=6GB RAM, Intel HD, or OpenGL PCs to FIFO + 60 FPS (120 on >6GB iGPUs).

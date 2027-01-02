@@ -8,7 +8,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.SweepGradient;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -19,6 +24,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.LinearInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.text.InputFilter;
@@ -60,12 +66,264 @@ public final class FreedomLauncherActivity extends Activity {
     private static final String KEY_SHADERS_EXTRACTED_VER = "preinstalled_shaders_extracted_ver";
     private static final Pattern VALID_USER = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
 
+    /**
+     * Pure-Canvas 60 FPS animated progress ring with SweepGradient arc, 3 trailing
+     * orbiting spark particles, soft breathing glow, monotonic forward lerp, and
+     * completion emerald ripple burst + animated vector checkmark.
+     */
+    private static final class UpdateRingView extends View {
+        private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint arcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sparkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint checkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF arcRect = new RectF();
+        private final Path checkPath = new Path();
+        private final float density;
+        private SweepGradient arcShader;
+        private int lastShaderSize = 0;
+
+        private float targetProgress = 0f;
+        private float visualProgress = 0f;
+        private float animPhase = 0f;
+        private float celebrateT = 0f;
+        private int mode = 0; // 0=active, 1=success, 2=error
+        private long lastFrameNs = 0L;
+        private ValueAnimator animator;
+
+        UpdateRingView(Context ctx) {
+            super(ctx);
+            this.density = ctx.getResources().getDisplayMetrics().density;
+
+            trackPaint.setStyle(Paint.Style.STROKE);
+            trackPaint.setStrokeWidth(9f * density);
+            trackPaint.setColor(0xFF1A2940);
+
+            arcPaint.setStyle(Paint.Style.STROKE);
+            arcPaint.setStrokeWidth(9f * density);
+            arcPaint.setStrokeCap(Paint.Cap.ROUND);
+
+            glowPaint.setStyle(Paint.Style.STROKE);
+            glowPaint.setStrokeWidth(16f * density);
+            glowPaint.setColor(0x282DD4BF);
+
+            sparkPaint.setStyle(Paint.Style.FILL);
+
+            ripplePaint.setStyle(Paint.Style.STROKE);
+            ripplePaint.setStrokeWidth(3f * density);
+
+            textPaint.setColor(0xFFF8FAFC);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            textPaint.setTypeface(Typeface.DEFAULT_BOLD);
+            textPaint.setTextSize(28f * density);
+
+            checkPaint.setStyle(Paint.Style.STROKE);
+            checkPaint.setStrokeWidth(5.5f * density);
+            checkPaint.setStrokeCap(Paint.Cap.ROUND);
+            checkPaint.setStrokeJoin(Paint.Join.ROUND);
+            checkPaint.setColor(0xFF34D399);
+        }
+
+        void setTargetProgress(float pct) {
+            float clamped = Math.max(0f, Math.min(100f, pct));
+            if (clamped > targetProgress) {
+                targetProgress = clamped;
+            }
+            if (mode != 0) return;
+            invalidate();
+        }
+
+        void setModeSuccess() {
+            targetProgress = 100f;
+            visualProgress = 100f;
+            mode = 1;
+            celebrateT = 0f;
+            startAnim();
+            invalidate();
+        }
+
+        void setModeError() {
+            mode = 2;
+            invalidate();
+        }
+
+        void reset() {
+            targetProgress = 0f;
+            visualProgress = 0f;
+            celebrateT = 0f;
+            mode = 0;
+            lastFrameNs = 0L;
+            startAnim();
+            invalidate();
+        }
+
+        void startAnim() {
+            if (animator != null && animator.isRunning()) return;
+            stopAnim();
+            lastFrameNs = 0L;
+            animator = ValueAnimator.ofFloat(0f, 1f);
+            animator.setDuration(1000L);
+            animator.setRepeatCount(ValueAnimator.INFINITE);
+            animator.setInterpolator(new LinearInterpolator());
+            animator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override
+                public void onAnimationUpdate(ValueAnimator animation) {
+                    long now = System.nanoTime();
+                    float dt = lastFrameNs == 0L
+                            ? 0.016f
+                            : Math.min(0.05f, Math.max(0.001f, (now - lastFrameNs) / 1_000_000_000f));
+                    lastFrameNs = now;
+                    animPhase = (animPhase + dt * 110f) % 360f;
+                    if (mode == 0 && visualProgress < targetProgress) {
+                        float step = Math.max(dt * 18f, (targetProgress - visualProgress) * Math.min(1f, dt * 8f));
+                        visualProgress = Math.min(targetProgress, visualProgress + step);
+                    } else if (mode == 1 && celebrateT < 1f) {
+                        celebrateT = Math.min(1f, celebrateT + dt * 1.45f);
+                    }
+                    invalidate();
+                }
+            });
+            animator.start();
+        }
+
+        void stopAnim() {
+            if (animator != null) {
+                try { animator.cancel(); } catch (Throwable ignored) {}
+                animator = null;
+            }
+            lastFrameNs = 0L;
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            if (mode == 0 || (mode == 1 && celebrateT < 1f)) {
+                startAnim();
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            stopAnim();
+            super.onDetachedFromWindow();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            float cx = w * 0.5f;
+            float cy = h * 0.5f;
+            int minDim = Math.min(w, h);
+            float pad = 20f * density;
+            float radius = Math.max(12f * density, (minDim * 0.5f) - pad);
+            arcRect.set(cx - radius, cy - radius, cx + radius, cy + radius);
+
+            if (arcShader == null || lastShaderSize != minDim) {
+                lastShaderSize = minDim;
+                arcShader = new SweepGradient(
+                        cx, cy,
+                        new int[]{0xFF2DD4BF, 0xFF34D399, 0xFF60A5FA, 0xFF2DD4BF},
+                        new float[]{0f, 0.35f, 0.72f, 1f});
+            }
+
+            float breath = 0.5f + 0.5f * (float) Math.sin(Math.toRadians(animPhase * 1.5f));
+            if (mode == 1) {
+                glowPaint.setColor(Color.argb(Math.round(45 + 30 * (1f - celebrateT)), 52, 211, 153));
+            } else if (mode == 2) {
+                glowPaint.setColor(0x38F87171);
+            } else {
+                glowPaint.setColor(Color.argb(Math.round(28 + 26 * breath), 45, 212, 191));
+            }
+            canvas.drawCircle(cx, cy, radius, glowPaint);
+            canvas.drawCircle(cx, cy, radius, trackPaint);
+
+            if (mode == 1) {
+                arcPaint.setShader(null);
+                arcPaint.setColor(0xFF34D399);
+                canvas.drawArc(arcRect, -90f, 360f, false, arcPaint);
+
+                // Expanding emerald ripple burst on completion.
+                if (celebrateT < 1f) {
+                    float eased = 1f - (1f - celebrateT) * (1f - celebrateT);
+                    float rippleR = radius + eased * 18f * density;
+                    int alpha = Math.round((1f - celebrateT) * 165f);
+                    ripplePaint.setColor(Color.argb(Math.max(0, alpha), 52, 211, 153));
+                    canvas.drawCircle(cx, cy, rippleR, ripplePaint);
+                }
+
+                // Animated vector checkmark inside the ring.
+                float ck = Math.min(1f, celebrateT * 1.8f);
+                float x1 = cx - radius * 0.28f;
+                float y1 = cy + radius * 0.02f;
+                float x2 = cx - radius * 0.07f;
+                float y2 = cy + radius * 0.23f;
+                float x3 = cx + radius * 0.30f;
+                float y3 = cy - radius * 0.20f;
+                checkPath.reset();
+                checkPath.moveTo(x1, y1);
+                if (ck <= 0.42f) {
+                    float t = ck / 0.42f;
+                    checkPath.lineTo(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                } else {
+                    float t = (ck - 0.42f) / 0.58f;
+                    checkPath.lineTo(x2, y2);
+                    checkPath.lineTo(x2 + (x3 - x2) * t, y2 + (y3 - y2) * t);
+                }
+                canvas.drawPath(checkPath, checkPaint);
+            } else if (mode == 2) {
+                arcPaint.setShader(null);
+                arcPaint.setColor(0xFFF87171);
+                float sweep = Math.max(24f, visualProgress * 3.6f);
+                canvas.drawArc(arcRect, -90f, sweep, false, arcPaint);
+                textPaint.setColor(0xFFF87171);
+                float ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f;
+                canvas.drawText("!", cx, ty, textPaint);
+            } else {
+                float sweep = Math.max(12f, Math.min(360f, visualProgress * 3.6f));
+                arcPaint.setShader(arcShader);
+                canvas.save();
+                canvas.rotate(animPhase - 90f, cx, cy);
+                canvas.drawArc(arcRect, -animPhase, sweep, false, arcPaint);
+                canvas.restore();
+
+                // 3 orbiting spark particles trailing behind the progress tip.
+                float tipDeg = -90f + sweep;
+                float[] offsets = {0f, -11f, -24f};
+                float[] radii = {5.2f * density, 3.6f * density, 2.3f * density};
+                int[] alphas = {245, 175, 105};
+                for (int i = 0; i < 3; i++) {
+                    double rad = Math.toRadians(tipDeg + offsets[i]);
+                    float sx = cx + radius * (float) Math.cos(rad);
+                    float sy = cy + radius * (float) Math.sin(rad);
+                    sparkPaint.setColor(Color.argb(alphas[i] / 3, 94, 234, 212));
+                    canvas.drawCircle(sx, sy, radii[i] * 2.1f, sparkPaint);
+                    sparkPaint.setColor(Color.argb(alphas[i], i == 0 ? 240 : 94, 253, i == 0 ? 250 : 212));
+                    canvas.drawCircle(sx, sy, radii[i], sparkPaint);
+                }
+
+                textPaint.setColor(0xFFF8FAFC);
+                int pct = Math.min(99, Math.max(0, Math.round(visualProgress)));
+                String label = pct + "%";
+                float ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f;
+                canvas.drawText(label, cx, ty, textPaint);
+            }
+        }
+    }
+
     private FreedomGraphicsProbe.ProbeResult currentProbe;
     private FreedomRemoteConfig.Config remoteConfig;
     private boolean bypassMaintenanceOffline = false;
+    private boolean optionalUpdateDismissedThisLaunch = false;
     private boolean splashAnimDone = false;
     private boolean configLoaded = false;
     private View splashRootView;
+    private UpdateRingView activeUpdateRing;
     private boolean securityLockedScreen = false;
     private boolean micAskedThisLaunch = false;
     private boolean awaitingMicPermission = false;
@@ -75,6 +333,7 @@ public final class FreedomLauncherActivity extends Activity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final java.util.List<ObjectAnimator> splashAnimators = new java.util.ArrayList<>();
     private Runnable splashGateRunnable;
+    private Runnable activeConnectCreep;
 
     private void cancelSplashAnimations() {
         for (ObjectAnimator a : splashAnimators) {
@@ -84,6 +343,13 @@ public final class FreedomLauncherActivity extends Activity {
         if (splashGateRunnable != null) {
             mainHandler.removeCallbacks(splashGateRunnable);
             splashGateRunnable = null;
+        }
+    }
+
+    private void cancelConnectCreep() {
+        if (activeConnectCreep != null) {
+            mainHandler.removeCallbacks(activeConnectCreep);
+            activeConnectCreep = null;
         }
     }
 
@@ -100,6 +366,11 @@ public final class FreedomLauncherActivity extends Activity {
     @Override
     protected void onDestroy() {
         cancelSplashAnimations();
+        cancelConnectCreep();
+        if (activeUpdateRing != null) {
+            try { activeUpdateRing.stopAnim(); } catch (Throwable ignored) {}
+            activeUpdateRing = null;
+        }
         setUpdateKeepScreenOn(false);
         try { FreedomGlassKit.dismissToastNow(); } catch (Throwable ignored) {}
         super.onDestroy();
@@ -271,7 +542,20 @@ public final class FreedomLauncherActivity extends Activity {
             return;
         }
         if (remoteConfig != null && remoteConfig.isForcedUpdateRequired(BuildConfig.VERSION_CODE)) {
-            showForcedUpdateUi(remoteConfig);
+            showUpdateUi(remoteConfig, true, null);
+            return;
+        }
+        if (remoteConfig != null
+                && !optionalUpdateDismissedThisLaunch
+                && remoteConfig.isOptionalUpdateAvailable(BuildConfig.VERSION_CODE)
+                && remoteConfig.apkDownloadUrl != null
+                && remoteConfig.apkDownloadUrl.trim().startsWith("https://")) {
+            showUpdateUi(remoteConfig, false, new Runnable() {
+                @Override public void run() {
+                    optionalUpdateDismissedThisLaunch = true;
+                    handleRemoteConfigReady();
+                }
+            });
             return;
         }
 
@@ -308,7 +592,7 @@ public final class FreedomLauncherActivity extends Activity {
                                 break;
                             case FORCE_UPDATE:
                                 if (cfg != null) {
-                                    showForcedUpdateUi(cfg);
+                                    showUpdateUi(cfg, true, null);
                                 } else {
                                     securityLockedScreen = true;
                                     showLauncherDisabledUi(
@@ -320,11 +604,19 @@ public final class FreedomLauncherActivity extends Activity {
                                 showRequireInternetUi(probe, username, cfg);
                                 break;
                             case UPDATE_BANNER_AVAILABLE:
-                                Toast.makeText(
-                                        FreedomLauncherActivity.this,
-                                        "New Update Available (build " + decision.latestVersionCode + ")! Visit Freedom SMP Releases.",
-                                        Toast.LENGTH_LONG).show();
-                                launchGameProcess(probe, username, cfg);
+                                if (!optionalUpdateDismissedThisLaunch
+                                        && cfg != null
+                                        && cfg.apkDownloadUrl != null
+                                        && cfg.apkDownloadUrl.trim().startsWith("https://")) {
+                                    showUpdateUi(cfg, false, new Runnable() {
+                                        @Override public void run() {
+                                            optionalUpdateDismissedThisLaunch = true;
+                                            launchGameProcess(probe, username, cfg);
+                                        }
+                                    });
+                                } else {
+                                    launchGameProcess(probe, username, cfg);
+                                }
                                 break;
                             case ALLOW_SMOOTH_PLAY:
                             default:
@@ -667,7 +959,42 @@ public final class FreedomLauncherActivity extends Activity {
     }
 
     private void showForcedUpdateUi(final FreedomRemoteConfig.Config cfg) {
-        securityLockedScreen = true;
+        showUpdateUi(cfg, true, null);
+    }
+
+    private void styleStepPill(TextView pill, String baseLabel, int state) {
+        // state: 0=pending, 1=active, 2=completed
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(12));
+        if (state == 2) {
+            pill.setText("✓ " + baseLabel);
+            pill.setTextColor(0xFF34D399);
+            bg.setColor(0x2434D399);
+            bg.setStroke(dp(1), 0xCC34D399);
+        } else if (state == 1) {
+            pill.setText(baseLabel);
+            pill.setTextColor(0xFF5EEAD4);
+            bg.setColor(0x282DD4BF);
+            bg.setStroke(dp(1), 0xCC2DD4BF);
+        } else {
+            pill.setText(baseLabel);
+            pill.setTextColor(0xFF64748B);
+            bg.setColor(0xFF111B2B);
+            bg.setStroke(dp(1), 0x44475569);
+        }
+        pill.setBackground(bg);
+    }
+
+    private void showUpdateUi(
+            final FreedomRemoteConfig.Config cfg,
+            final boolean forced,
+            final Runnable onLater) {
+        cancelConnectCreep();
+        if (activeUpdateRing != null) {
+            try { activeUpdateRing.stopAnim(); } catch (Throwable ignored) {}
+            activeUpdateRing = null;
+        }
+        securityLockedScreen = forced;
         final FrameLayout screen = new FrameLayout(this);
         screen.setBackgroundColor(0xFF05080F);
 
@@ -677,52 +1004,85 @@ public final class FreedomLauncherActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setPadding(dp(24), dp(24), dp(24), dp(24));
+        root.setPadding(dp(20), dp(20), dp(20), dp(20));
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setPadding(dp(24), dp(24), dp(24), dp(24));
+        card.setPadding(dp(24), dp(24), dp(24), dp(22));
         GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF0F1724);
-        cardBg.setCornerRadius(dp(18));
-        cardBg.setStroke(dp(1), 0xCCF5B82E);
+        cardBg.setColor(0xFF0E1624);
+        cardBg.setCornerRadius(dp(20));
+        cardBg.setStroke(dp(1), 0xBB2DD4BF);
         card.setBackground(cardBg);
 
         ImageView logo = new ImageView(this);
         int logoRes = getResources().getIdentifier("launcher_icon", "drawable", getPackageName());
         if (logoRes != 0) logo.setImageResource(logoRes);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(64), dp(64));
-        logoLp.bottomMargin = dp(12);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(58), dp(58));
+        logoLp.bottomMargin = dp(10);
         card.addView(logo, logoLp);
 
         TextView title = new TextView(this);
-        title.setText("Update Required • Freedom SMP v" + cfg.latestVersionName);
-        title.setTextColor(0xFFF87171);
-        title.setTextSize(19);
+        title.setText((forced ? "Required Update • v" : "Update Available • v") + cfg.latestVersionName);
+        title.setTextColor(0xFFF8FAFC);
+        title.setTextSize(19f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         card.addView(title);
 
-        TextView body = new TextView(this);
-        body.setText("Your launcher version (v" + BuildConfig.VERSION_NAME
-                + ", build " + BuildConfig.VERSION_CODE + ") is outdated.\n"
-                + "Minimum required build: " + cfg.minSupportedVersionCode + ".\n\n"
-                + cfg.updateChangelog);
-        body.setTextColor(0xFFF8FAFC);
-        body.setTextSize(13);
-        body.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(dp(320), LinearLayout.LayoutParams.WRAP_CONTENT);
-        bLp.topMargin = dp(10);
-        bLp.bottomMargin = dp(18);
-        card.addView(body, bLp);
+        TextView verPill = new TextView(this);
+        verPill.setText("v" + BuildConfig.VERSION_NAME + "  →  v" + cfg.latestVersionName);
+        verPill.setTextColor(0xFF5EEAD4);
+        verPill.setTextSize(12f);
+        verPill.setTypeface(Typeface.DEFAULT_BOLD);
+        verPill.setPadding(dp(12), dp(4), dp(12), dp(4));
+        GradientDrawable verPillBg = new GradientDrawable();
+        verPillBg.setColor(0x222DD4BF);
+        verPillBg.setCornerRadius(dp(12));
+        verPillBg.setStroke(dp(1), 0x662DD4BF);
+        verPill.setBackground(verPillBg);
+        LinearLayout.LayoutParams vpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        vpLp.topMargin = dp(8);
+        vpLp.bottomMargin = dp(14);
+        card.addView(verPill, vpLp);
 
-        // Full-Screen Centered Update Loading Overlay (no scrolling needed on small phones)
+        LinearLayout notesBox = new LinearLayout(this);
+        notesBox.setOrientation(LinearLayout.VERTICAL);
+        notesBox.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable notesBg = new GradientDrawable();
+        notesBg.setColor(0xFF0A111D);
+        notesBg.setCornerRadius(dp(12));
+        notesBg.setStroke(dp(1), 0x33475569);
+        notesBox.setBackground(notesBg);
+
+        TextView body = new TextView(this);
+        String rawNotes = cfg.updateChangelog != null ? cfg.updateChangelog.trim() : "";
+        if (rawNotes.isEmpty()) {
+            rawNotes = forced
+                    ? "This version includes required fixes and server compatibility updates."
+                    : "A newer version of Freedom SMP is ready with fixes and improvements.";
+        }
+        body.setText(rawNotes);
+        body.setTextColor(0xFFCBD5E1);
+        body.setTextSize(12.5f);
+        body.setMaxLines(4);
+        body.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        body.setGravity(Gravity.CENTER);
+        notesBox.addView(body, new LinearLayout.LayoutParams(
+                dp(290), LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        nbLp.bottomMargin = dp(18);
+        card.addView(notesBox, nbLp);
+
+        // Full-Screen Centered Update Loading Overlay with 60 FPS Canvas Ring + 3-Step Stepper
         final LinearLayout overlay = new LinearLayout(this);
         overlay.setOrientation(LinearLayout.VERTICAL);
         overlay.setGravity(Gravity.CENTER);
         overlay.setBackgroundColor(0xF505080F);
-        overlay.setPadding(dp(24), dp(20), dp(24), dp(20));
+        overlay.setPadding(dp(20), dp(18), dp(20), dp(18));
         overlay.setClickable(true);
         overlay.setFocusable(true);
         overlay.setVisibility(View.GONE);
@@ -730,74 +1090,70 @@ public final class FreedomLauncherActivity extends Activity {
         final LinearLayout ovCard = new LinearLayout(this);
         ovCard.setOrientation(LinearLayout.VERTICAL);
         ovCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        ovCard.setPadding(dp(24), dp(20), dp(24), dp(20));
+        ovCard.setPadding(dp(22), dp(20), dp(22), dp(20));
         GradientDrawable ovCardBg = new GradientDrawable();
-        ovCardBg.setColor(0xFF0F1724);
-        ovCardBg.setCornerRadius(dp(18));
-        ovCardBg.setStroke(dp(1), 0xAA2DD4BF);
+        ovCardBg.setColor(0xFF0E1624);
+        ovCardBg.setCornerRadius(dp(20));
+        ovCardBg.setStroke(dp(1), 0xBB2DD4BF);
         ovCard.setBackground(ovCardBg);
-
-        LinearLayout headerRow = new LinearLayout(this);
-        headerRow.setOrientation(LinearLayout.HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        final ProgressBar spinner = new ProgressBar(this);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFF2DD4BF));
-        }
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(28), dp(28));
-        spLp.rightMargin = dp(12);
-        headerRow.addView(spinner, spLp);
 
         final TextView ovTitle = new TextView(this);
         ovTitle.setText("Updating to v" + cfg.latestVersionName);
         ovTitle.setTextColor(0xFFF8FAFC);
         ovTitle.setTextSize(17.5f);
         ovTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        headerRow.addView(ovTitle);
-        ovCard.addView(headerRow);
+        ovTitle.setGravity(Gravity.CENTER);
+        ovCard.addView(ovTitle);
 
-        final TextView progPercent = new TextView(this);
-        progPercent.setText("0%");
-        progPercent.setTextColor(0xFF2DD4BF);
-        progPercent.setTextSize(30f);
-        progPercent.setTypeface(Typeface.DEFAULT_BOLD);
-        progPercent.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams pctLp = new LinearLayout.LayoutParams(
+        // 3-step horizontal stepper pill row
+        LinearLayout stepperRow = new LinearLayout(this);
+        stepperRow.setOrientation(LinearLayout.HORIZONTAL);
+        stepperRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams stepRowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        pctLp.topMargin = dp(10);
-        ovCard.addView(progPercent, pctLp);
+        stepRowLp.topMargin = dp(12);
+        stepRowLp.bottomMargin = dp(8);
+
+        final String[] stepNames = {"1. Download", "2. Verify", "3. Install"};
+        final TextView[] stepPills = new TextView[3];
+        for (int i = 0; i < 3; i++) {
+            TextView pill = new TextView(this);
+            pill.setTextSize(11f);
+            pill.setTypeface(Typeface.DEFAULT_BOLD);
+            pill.setPadding(dp(10), dp(4), dp(10), dp(4));
+            styleStepPill(pill, stepNames[i], i == 0 ? 1 : 0);
+            LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (i > 0) pLp.leftMargin = dp(6);
+            stepperRow.addView(pill, pLp);
+            stepPills[i] = pill;
+        }
+        ovCard.addView(stepperRow, stepRowLp);
+
+        final UpdateRingView ringView = new UpdateRingView(this);
+        activeUpdateRing = ringView;
+        LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(168), dp(168));
+        ringLp.topMargin = dp(2);
+        ringLp.bottomMargin = dp(4);
+        ovCard.addView(ringView, ringLp);
 
         final TextView progStage = new TextView(this);
         progStage.setText("Connecting to update server...");
         progStage.setTextColor(0xFF5EEAD4);
-        progStage.setTextSize(13.5f);
+        progStage.setTextSize(14f);
         progStage.setTypeface(Typeface.DEFAULT_BOLD);
         progStage.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        stLp.topMargin = dp(2);
-        ovCard.addView(progStage, stLp);
-
-        final ProgressBar progressBar = new ProgressBar(
-                this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        progressBar.setIndeterminate(true);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(0xFF2DD4BF));
-            progressBar.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(0xFF2DD4BF));
-            progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF1E3048));
-        }
-        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(300), dp(14));
-        barLp.topMargin = dp(12);
-        barLp.bottomMargin = dp(10);
-        ovCard.addView(progressBar, barLp);
+        ovCard.addView(progStage);
 
         final TextView progDetail = new TextView(this);
         progDetail.setText("Preparing download...");
         progDetail.setTextColor(0xFFCBD5E1);
         progDetail.setTextSize(12f);
         progDetail.setGravity(Gravity.CENTER);
-        ovCard.addView(progDetail);
+        LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
+                dp(290), LinearLayout.LayoutParams.WRAP_CONTENT);
+        detLp.topMargin = dp(4);
+        ovCard.addView(progDetail, detLp);
 
         final TextView progHint = new TextView(this);
         progHint.setText("Please keep this screen open while updating.");
@@ -805,7 +1161,7 @@ public final class FreedomLauncherActivity extends Activity {
         progHint.setTextSize(11f);
         progHint.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                dp(290), LinearLayout.LayoutParams.WRAP_CONTENT);
         hintLp.topMargin = dp(6);
         ovCard.addView(progHint, hintLp);
 
@@ -816,26 +1172,56 @@ public final class FreedomLauncherActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         ovBtnsLp.topMargin = dp(14);
 
+        final Button ovPermBtn = new Button(this);
+        ovPermBtn.setText("Grant Permission");
+        ovPermBtn.setTextColor(0xFF041418);
+        ovPermBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        ovPermBtn.setAllCaps(false);
+        GradientDrawable permBg = new GradientDrawable();
+        permBg.setColor(0xFFF5B82E);
+        permBg.setCornerRadius(dp(10));
+        ovPermBtn.setBackground(permBg);
+        ovPermBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
+        ovPermBtn.setVisibility(View.GONE);
+        ovPermBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        Intent permIntent = new Intent(
+                                android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(permIntent);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+        LinearLayout.LayoutParams permLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        permLp.rightMargin = dp(8);
+        ovBtns.addView(ovPermBtn, permLp);
+
         final Button ovActionBtn = new Button(this);
         ovActionBtn.setText("Retry Download");
         ovActionBtn.setTextColor(0xFFF8FAFC);
         ovActionBtn.setTypeface(Typeface.DEFAULT_BOLD);
         ovActionBtn.setAllCaps(false);
-        GradientDrawable ovBtnBg = new GradientDrawable();
-        ovBtnBg.setColor(0xFF0D9488);
+        GradientDrawable ovBtnBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF0D9488, 0xFF0284C7});
         ovBtnBg.setCornerRadius(dp(10));
         ovActionBtn.setBackground(ovBtnBg);
-        ovActionBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        ovActionBtn.setPadding(dp(18), dp(9), dp(18), dp(9));
         ovActionBtn.setVisibility(View.GONE);
         ovBtns.addView(ovActionBtn);
+        ovCard.addView(ovBtns, ovBtnsLp);
 
         final Button browserFallbackBtn = new Button(this);
         browserFallbackBtn.setText("Open in Browser");
-        browserFallbackBtn.setTextColor(0xFFCBD5E1);
+        browserFallbackBtn.setTextColor(0xFF94A3B8);
         browserFallbackBtn.setAllCaps(false);
-        browserFallbackBtn.setTextSize(12f);
+        browserFallbackBtn.setTextSize(11.5f);
         browserFallbackBtn.setBackgroundColor(Color.TRANSPARENT);
-        browserFallbackBtn.setPadding(dp(16), dp(10), dp(16), dp(10));
+        browserFallbackBtn.setPadding(dp(12), dp(6), dp(12), dp(4));
         browserFallbackBtn.setVisibility(View.GONE);
         browserFallbackBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -847,25 +1233,70 @@ public final class FreedomLauncherActivity extends Activity {
                 }
             }
         });
-        ovBtns.addView(browserFallbackBtn);
-        ovCard.addView(ovBtns, ovBtnsLp);
+        ovCard.addView(browserFallbackBtn);
+
         overlay.addView(ovCard, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER);
+
         final Button downloadBtn = new Button(this);
-        downloadBtn.setText("Download Latest APK");
+        downloadBtn.setText("Update Now");
         downloadBtn.setTextColor(0xFFF8FAFC);
         downloadBtn.setTypeface(Typeface.DEFAULT_BOLD);
         downloadBtn.setAllCaps(false);
-        GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(0xFFF87171);
+        GradientDrawable btnBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xFF0D9488, 0xFF0284C7});
         btnBg.setCornerRadius(dp(12));
         downloadBtn.setBackground(btnBg);
-        downloadBtn.setPadding(dp(24), dp(12), dp(24), dp(12));
+        downloadBtn.setPadding(dp(24), dp(11), dp(24), dp(11));
+        actionRow.addView(downloadBtn);
+
+        if (!forced && onLater != null) {
+            Button laterBtn = new Button(this);
+            laterBtn.setText("Later");
+            laterBtn.setTextColor(0xFFCBD5E1);
+            laterBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            laterBtn.setAllCaps(false);
+            GradientDrawable laterBg = new GradientDrawable();
+            laterBg.setColor(0xFF162235);
+            laterBg.setCornerRadius(dp(12));
+            laterBg.setStroke(dp(1), 0x4494A3B8);
+            laterBtn.setBackground(laterBg);
+            laterBtn.setPadding(dp(20), dp(11), dp(20), dp(11));
+            laterBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    cancelConnectCreep();
+                    setUpdateKeepScreenOn(false);
+                    if (activeUpdateRing != null) {
+                        try { activeUpdateRing.stopAnim(); } catch (Throwable ignored) {}
+                    }
+                    onLater.run();
+                }
+            });
+            LinearLayout.LayoutParams laterLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            laterLp.leftMargin = dp(10);
+            actionRow.addView(laterBtn, laterLp);
+        }
 
         final java.util.concurrent.atomic.AtomicBoolean updateRunning = new java.util.concurrent.atomic.AtomicBoolean(false);
         final java.io.File readyApkFile = new java.io.File(new java.io.File(getFilesDir(), "updates"), "freedom_update.apk");
         final boolean[] installReady = {false};
+
+        final java.util.concurrent.atomic.AtomicInteger currentStep = new java.util.concurrent.atomic.AtomicInteger(0);
+        final Runnable applyStepper = new Runnable() {
+            @Override public void run() {
+                int s = currentStep.get();
+                for (int i = 0; i < 3; i++) {
+                    int pillState = s >= 3 ? 2 : (i < s ? 2 : (i == s ? 1 : 0));
+                    styleStepPill(stepPills[i], stepNames[i], pillState);
+                }
+            }
+        };
 
         final Runnable startDownload = new Runnable() {
             @Override
@@ -885,23 +1316,38 @@ public final class FreedomLauncherActivity extends Activity {
                     return;
                 }
                 if (!updateRunning.compareAndSet(false, true)) return;
+                cancelConnectCreep();
                 installReady[0] = false;
                 setUpdateKeepScreenOn(true);
                 downloadBtn.setEnabled(false);
-                downloadBtn.setText("Updating... Please Wait");
+                downloadBtn.setText("Updating...");
                 overlay.setVisibility(View.VISIBLE);
-                spinner.setVisibility(View.VISIBLE);
+                ovPermBtn.setVisibility(View.GONE);
                 ovActionBtn.setVisibility(View.GONE);
                 browserFallbackBtn.setVisibility(View.GONE);
                 ovTitle.setText("Updating to v" + cfg.latestVersionName);
-                progPercent.setText("...");
-                progPercent.setTextColor(0xFF2DD4BF);
+                currentStep.set(0);
+                applyStepper.run();
+                ringView.reset();
+                ringView.setTargetProgress(1f);
                 progStage.setTextColor(0xFF5EEAD4);
                 progStage.setText("Connecting to update server...");
-                progressBar.setIndeterminate(true);
-                progressBar.setProgress(0);
-                progDetail.setText("Starting download for Freedom SMP v" + cfg.latestVersionName + "...");
+                progDetail.setText("Preparing Freedom SMP v" + cfg.latestVersionName + "...");
                 progHint.setText("Please keep this screen open while updating.");
+
+                // Smooth creep 1% -> 4% while connecting so the ring feels alive immediately.
+                final float[] connectPct = {1f};
+                activeConnectCreep = new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed() || !updateRunning.get()) return;
+                        if (connectPct[0] < 4f) {
+                            connectPct[0] = Math.min(4f, connectPct[0] + 0.5f);
+                            ringView.setTargetProgress(connectPct[0]);
+                            mainHandler.postDelayed(this, 180L);
+                        }
+                    }
+                };
+                mainHandler.postDelayed(activeConnectCreep, 180L);
 
                 new Thread(new Runnable() {
                     @Override public void run() {
@@ -922,7 +1368,7 @@ public final class FreedomLauncherActivity extends Activity {
                             long total = 0L;
                             long startMs = System.currentTimeMillis();
                             long lastPostMs = 0L;
-                            int lastPct = -1;
+                            float maxTarget = 4f;
                             try (java.io.InputStream is = conn.getInputStream();
                                  java.io.FileOutputStream fos = new java.io.FileOutputStream(part)) {
                                 byte[] buf = new byte[65536];
@@ -933,36 +1379,41 @@ public final class FreedomLauncherActivity extends Activity {
                                     md.update(buf, 0, n);
                                     fos.write(buf, 0, n);
                                     long nowMs = System.currentTimeMillis();
-                                    final int pct = expectedLen > 0L
-                                            ? (int) Math.min(100L, (total * 100L) / expectedLen)
-                                            : -1;
-                                    if (nowMs - lastPostMs >= 100L || (pct >= 0 && pct != lastPct && pct == 100)) {
+                                    if (nowMs - lastPostMs >= 90L || (expectedLen > 0L && total >= expectedLen)) {
                                         lastPostMs = nowMs;
-                                        lastPct = pct;
                                         final long fTotal = total;
                                         final double elapsedS = Math.max(0.15, (nowMs - startMs) / 1000.0);
                                         final double speedBytes = fTotal / elapsedS;
                                         final double speedMb = speedBytes / 1048576.0;
+                                        final float mapped;
+                                        if (expectedLen > 0L) {
+                                            float frac = Math.min(1f, (float) fTotal / (float) expectedLen);
+                                            mapped = 4f + 82f * frac;
+                                        } else {
+                                            double mb = fTotal / 1048576.0;
+                                            mapped = 4f + 76f * (1f - (float) Math.exp(-mb / 28.0));
+                                        }
+                                        if (mapped > maxTarget) maxTarget = mapped;
+                                        final float fTarget = maxTarget;
                                         final long etaS = (expectedLen > fTotal && speedBytes > 1024.0)
                                                 ? Math.max(1L, Math.round((expectedLen - fTotal) / speedBytes))
                                                 : -1L;
-                                        mainHandler.post(() -> {
-                                            if (expectedLen > 0L) {
-                                                progressBar.setIndeterminate(false);
-                                                progressBar.setProgress(pct);
-                                                progPercent.setText(pct + "%");
+                                        runOnUiThread(new Runnable() {
+                                            @Override public void run() {
+                                                if (isFinishing() || isDestroyed()) return;
+                                                cancelConnectCreep();
+                                                ringView.setTargetProgress(fTarget);
                                                 progStage.setText("Downloading Update...");
-                                                String etaTxt = etaS > 0L ? ("  •  ~" + etaS + "s left") : "";
-                                                progDetail.setText(String.format(java.util.Locale.US,
-                                                        "%.1f MB / %.1f MB  •  %.1f MB/s%s",
-                                                        fTotal / 1048576.0, expectedLen / 1048576.0, speedMb, etaTxt));
-                                            } else {
-                                                progressBar.setIndeterminate(true);
-                                                progPercent.setText("...");
-                                                progStage.setText("Downloading Update...");
-                                                progDetail.setText(String.format(java.util.Locale.US,
-                                                        "%.1f MB downloaded  •  %.1f MB/s",
-                                                        fTotal / 1048576.0, speedMb));
+                                                if (expectedLen > 0L) {
+                                                    String etaTxt = etaS > 0L ? ("  •  ~" + etaS + "s left") : "";
+                                                    progDetail.setText(String.format(java.util.Locale.US,
+                                                            "%.1f / %.1f MB  •  %.1f MB/s%s",
+                                                            fTotal / 1048576.0, expectedLen / 1048576.0, speedMb, etaTxt));
+                                                } else {
+                                                    progDetail.setText(String.format(java.util.Locale.US,
+                                                            "%.1f MB downloaded  •  %.1f MB/s",
+                                                            fTotal / 1048576.0, speedMb));
+                                                }
                                             }
                                         });
                                     }
@@ -972,11 +1423,17 @@ public final class FreedomLauncherActivity extends Activity {
                             if (total == 0L || (expectedLen > 0L && total != expectedLen)) {
                                 throw new java.io.IOException("Incomplete download");
                             }
-                            mainHandler.post(() -> {
-                                progressBar.setIndeterminate(true);
-                                progPercent.setText("100%");
-                                progStage.setText("Verifying Security Checksum...");
-                                progDetail.setText("Checking SHA-256 & APK signature...");
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    cancelConnectCreep();
+                                    currentStep.set(1);
+                                    applyStepper.run();
+                                    ringView.setTargetProgress(90f);
+                                    progStage.setTextColor(0xFF5EEAD4);
+                                    progStage.setText("Verifying Security Checksum...");
+                                    progDetail.setText("Checking SHA-256 & APK signature...");
+                                }
                             });
                             if (cfg.apkSha256 != null && cfg.apkSha256.length() == 64) {
                                 byte[] dig = md.digest();
@@ -986,65 +1443,101 @@ public final class FreedomLauncherActivity extends Activity {
                                     throw new SecurityException("SHA-256 mismatch");
                                 }
                             }
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    ringView.setTargetProgress(96f);
+                                    progDetail.setText("Finalizing update package...");
+                                }
+                            });
                             if (dst.exists()) dst.delete();
                             if (!part.renameTo(dst)) throw new java.io.IOException("Rename failed");
-                            mainHandler.post(() -> {
-                                updateRunning.set(false);
-                                installReady[0] = true;
-                                setUpdateKeepScreenOn(false);
-                                spinner.setVisibility(View.GONE);
-                                progressBar.setIndeterminate(false);
-                                progressBar.setProgress(100);
-                                progPercent.setText("✓");
-                                progPercent.setTextColor(0xFF34D399);
-                                progStage.setTextColor(0xFF34D399);
-                                progStage.setText("Ready! Opening Installer...");
-                                progDetail.setText("Tap Install on the next screen to finish updating.");
-                                progHint.setText("If you cancelled the prompt, tap Install Update Again below.");
-                                ovActionBtn.setText("Install Update Again");
-                                ovActionBtn.setVisibility(View.VISIBLE);
-                                browserFallbackBtn.setVisibility(View.VISIBLE);
-                                downloadBtn.setEnabled(true);
-                                downloadBtn.setText("Install Update Again");
-                                dev.horizon.android.HorizonActivity.installApk(
-                                        FreedomLauncherActivity.this, dst.getAbsolutePath());
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    cancelConnectCreep();
+                                    updateRunning.set(false);
+                                    installReady[0] = true;
+                                    setUpdateKeepScreenOn(false);
+                                    boolean needsUnknownPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                                            && !getPackageManager().canRequestPackageInstalls();
+                                    currentStep.set(needsUnknownPerm ? 2 : 3);
+                                    applyStepper.run();
+                                    ringView.setModeSuccess();
+                                    progStage.setTextColor(0xFF34D399);
+                                    ovActionBtn.setText("Open Installer");
+                                    ovActionBtn.setVisibility(View.VISIBLE);
+                                    browserFallbackBtn.setVisibility(View.VISIBLE);
+                                    downloadBtn.setEnabled(true);
+                                    downloadBtn.setText("Open Installer");
+                                    if (needsUnknownPerm) {
+                                        progStage.setText("Permission Needed to Install");
+                                        progDetail.setText("Step 3: Allow 'Install unknown apps', then tap Install");
+                                        progHint.setText("Return here after enabling permission and tap Open Installer.");
+                                        ovPermBtn.setVisibility(View.VISIBLE);
+                                    } else {
+                                        progStage.setText("Ready to Install!");
+                                        progDetail.setText("Tap \"Install\" on the popup to finish");
+                                        progHint.setText("If you cancelled the popup, tap Open Installer below.");
+                                        ovPermBtn.setVisibility(View.GONE);
+                                        dev.horizon.android.HorizonActivity.installApk(
+                                                FreedomLauncherActivity.this, dst.getAbsolutePath());
+                                    }
+                                }
                             });
                         } catch (final Throwable t) {
                             try { part.delete(); } catch (Throwable ignored) {}
-                            mainHandler.post(() -> {
-                                updateRunning.set(false);
-                                installReady[0] = false;
-                                setUpdateKeepScreenOn(false);
-                                spinner.setVisibility(View.GONE);
-                                progressBar.setIndeterminate(false);
-                                progressBar.setProgress(0);
-                                progPercent.setText("!");
-                                progPercent.setTextColor(0xFFF87171);
-                                progStage.setTextColor(0xFFF87171);
-                                progStage.setText("Update Download Failed");
-                                progDetail.setText(t.getMessage() != null ? t.getMessage() : "Network error");
-                                progHint.setText("Check internet connection and retry, or open in browser.");
-                                ovActionBtn.setText("Retry Download");
-                                ovActionBtn.setVisibility(View.VISIBLE);
-                                browserFallbackBtn.setVisibility(View.VISIBLE);
-                                downloadBtn.setEnabled(true);
-                                downloadBtn.setText("Retry Download");
-                                Toast.makeText(FreedomLauncherActivity.this,
-                                        "Update failed: " + t.getMessage(),
-                                        Toast.LENGTH_LONG).show();
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (isFinishing() || isDestroyed()) return;
+                                    cancelConnectCreep();
+                                    updateRunning.set(false);
+                                    installReady[0] = false;
+                                    setUpdateKeepScreenOn(false);
+                                    ringView.setModeError();
+                                    progStage.setTextColor(0xFFF87171);
+                                    progStage.setText("Update Download Failed");
+                                    progDetail.setText(t.getMessage() != null ? t.getMessage() : "Network error");
+                                    progHint.setText("Check internet connection and retry, or open in browser.");
+                                    ovPermBtn.setVisibility(View.GONE);
+                                    ovActionBtn.setText("Retry Download");
+                                    ovActionBtn.setVisibility(View.VISIBLE);
+                                    browserFallbackBtn.setVisibility(View.VISIBLE);
+                                    downloadBtn.setEnabled(true);
+                                    downloadBtn.setText("Retry Download");
+                                    Toast.makeText(FreedomLauncherActivity.this,
+                                            "Update failed: " + t.getMessage(),
+                                            Toast.LENGTH_LONG).show();
+                                }
                             });
                         } finally {
                             if (conn != null) try { conn.disconnect(); } catch (Throwable ignored) {}
                         }
                     }
-                }, "freedom-forced-update").start();
+                }, "freedom-update-download").start();
             }
         };
 
         ovActionBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (installReady[0] && readyApkFile.isFile() && readyApkFile.length() > 0L) {
+                    boolean needsUnknownPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                            && !getPackageManager().canRequestPackageInstalls();
+                    if (needsUnknownPerm) {
+                        progStage.setTextColor(0xFFF5B82E);
+                        progStage.setText("Permission Needed to Install");
+                        progDetail.setText("Step 3: Allow 'Install unknown apps', then tap Install");
+                        ovPermBtn.setVisibility(View.VISIBLE);
+                        currentStep.set(2);
+                        applyStepper.run();
+                        return;
+                    }
+                    ovPermBtn.setVisibility(View.GONE);
+                    currentStep.set(3);
+                    applyStepper.run();
+                    progStage.setTextColor(0xFF34D399);
                     progStage.setText("Opening Installer...");
+                    progDetail.setText("Tap \"Install\" on the popup to finish");
                     dev.horizon.android.HorizonActivity.installApk(
                             FreedomLauncherActivity.this, readyApkFile.getAbsolutePath());
                 } else {
@@ -1056,15 +1549,13 @@ public final class FreedomLauncherActivity extends Activity {
             @Override public void onClick(View v) {
                 if (installReady[0] && readyApkFile.isFile() && readyApkFile.length() > 0L) {
                     overlay.setVisibility(View.VISIBLE);
-                    progStage.setText("Opening Installer...");
-                    dev.horizon.android.HorizonActivity.installApk(
-                            FreedomLauncherActivity.this, readyApkFile.getAbsolutePath());
+                    ovActionBtn.performClick();
                 } else {
                     startDownload.run();
                 }
             }
         });
-        card.addView(downloadBtn);
+        card.addView(actionRow);
 
         root.addView(card, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));

@@ -18472,7 +18472,7 @@ impl Game<'_> {
                                         let default_app_ver =
                                             horizon_client::freedom_pc::LAUNCHER_VERSION;
                                         #[cfg(target_os = "android")]
-                                        let default_app_ver = "3.0.22";
+                                        let default_app_ver = "3.0.23";
                                         let app_ver = std::env::var("FREEDOM_APP_VERSION")
                                             .unwrap_or_else(|_| default_app_ver.to_owned());
                                         let state_lbl = if is_title {
