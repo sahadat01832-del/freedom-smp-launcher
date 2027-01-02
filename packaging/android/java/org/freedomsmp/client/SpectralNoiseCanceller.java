@@ -148,7 +148,7 @@ public final class SpectralNoiseCanceller {
             float coeff = rawGain > prev ? 0.55f : 0.25f;
             float smoothed = prev + (rawGain - prev) * coeff;
             prevGain[k] = smoothed;
-            float gain = k == 0 ? 1f : Math.max(0.04f, smoothed);
+            float gain = k == 0 ? 1f : Math.max(0.20f, smoothed);
             re[k] *= gain;
             im[k] *= gain;
         }

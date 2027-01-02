@@ -128,6 +128,30 @@ pub unsafe extern "C" fn Java_org_pumpkinvoice_app_NativeVoiceEngine_nativeSetNo
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_org_pumpkinvoice_app_NativeVoiceEngine_nativeSetAggressiveNr(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+    aggressive: JBoolean,
+) {
+    if let Some(eng) = handle_ref(handle) {
+        eng.set_aggressive_nr(aggressive != 0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_pumpkinvoice_app_NativeVoiceEngine_nativeSetOpusEnabled(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: JLong,
+    enabled: JBoolean,
+) {
+    if let Some(eng) = handle_ref(handle) {
+        eng.set_opus_enabled(enabled != 0);
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_org_pumpkinvoice_app_NativeVoiceEngine_nativeSetDeafen(
     _env: JNIEnv,
     _cls: JClass,

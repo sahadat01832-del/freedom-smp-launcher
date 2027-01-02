@@ -8,5 +8,9 @@ description = "Native Rust JNI audio/network/3D-mixer engine for PumpkinVoice An
 name = "pumpkin_voice"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["opus"]
+opus = ["pumpkin-voice-core/opus"]
+
 [dependencies]
 pumpkin-voice-core = { path = "../pumpkin-voice-core" }

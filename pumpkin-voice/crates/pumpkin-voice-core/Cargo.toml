@@ -2,6 +2,11 @@
 name = "pumpkin-voice-core"
 version = "1.0.0"
 edition = "2021"
-description = "Shared pure-Rust protocol, IMA-ADPCM codec, DSP, jitter buffer, and 3D proximity math for PumpkinVoice"
+description = "Shared pure-Rust protocol, IMA-ADPCM + Opus codec, DSP, and 3D proximity math for PumpkinVoice"
+
+[features]
+default = ["opus"]
+opus = ["dep:opus-pure"]
 
 [dependencies]
+opus-pure = { version = "0.2.7", optional = true }

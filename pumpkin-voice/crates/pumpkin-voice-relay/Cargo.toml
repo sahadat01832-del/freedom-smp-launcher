@@ -8,6 +8,10 @@ description = "Ultra-lightweight 3D proximity UDP voice relay server for Pumpkin
 name = "pumpkin-voice-relay"
 path = "src/main.rs"
 
+[features]
+default = ["opus"]
+opus = ["pumpkin-voice-core/opus"]
+
 [dependencies]
 pumpkin-voice-core = { path = "../pumpkin-voice-core" }
 base64 = "0.22.1"

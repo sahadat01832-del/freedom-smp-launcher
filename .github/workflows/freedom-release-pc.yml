@@ -9,7 +9,7 @@ on:
       version:
         description: 'PC release version (without pc-v prefix)'
         required: false
-        default: '3.0.23'
+        default: '3.0.24'
       publish_release:
         description: 'Create/update GitHub Release on this repository'
         type: boolean
@@ -139,7 +139,7 @@ jobs:
       - name: Package Linux portable archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.23' }}"
+          ver="${{ inputs.version || '3.0.24' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-x64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/x86_64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
@@ -218,7 +218,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.23" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.24" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-x64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
@@ -301,7 +301,7 @@ jobs:
       - name: Package Linux ARM64 archive & checksum
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.23' }}"
+          ver="${{ inputs.version || '3.0.24' }}"
           pkg="Freedom-SMP-Launcher-v${ver}-linux-arm64"
           rm -rf "dist/$pkg" && mkdir -p "dist/$pkg/assets/shaderpacks" "dist/$pkg/assets/starter_skins"
           cp -f target/aarch64-unknown-linux-gnu/release/horizon-client "dist/$pkg/Freedom-SMP-Launcher"
@@ -379,7 +379,7 @@ jobs:
       - name: Package macOS archives & checksums
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.23' }}"
+          ver="${{ inputs.version || '3.0.24' }}"
           for spec in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x64"; do
             target="${spec%%:*}"
             tag="${spec##*:}"
@@ -462,7 +462,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ inputs.version }}"
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.23" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "3.0.24" }
           $pkg = "Freedom-SMP-Launcher-v$ver-windows-arm64"
           $dst = "dist\$pkg"
           if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
@@ -528,7 +528,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          ver="${{ inputs.version || '3.0.23' }}"
+          ver="${{ inputs.version || '3.0.24' }}"
           tag="pc-v${ver}"
           if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" dist-out/* --clobber -R "$GITHUB_REPOSITORY"

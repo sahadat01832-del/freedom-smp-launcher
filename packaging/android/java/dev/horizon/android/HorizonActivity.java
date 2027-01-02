@@ -382,8 +382,9 @@ public final class HorizonActivity extends android.app.NativeActivity {
                 android.system.Os.setenv("FREEDOM_DEVICE_SPECS_JSON",
                         org.freedomsmp.client.FreedomGraphicsProbe.buildDeviceSpecsJson(this).toString(), true);
             } catch (Throwable ignored) {}
-            android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE",
-                    String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this)), true);
+            String initialRenderScale = String.valueOf(org.freedomsmp.client.FreedomGraphicsProbe.getRenderScalePref(this));
+            android.system.Os.setenv("FREEDOM_DEFAULT_RENDER_SCALE", initialRenderScale, true);
+            android.system.Os.setenv("FREEDOM_RENDER_SCALE", initialRenderScale, true);
             android.system.Os.setenv("FREEDOM_DEFAULT_PRESET", String.valueOf(freedomPreset), true);
             // Adaptive frame governor: steps resolution scale / OIT / particles down only
             // when frame time exceeds ~22 ms, restores after calm. Never persists settings.

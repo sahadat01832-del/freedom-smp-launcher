@@ -12,8 +12,9 @@ pub const PKT_PAIR_REQ: u8 = 0x01;      // C -> S: [4B code][u8 name_len (0=auto
 pub const PKT_PAIR_OK: u8 = 0x02;       // S -> C: [32B token][u8 is_admin][u8 name_len][name]
 pub const PKT_AUTH: u8 = 0x03;          // C -> S: [32B token][u8 name_len][name]
 pub const PKT_AUTH_OK: u8 = 0x04;       // S -> C: [u8 is_admin][u8 mute_all][u8 server_muted]
-pub const PKT_AUDIO_UP: u8 = 0x10;      // C -> S: [u32 seq][u8 range][u8 flags][u16 adpcm_len][adpcm]
-pub const PKT_AUDIO_DOWN: u8 = 0x11;    // S -> C: [u32 seq][u8 gain_u8][i8 pan_i8][u8 dist_u8][u8 flags][u8 name_len][name][u16 adpcm_len][adpcm]
+pub const PKT_AUDIO_UP: u8 = 0x10;      // C -> S: [u32 seq][u8 range][u8 flags][u16 payload_len][audio]
+pub const PKT_AUDIO_DOWN: u8 = 0x11;    // S -> C: [u32 seq][u8 gain_u8][i8 pan_i8][u8 dist_u8][u8 flags][u8 name_len][name][u16 payload_len][audio]
+pub const PKT_CODEC_CAPS: u8 = 0x12;    // C -> S: [u8 client_caps] | S -> C: [u8 relay_caps][u8 room_caps] (v3.0.24, additive)
 pub const PKT_TEAM_SET: u8 = 0x20;      // C -> S: [u8 mode (0=off,1=team_only,2=hybrid)][u8 team_len][team]
 pub const PKT_TEAM_INVITE: u8 = 0x21;   // C -> S: [u8 target_len][target][u8 team_len][team]
 pub const PKT_TEAM_RESPOND: u8 = 0x22;  // C -> S: [u8 accept (0/1)][u8 from_len][from][u8 team_len][team]
@@ -44,6 +45,36 @@ pub const PKT_EXT_POS: u8 = 0x72;          // C -> S: [u8 dim][f32 x][f32 y][f32
 
 pub const FLAG_MEGAPHONE: u8 = 1 << 0;
 pub const FLAG_TEAM: u8 = 1 << 1;
+pub const FLAG_OPUS: u8 = 1 << 2;
+pub const FLAG_OPUS_24K: u8 = 1 << 3;
+pub const CODEC_FLAG_MASK: u8 = FLAG_OPUS | FLAG_OPUS_24K;
+
+// --- Codec capability bits for PKT_CODEC_CAPS (0x12) ---
+pub const CAP_ADPCM_16K: u8 = 1 << 0;
+pub const CAP_OPUS_16K: u8 = 1 << 1;
+pub const CAP_OPUS_24K: u8 = 1 << 2;
+pub const CAP_INBAND_FEC: u8 = 1 << 3;
+pub const CAP_DTX: u8 = 1 << 4;
+pub const CAPS_OPUS_FULL: u8 =
+    CAP_ADPCM_16K | CAP_OPUS_16K | CAP_OPUS_24K | CAP_INBAND_FEC | CAP_DTX;
+
+pub fn encode_codec_caps_req(buf: &mut Vec<u8>, client_caps: u8) {
+    write_header(buf, PKT_CODEC_CAPS);
+    buf.push(client_caps | CAP_ADPCM_16K);
+}
+
+pub fn encode_codec_caps_res(buf: &mut Vec<u8>, relay_caps: u8, room_caps: u8) {
+    write_header(buf, PKT_CODEC_CAPS);
+    buf.push(relay_caps | CAP_ADPCM_16K);
+    buf.push(room_caps | CAP_ADPCM_16K);
+}
+
+pub fn decode_codec_caps_res(payload: &[u8]) -> Option<(u8, u8)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    Some((payload[0] | CAP_ADPCM_16K, payload[1] | CAP_ADPCM_16K))
+}
 
 #[inline]
 pub fn write_header(buf: &mut Vec<u8>, pkt_type: u8) {
@@ -367,8 +398,8 @@ mod tests {
         // Frozen v1.6.0 IDs must not collide with the new shop range.
         let frozen = [
             PKT_PAIR_REQ, PKT_PAIR_OK, PKT_AUTH, PKT_AUTH_OK, PKT_AUDIO_UP, PKT_AUDIO_DOWN,
-            PKT_TEAM_SET, PKT_TEAM_INVITE, PKT_TEAM_RESPOND, PKT_TEAM_EVENT, PKT_TEAM_MANAGE,
-            PKT_ADMIN_CMD, PKT_PING, PKT_ROSTER, PKT_POS, PKT_ERROR,
+            PKT_CODEC_CAPS, PKT_TEAM_SET, PKT_TEAM_INVITE, PKT_TEAM_RESPOND, PKT_TEAM_EVENT,
+            PKT_TEAM_MANAGE, PKT_ADMIN_CMD, PKT_PING, PKT_ROSTER, PKT_POS, PKT_ERROR,
         ];
         for id in [
             PKT_SHOP_SYNC_REQ, PKT_SHOP_SYNC_RES, PKT_SHOP_BUY_REQ, PKT_SHOP_BUY_RES,
@@ -377,6 +408,28 @@ mod tests {
             assert!(!frozen.contains(&id), "shop packet {:#x} collides with a frozen packet", id);
             assert!((0x60..=0x67).contains(&id));
         }
+    }
+
+    #[test]
+    fn codec_caps_and_opus_flags_roundtrip() {
+        assert_eq!(FLAG_MEGAPHONE & CODEC_FLAG_MASK, 0);
+        assert_eq!(FLAG_TEAM & CODEC_FLAG_MASK, 0);
+        assert_eq!(CODEC_FLAG_MASK, FLAG_OPUS | FLAG_OPUS_24K);
+
+        let mut buf = Vec::new();
+        encode_codec_caps_req(&mut buf, CAP_OPUS_16K | CAP_INBAND_FEC | CAP_DTX);
+        let (pkt, rest) = parse_header(&buf).unwrap();
+        assert_eq!(pkt, PKT_CODEC_CAPS);
+        assert_eq!(rest, &[CAP_ADPCM_16K | CAP_OPUS_16K | CAP_INBAND_FEC | CAP_DTX]);
+
+        encode_codec_caps_res(&mut buf, CAPS_OPUS_FULL, CAP_ADPCM_16K | CAP_OPUS_16K);
+        let (pkt, rest) = parse_header(&buf).unwrap();
+        assert_eq!(pkt, PKT_CODEC_CAPS);
+        assert_eq!(
+            decode_codec_caps_res(rest),
+            Some((CAPS_OPUS_FULL, CAP_ADPCM_16K | CAP_OPUS_16K))
+        );
+        assert_eq!(decode_codec_caps_res(&[CAP_OPUS_16K]), None);
     }
 
     #[test]

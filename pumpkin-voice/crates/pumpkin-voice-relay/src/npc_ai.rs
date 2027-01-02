@@ -69,7 +69,8 @@ struct InboundAudio {
     npc_id: String,
     speaker_name: String,
     speaker_pos: PlayerPos,
-    adpcm: Vec<u8>,
+    audio: Vec<u8>,
+    is_opus: bool,
 }
 
 struct ReactionMsg {
@@ -156,9 +157,10 @@ impl NpcAiHandle {
         speaker_name: &str,
         room: &str,
         speaker_pos: PlayerPos,
-        adpcm: &[u8],
+        audio: &[u8],
+        is_opus: bool,
     ) {
-        if !self.any_enabled.load(Ordering::Relaxed) || adpcm.is_empty() {
+        if !self.any_enabled.load(Ordering::Relaxed) || audio.is_empty() {
             return;
         }
         let target_id = {
@@ -185,7 +187,8 @@ impl NpcAiHandle {
                 npc_id,
                 speaker_name: speaker_name.to_string(),
                 speaker_pos,
-                adpcm: adpcm.to_vec(),
+                audio: audio.to_vec(),
+                is_opus,
             });
         }
     }
@@ -425,6 +428,8 @@ struct NpcRuntime {
     last_look_hook: Option<Instant>,
     backoff_until: Option<Instant>,
     decode_buf: Vec<i16>,
+    #[cfg(feature = "opus")]
+    opus_dec: Option<pumpkin_voice_core::codec::opus::OpusVoiceDecoder>,
     live_slot: usize,
     active_key: Option<(String, String)>,
     active_provider: Option<String>,
@@ -465,6 +470,8 @@ impl NpcRuntime {
             last_look_hook: None,
             backoff_until: None,
             decode_buf: Vec::with_capacity(320),
+            #[cfg(feature = "opus")]
+            opus_dec: pumpkin_voice_core::codec::opus::OpusVoiceDecoder::new(16_000).ok(),
             live_slot: 0,
             active_key: None,
             active_provider: None,
@@ -1858,7 +1865,21 @@ async fn run_npc_manager(
                 let Some(rt) = runtimes.get_mut(&inbound.npc_id) else {
                     continue;
                 };
-                if !AdpcmState::decode_frame(&inbound.adpcm, &mut rt.decode_buf) || rt.decode_buf.is_empty() {
+                let decoded = if inbound.is_opus {
+                    #[cfg(feature = "opus")]
+                    {
+                        rt.opus_dec
+                            .as_mut()
+                            .is_some_and(|dec| dec.decode_frame(&inbound.audio, &mut rt.decode_buf))
+                    }
+                    #[cfg(not(feature = "opus"))]
+                    {
+                        false
+                    }
+                } else {
+                    AdpcmState::decode_frame(&inbound.audio, &mut rt.decode_buf)
+                };
+                if !decoded || rt.decode_buf.is_empty() {
                     continue;
                 }
                 let npc_speaking = rt.is_speaking();

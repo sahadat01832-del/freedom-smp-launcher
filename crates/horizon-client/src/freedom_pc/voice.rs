@@ -7,7 +7,10 @@
 //! - Mode B/C (external servers): joins isolated room via `PKT_EXT_JOIN (0x70)` and sends
 //!   `PKT_EXT_POS (0x72)` every 200 ms so rooms NEVER mix across servers.
 //!
-//! Codec matches `pumpkin-voice-core/src/codec.rs` 1-to-1 (IMA-ADPCM 16 kHz / 320 samples).
+//! Codec matches `pumpkin-voice-core` 1-to-1:
+//! - Opus 24 kHz / 480 samples (`28 kbps`, VoIP, in-band FEC + DTX) or 16 kHz / 320 samples
+//!   when negotiated via `PKT_CODEC_CAPS (0x12)`.
+//! - Automatic IMA-ADPCM 16 kHz / 320 samples fallback for legacy relays or mixed-version rooms.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::UdpSocket;
@@ -25,6 +28,7 @@ pub const PKT_AUTH: u8 = 0x03;
 pub const PKT_AUTH_OK: u8 = 0x04;
 pub const PKT_AUDIO_UP: u8 = 0x10;
 pub const PKT_AUDIO_DOWN: u8 = 0x11;
+pub const PKT_CODEC_CAPS: u8 = 0x12;
 pub const PKT_TEAM_SET: u8 = 0x20;
 pub const PKT_PING: u8 = 0x40;
 pub const PKT_ROSTER: u8 = 0x41;
@@ -33,6 +37,29 @@ pub const PKT_EXT_OK: u8 = 0x71;
 pub const PKT_EXT_POS: u8 = 0x72;
 pub const PKT_ERROR: u8 = 0xFF;
 pub const FLAG_MEGAPHONE: u8 = 1 << 0;
+pub const FLAG_TEAM: u8 = 1 << 1;
+pub const FLAG_OPUS: u8 = 1 << 2;
+pub const FLAG_OPUS_24K: u8 = 1 << 3;
+pub const CODEC_FLAG_MASK: u8 = FLAG_OPUS | FLAG_OPUS_24K;
+
+pub const CAP_ADPCM_16K: u8 = 1 << 0;
+pub const CAP_OPUS_16K: u8 = 1 << 1;
+pub const CAP_OPUS_24K: u8 = 1 << 2;
+pub const CAP_INBAND_FEC: u8 = 1 << 3;
+pub const CAP_DTX: u8 = 1 << 4;
+
+#[cfg(feature = "desktop-voice")]
+pub const PC_CLIENT_CAPS: u8 =
+    CAP_ADPCM_16K | CAP_OPUS_16K | CAP_OPUS_24K | CAP_INBAND_FEC | CAP_DTX;
+#[cfg(not(feature = "desktop-voice"))]
+pub const PC_CLIENT_CAPS: u8 = CAP_ADPCM_16K;
+
+pub const OPUS_SAMPLE_RATE: u32 = 24_000;
+pub const OPUS_FRAME_SAMPLES: usize = 480; // 20 ms at 24 kHz
+pub const OPUS_BITRATE_16K_BPS: i32 = 24_000;
+pub const OPUS_BITRATE_24K_BPS: i32 = 28_000;
+const OPUS_COMPLEXITY: i32 = 7;
+const OPUS_PACKET_LOSS_PERC: i32 = 15;
 
 // Connection lifecycle states stored atomically in SharedState::conn_state.
 const STATE_IDLE: u8 = 0;
@@ -89,9 +116,129 @@ pub fn pair_retry_due(elapsed: Duration, retries_sent: u8) -> bool {
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 320; // 20 ms at 16 kHz
 pub const JITTER_TARGET_FRAMES: usize = 4; // 80 ms cushion
-pub const JITTER_MAX_FRAMES: usize = 12;   // 240 ms cap
-const PLC_MAX_FRAMES: u32 = 2;
-const PLC_GAINS: [f32; 2] = [0.65, 0.30];
+pub const JITTER_MAX_FRAMES: usize = 16; // 320 ms cap for Playit UDP jitter bursts
+/// Conceal up to 5 consecutive dropped frames (100 ms) with smooth decay for Playit UDP loss.
+pub const PLC_MAX_FRAMES: u32 = 5;
+const PLC_GAINS: [f32; 5] = [0.80, 0.60, 0.42, 0.25, 0.12];
+
+/// Anti-aliasing 2nd-order Butterworth low-pass biquad (Direct Form II Transposed).
+/// Zero allocations, safe for real-time audio callbacks before downsampling (e.g. 48 kHz -> 16/24 kHz).
+#[derive(Clone, Copy, Debug)]
+pub struct AntiAliasFilter {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    bypass: bool,
+}
+
+impl AntiAliasFilter {
+    /// Creates a low-pass filter for resampling `in_rate` -> `out_rate`.
+    /// Bypasses automatically when `in_rate <= out_rate`.
+    #[must_use]
+    pub fn for_resample(in_rate: u32, out_rate: u32) -> Self {
+        if in_rate <= out_rate || in_rate == 0 || out_rate == 0 {
+            return Self {
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
+                a1: 0.0,
+                a2: 0.0,
+                z1: 0.0,
+                z2: 0.0,
+                bypass: true,
+            };
+        }
+        // Keep passband flat for speech while strongly attenuating energy near/above target Nyquist.
+        let cutoff = (out_rate as f32 * 0.42).min(in_rate as f32 * 0.45);
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let omega = 2.0 * std::f32::consts::PI * cutoff / in_rate as f32;
+        let (sin_w, cos_w) = omega.sin_cos();
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+            bypass: false,
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        if self.bypass {
+            return x;
+        }
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+/// Microphone noise suppression mode for PC voice capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum VoiceNrMode {
+    /// Default gentle noise reduction (floor `0.22`, mild subtraction): natural studio-like voice.
+    #[default]
+    Clear = 0,
+    /// Stronger noise reduction for loud fans/AC/traffic (floor `0.20`, never underwater).
+    Aggressive = 1,
+}
+
+impl VoiceNrMode {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        if raw == 1 {
+            Self::Aggressive
+        } else {
+            Self::Clear
+        }
+    }
+
+    #[must_use]
+    pub const fn from_aggressive(aggressive: bool) -> Self {
+        if aggressive {
+            Self::Aggressive
+        } else {
+            Self::Clear
+        }
+    }
+
+    #[must_use]
+    pub const fn is_aggressive(self) -> bool {
+        matches!(self, Self::Aggressive)
+    }
+
+    /// `(oversubtraction, suppress_gate, spectral_floor, attack_coeff, release_coeff)`.
+    /// Both modes keep `spectral_floor >= 0.20` to avoid metallic/underwater artifacts.
+    #[must_use]
+    const fn params(self) -> (f32, f32, f32, f32, f32) {
+        match self {
+            Self::Clear => (1.40, 1.80, 0.22, 0.55, 0.25),
+            Self::Aggressive => (2.20, 2.80, 0.20, 0.45, 0.20),
+        }
+    }
+}
 
 const STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -115,13 +262,19 @@ pub struct PcMicProcessor {
     noise_psd: [f32; DSP_BINS],
     prev_gain: [f32; DSP_BINS],
     initialized: bool,
+    hpf_alpha: f32,
     hpf_prev_in: f32,
     hpf_prev_out: f32,
     agc_gain: f32,
+    nr_mode: VoiceNrMode,
 }
 
 impl PcMicProcessor {
     pub fn new() -> Self {
+        Self::with_sample_rate(SAMPLE_RATE)
+    }
+
+    pub fn with_sample_rate(sample_rate: u32) -> Self {
         let mut window = [0.0f32; DSP_FFT_SIZE];
         for (i, w) in window.iter_mut().enumerate() {
             *w = 0.5
@@ -130,6 +283,10 @@ impl PcMicProcessor {
         }
         let mut in_buf = vec![0.0f32; DSP_FFT_SIZE];
         in_buf.reserve(FRAME_SAMPLES);
+        let sr = sample_rate.max(8_000) as f32;
+        let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
+        let dt = 1.0 / sr;
+        let hpf_alpha = rc / (rc + dt);
         Self {
             in_buf,
             out_buf: Vec::with_capacity(DSP_FFT_SIZE * 3),
@@ -138,10 +295,21 @@ impl PcMicProcessor {
             noise_psd: [1e-8; DSP_BINS],
             prev_gain: [1.0; DSP_BINS],
             initialized: false,
+            hpf_alpha,
             hpf_prev_in: 0.0,
             hpf_prev_out: 0.0,
             agc_gain: 1.0,
+            nr_mode: VoiceNrMode::Clear,
         }
+    }
+
+    pub fn set_nr_mode(&mut self, mode: VoiceNrMode) {
+        self.nr_mode = mode;
+    }
+
+    #[must_use]
+    pub fn nr_mode(&self) -> VoiceNrMode {
+        self.nr_mode
     }
 
     pub fn process_frame(&mut self, pcm: &mut [i16]) {
@@ -149,9 +317,10 @@ impl PcMicProcessor {
             return;
         }
         // 1st-order 80 Hz high-pass removes mains hum / wind rumble.
+        let alpha_hpf = self.hpf_alpha;
         for s in pcm.iter_mut() {
             let x = f32::from(*s) / 32768.0;
-            let y = 0.9695 * (self.hpf_prev_out + x - self.hpf_prev_in);
+            let y = alpha_hpf * (self.hpf_prev_out + x - self.hpf_prev_in);
             self.hpf_prev_in = x;
             self.hpf_prev_out = y;
             *s = (y.clamp(-1.0, 1.0) * 32768.0) as i16;
@@ -248,20 +417,21 @@ impl PcMicProcessor {
             let target = pow[k].min(self.noise_psd[k] * 4.0 + 1e-8);
             self.noise_psd[k] = ((1.0 - alpha) * self.noise_psd[k] + alpha * target).max(1e-9);
         }
+        let (oversub, gate_mult, floor, attack, release) = self.nr_mode.params();
         for k in 0..DSP_BINS {
             let raw_gain = if k == 0 {
                 1.0
             } else {
                 let p = pow[k];
                 let noise = self.noise_psd[k];
-                let g = (1.0 - 1.8 * noise / p.max(1e-12)).max(0.0).sqrt();
-                if p <= noise * 1.9 { 0.0 } else { g }
+                let g = (1.0 - oversub * noise / p.max(1e-12)).max(0.0).sqrt();
+                if p <= noise * gate_mult { floor } else { g.max(floor) }
             };
             let prev = self.prev_gain[k];
-            let coeff = if raw_gain > prev { 0.55 } else { 0.25 };
+            let coeff = if raw_gain > prev { attack } else { release };
             let smoothed = prev + (raw_gain - prev) * coeff;
             self.prev_gain[k] = smoothed;
-            let gain = if k == 0 { 1.0 } else { smoothed.max(0.04) };
+            let gain = if k == 0 { 1.0 } else { smoothed.max(floor) };
             re[k] *= gain;
             im[k] *= gain;
         }
@@ -722,9 +892,11 @@ struct SharedState {
     speaking: AtomicBool,
     mic_available: AtomicBool,
     range_mode: AtomicU8,
+    room_caps: AtomicU8,
     mic_gain_x100: AtomicU32,
     noise_gate_x1000: AtomicU32,
     noise_cancel: AtomicBool,
+    nr_mode: AtomicU8,
     speaker_vol_x100: AtomicU32,
     seq: AtomicU32,
     status: Mutex<String>,
@@ -751,9 +923,11 @@ impl SharedState {
             speaking: AtomicBool::new(false),
             mic_available: AtomicBool::new(false),
             range_mode: AtomicU8::new(1),
+            room_caps: AtomicU8::new(CAP_ADPCM_16K),
             mic_gain_x100: AtomicU32::new(100),
             noise_gate_x1000: AtomicU32::new(20),
             noise_cancel: AtomicBool::new(true),
+            nr_mode: AtomicU8::new(VoiceNrMode::Clear.as_u8()),
             speaker_vol_x100: AtomicU32::new(100),
             seq: AtomicU32::new(1),
             status: Mutex::new("Disconnected".to_owned()),
@@ -1128,6 +1302,21 @@ impl VoiceEngine {
         self.shared.ptt_held.store(held, Ordering::Relaxed);
     }
 
+    /// Sets the PC mic noise suppression mode (`Clear` default vs `Aggressive`).
+    pub fn set_nr_mode(&self, mode: VoiceNrMode) {
+        self.shared.nr_mode.store(mode.as_u8(), Ordering::Relaxed);
+    }
+
+    /// Convenience toggle for callers persisting a boolean `aggressive_nr` flag.
+    pub fn set_aggressive_nr(&self, aggressive: bool) {
+        self.set_nr_mode(VoiceNrMode::from_aggressive(aggressive));
+    }
+
+    #[must_use]
+    pub fn nr_mode(&self) -> VoiceNrMode {
+        VoiceNrMode::from_u8(self.shared.nr_mode.load(Ordering::Relaxed))
+    }
+
     pub fn set_megaphone(&self, enabled: bool) {
         let allowed = enabled && self.shared.is_admin.load(Ordering::Relaxed);
         self.shared.megaphone.store(allowed, Ordering::Relaxed);
@@ -1475,6 +1664,7 @@ impl VoiceEngine {
         self.shared.ptt_held.store(false, Ordering::Release);
         self.shared.is_admin.store(false, Ordering::Release);
         self.shared.megaphone.store(false, Ordering::Release);
+        self.shared.room_caps.store(CAP_ADPCM_16K, Ordering::Release);
         self.socket = None;
         self.relay_addr = None;
         self.pending = None;
@@ -1496,6 +1686,29 @@ impl Drop for VoiceEngine {
     fn drop(&mut self) {
         self.disconnect();
     }
+}
+
+pub fn encode_codec_caps(caps: u8) -> [u8; 6] {
+    [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], PKT_CODEC_CAPS, caps]
+}
+
+pub fn parse_codec_caps(payload: &[u8]) -> Option<(u8, u8)> {
+    if payload.len() < 2 {
+        return None;
+    }
+    Some((payload[0], payload[1]))
+}
+
+/// Computes the effective room capabilities from a relay `PKT_CODEC_CAPS` reply.
+/// Always preserves `CAP_ADPCM_16K` fallback and strips Opus bits unless the relay
+/// itself advertises `CAP_OPUS_16K`.
+#[must_use]
+pub fn negotiate_room_caps(relay_caps: u8, room_caps: u8) -> u8 {
+    let mut eff = (relay_caps & room_caps) | CAP_ADPCM_16K;
+    if (eff & CAP_OPUS_16K) == 0 {
+        eff &= !(CAP_OPUS_24K | CAP_INBAND_FEC | CAP_DTX);
+    }
+    eff
 }
 
 pub fn encode_pair_req(code: &str, username: &str) -> Vec<u8> {
@@ -1661,6 +1874,11 @@ fn recv_loop(
 ) {
     let mut buf = [0u8; 1500];
     let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+    #[cfg(feature = "desktop-voice")]
+    let mut fec_pcm = vec![0i16; FRAME_SAMPLES];
+    #[cfg(feature = "desktop-voice")]
+    let mut opus_decoders: HashMap<String, (opus_pure::OpusDecoder, Option<u32>, Instant)> =
+        HashMap::new();
     let pair_started = Instant::now();
     let mut last_retry = Instant::now();
     let mut pair_retries = 0u8;
@@ -1745,6 +1963,8 @@ fn recv_loop(
                         if !was_connected {
                             shared.just_connected.store(true, Ordering::Release);
                         }
+                        let caps_pkt = encode_codec_caps(PC_CLIENT_CAPS);
+                        let _ = sock.send_to(&caps_pkt, addr);
                         shared.set_status("Freedom Voice Connected");
                     }
                     PKT_EXT_OK => {
@@ -1755,11 +1975,19 @@ fn recv_loop(
                         if !was_connected {
                             shared.just_connected.store(true, Ordering::Release);
                         }
+                        let caps_pkt = encode_codec_caps(PC_CLIENT_CAPS);
+                        let _ = sock.send_to(&caps_pkt, addr);
                         let room_label = match &retry_mode {
                             RetryMode::External { room, .. } => room.as_str(),
                             _ => "freedom_smp",
                         };
                         shared.set_status(format!("Isolated Voice ({room_label})"));
+                    }
+                    PKT_CODEC_CAPS => {
+                        if let Some((relay_caps, room_caps)) = parse_codec_caps(rest) {
+                            let eff = negotiate_room_caps(relay_caps, room_caps);
+                            shared.room_caps.store(eff, Ordering::Release);
+                        }
                     }
                     PKT_ERROR => {
                         let Some((_code, msg)) = parse_error_packet(rest) else {
@@ -1812,6 +2040,9 @@ fn recv_loop(
                         let seq = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
                         let gain = f32::from(rest[4]) / 255.0;
                         let pan = (rest[5] as i8) as f32 / 127.0;
+                        // rest[6] is dist_u8, rest[7] is flags (matches pumpkin-voice-core/src/protocol.rs).
+                        let pkt_flags = rest[7];
+                        let is_opus = (pkt_flags & FLAG_OPUS) != 0;
                         let nlen = rest[8] as usize;
                         let speaker = rest
                             .get(9..9 + nlen)
@@ -1822,13 +2053,70 @@ fn recv_loop(
                             continue;
                         }
                         let alen = u16::from_le_bytes([rest[p_off], rest[p_off + 1]]) as usize;
-                        let adpcm_off = p_off + 2;
-                        if alen >= 4
-                            && adpcm_off + alen <= rest.len()
-                            && AdpcmState::decode_frame(&rest[adpcm_off..adpcm_off + alen], &mut pcm)
-                        {
-                            let vol = shared.speaker_vol_x100.load(Ordering::Relaxed) as f32 / 100.0;
-                            let eff = (gain * vol).clamp(0.0, 2.0);
+                        let payload_off = p_off + 2;
+                        let min_len = if is_opus { 1 } else { 4 };
+                        if alen < min_len || payload_off + alen > rest.len() {
+                            continue;
+                        }
+                        let payload = &rest[payload_off..payload_off + alen];
+                        let vol = shared.speaker_vol_x100.load(Ordering::Relaxed) as f32 / 100.0;
+                        let eff = (gain * vol).clamp(0.0, 2.0);
+                        if is_opus {
+                            #[cfg(feature = "desktop-voice")]
+                            {
+                                let key = speaker.trim().to_ascii_lowercase();
+                                let now = Instant::now();
+                                if opus_decoders.len() > 24 {
+                                    opus_decoders.retain(|_, (_, _, last)| {
+                                        now.duration_since(*last)
+                                            < Duration::from_secs(SPEAKER_IDLE_PRUNE_SECS)
+                                    });
+                                }
+                                let entry = opus_decoders.entry(key).or_insert_with(|| {
+                                    let dec = opus_pure::OpusDecoder::new(SAMPLE_RATE as i32, 1)
+                                        .expect("valid 16 kHz mono Opus decoder");
+                                    (dec, None, now)
+                                });
+                                entry.2 = now;
+                                let mut fec_recovered: Option<(u32, Vec<i16>)> = None;
+                                if let Some(prev_seq) = entry.1
+                                    && seq == prev_seq.wrapping_add(2)
+                                {
+                                    fec_pcm.resize(FRAME_SAMPLES, 0);
+                                    if let Ok(n_fec) =
+                                        entry.0.decode_fec_s16(payload, FRAME_SAMPLES, &mut fec_pcm)
+                                        && n_fec > 0
+                                    {
+                                        fec_recovered = Some((
+                                            prev_seq.wrapping_add(1),
+                                            fec_pcm[..n_fec].to_vec(),
+                                        ));
+                                    }
+                                }
+                                pcm.resize(FRAME_SAMPLES, 0);
+                                if let Ok(n_dec) =
+                                    entry.0.decode_s16(payload, FRAME_SAMPLES, &mut pcm)
+                                    && n_dec > 0
+                                {
+                                    entry.1 = Some(seq);
+                                    if let Ok(mut mixer) = shared.mixer.lock() {
+                                        if let Some((fseq, fpcm)) = fec_recovered {
+                                            mixer.push_frame(fseq, &speaker, fpcm, eff, pan);
+                                        }
+                                        mixer.push_frame(
+                                            seq,
+                                            &speaker,
+                                            pcm[..n_dec].to_vec(),
+                                            eff,
+                                            pan,
+                                        );
+                                    }
+                                    if let Ok(mut sp) = shared.active_speaker.lock() {
+                                        *sp = speaker;
+                                    }
+                                }
+                            }
+                        } else if AdpcmState::decode_frame(payload, &mut pcm) {
                             if let Ok(mut mixer) = shared.mixer.lock() {
                                 mixer.push_frame(seq, &speaker, pcm.clone(), eff, pan);
                             }
@@ -1953,17 +2241,16 @@ fn start_audio_streams(
         let cfg = dev.default_input_config().ok()?;
         let channels = cfg.channels() as usize;
         let in_rate = cfg.sample_rate().0;
-        let ratio = (in_rate as f64 / f64::from(SAMPLE_RATE)).max(0.25);
+        let ratio = (in_rate as f64 / f64::from(OPUS_SAMPLE_RATE)).max(0.25);
         let shared_in = shared.clone();
-        let mut frac = 0.0f64;
-        let mut frame = Vec::with_capacity(FRAME_SAMPLES);
-        let mut enc = AdpcmState::default();
-        let mut adpcm = Vec::with_capacity(164);
-        let mut processor = PcMicProcessor::new();
+        let make_capture = || {
+            CapturePipeline::new(in_rate)
+        };
 
         let stream = match cfg.sample_format() {
             cpal::SampleFormat::F32 => {
                 let tx = tx_pkt.clone();
+                let mut pipe = make_capture();
                 dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[f32], _| {
@@ -1971,11 +2258,7 @@ fn start_audio_streams(
                             data.iter().copied(),
                             channels,
                             ratio,
-                            &mut frac,
-                            &mut frame,
-                            &mut enc,
-                            &mut adpcm,
-                            &mut processor,
+                            &mut pipe,
                             &tx,
                             &shared_in,
                         );
@@ -1987,6 +2270,7 @@ fn start_audio_streams(
             }
             cpal::SampleFormat::I16 => {
                 let tx = tx_pkt.clone();
+                let mut pipe = make_capture();
                 dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[i16], _| {
@@ -1994,11 +2278,7 @@ fn start_audio_streams(
                             data.iter().map(|&s| f32::from(s) / 32768.0),
                             channels,
                             ratio,
-                            &mut frac,
-                            &mut frame,
-                            &mut enc,
-                            &mut adpcm,
-                            &mut processor,
+                            &mut pipe,
                             &tx,
                             &shared_in,
                         );
@@ -2010,6 +2290,7 @@ fn start_audio_streams(
             }
             cpal::SampleFormat::I32 => {
                 let tx = tx_pkt.clone();
+                let mut pipe = make_capture();
                 dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[i32], _| {
@@ -2017,11 +2298,7 @@ fn start_audio_streams(
                             data.iter().map(|&s| (s as f64 / 2_147_483_648.0) as f32),
                             channels,
                             ratio,
-                            &mut frac,
-                            &mut frame,
-                            &mut enc,
-                            &mut adpcm,
-                            &mut processor,
+                            &mut pipe,
                             &tx,
                             &shared_in,
                         );
@@ -2033,6 +2310,7 @@ fn start_audio_streams(
             }
             cpal::SampleFormat::U16 => {
                 let tx = tx_pkt.clone();
+                let mut pipe = make_capture();
                 dev.build_input_stream(
                     &cfg.into(),
                     move |data: &[u16], _| {
@@ -2040,11 +2318,7 @@ fn start_audio_streams(
                             data.iter().map(|&s| (f32::from(s) - 32768.0) / 32768.0),
                             channels,
                             ratio,
-                            &mut frac,
-                            &mut frame,
-                            &mut enc,
-                            &mut adpcm,
-                            &mut processor,
+                            &mut pipe,
                             &tx,
                             &shared_in,
                         );
@@ -2167,16 +2441,83 @@ fn start_audio_streams(
 }
 
 #[cfg(feature = "desktop-voice")]
-#[allow(clippy::too_many_arguments)]
+fn build_opus_encoder(rate: u32, bitrate_bps: i32) -> Option<opus_pure::OpusEncoder> {
+    let mut enc = opus_pure::OpusEncoder::new(rate as i32, 1, opus_pure::Application::Voip).ok()?;
+    enc.bitrate_bps = bitrate_bps;
+    enc.complexity = OPUS_COMPLEXITY;
+    enc.signal_type = Some(opus_pure::Signal::Voice);
+    enc.use_inband_fec = true;
+    enc.packet_loss_perc = OPUS_PACKET_LOSS_PERC;
+    enc.use_dtx = true;
+    Some(enc)
+}
+
+#[cfg(feature = "desktop-voice")]
+struct CapturePipeline {
+    frac: f64,
+    aa_24k: AntiAliasFilter,
+    aa_16k: AntiAliasFilter,
+    frame_24k: Vec<i16>,
+    frame_16k: Vec<i16>,
+    adpcm_enc: AdpcmState,
+    opus_16k: Option<opus_pure::OpusEncoder>,
+    opus_24k: Option<opus_pure::OpusEncoder>,
+    encoded: Vec<u8>,
+    processor: PcMicProcessor,
+}
+
+#[cfg(feature = "desktop-voice")]
+impl CapturePipeline {
+    fn new(in_rate: u32) -> Self {
+        Self {
+            frac: 0.0,
+            aa_24k: AntiAliasFilter::for_resample(in_rate, OPUS_SAMPLE_RATE),
+            aa_16k: AntiAliasFilter::for_resample(OPUS_SAMPLE_RATE, SAMPLE_RATE),
+            frame_24k: Vec::with_capacity(OPUS_FRAME_SAMPLES),
+            frame_16k: Vec::with_capacity(FRAME_SAMPLES),
+            adpcm_enc: AdpcmState::default(),
+            opus_16k: build_opus_encoder(SAMPLE_RATE, OPUS_BITRATE_16K_BPS),
+            opus_24k: build_opus_encoder(OPUS_SAMPLE_RATE, OPUS_BITRATE_24K_BPS),
+            encoded: vec![0u8; 512],
+            processor: PcMicProcessor::with_sample_rate(OPUS_SAMPLE_RATE),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.aa_24k.reset();
+        self.aa_16k.reset();
+        self.frame_24k.clear();
+        self.frame_16k.clear();
+    }
+
+    /// Downsamples a 24 kHz / 480-sample frame to 16 kHz / 320 samples (exact 3:2) with anti-aliasing.
+    fn downsample_24k_to_16k(&mut self) {
+        self.frame_16k.clear();
+        let mut acc = 0.0f64;
+        for &s in &self.frame_24k {
+            let filtered = self.aa_16k.process(f32::from(s) / 32768.0).clamp(-1.0, 1.0);
+            acc += 1.0;
+            if acc >= 1.5 {
+                acc -= 1.5;
+                self.frame_16k.push((filtered * 32767.0) as i16);
+                if self.frame_16k.len() >= FRAME_SAMPLES {
+                    break;
+                }
+            }
+        }
+        while self.frame_16k.len() < FRAME_SAMPLES {
+            let fill = self.frame_16k.last().copied().unwrap_or(0);
+            self.frame_16k.push(fill);
+        }
+    }
+}
+
+#[cfg(feature = "desktop-voice")]
 fn push_captured_iter(
     mut samples: impl Iterator<Item = f32>,
     channels: usize,
     ratio: f64,
-    frac: &mut f64,
-    frame: &mut Vec<i16>,
-    enc: &mut AdpcmState,
-    adpcm: &mut Vec<u8>,
-    processor: &mut PcMicProcessor,
+    pipe: &mut CapturePipeline,
     tx: &std::sync::mpsc::SyncSender<Vec<u8>>,
     shared: &SharedState,
 ) {
@@ -2186,11 +2527,13 @@ fn push_captured_iter(
         && (shared.open_mic.load(Ordering::Relaxed) || shared.ptt_held.load(Ordering::Relaxed));
     if !active || !shared.connected.load(Ordering::Relaxed) {
         shared.speaking.store(false, Ordering::Relaxed);
-        frame.clear();
+        pipe.reset();
         return;
     }
     let gain = shared.mic_gain_x100.load(Ordering::Relaxed) as f32 / 100.0;
     let gate = shared.noise_gate_x1000.load(Ordering::Relaxed) as f32 / 1000.0;
+    pipe.processor
+        .set_nr_mode(VoiceNrMode::from_u8(shared.nr_mode.load(Ordering::Relaxed)));
     loop {
         let mut sum = 0.0f32;
         let mut got = 0usize;
@@ -2204,49 +2547,89 @@ fn push_captured_iter(
         if got == 0 {
             break;
         }
-        let mono = (sum / got as f32 * gain).clamp(-1.0, 1.0);
-        *frac += 1.0;
-        // Handles both downsampling (>16 kHz) and upsampling (<16 kHz, e.g., 8 kHz Bluetooth HFP).
-        while *frac >= ratio {
-            *frac -= ratio;
-            frame.push((mono * 32767.0) as i16);
-            if frame.len() >= FRAME_SAMPLES {
+        let raw_mono = (sum / got as f32 * gain).clamp(-1.0, 1.0);
+        // Apply 2nd-order Butterworth anti-aliasing filter before decimation.
+        let mono = pipe.aa_24k.process(raw_mono).clamp(-1.0, 1.0);
+        pipe.frac += 1.0;
+        // Handles both downsampling (>24 kHz) and upsampling (<24 kHz, e.g., 16 kHz / 8 kHz mics).
+        while pipe.frac >= ratio {
+            pipe.frac -= ratio;
+            pipe.frame_24k.push((mono * 32767.0) as i16);
+            if pipe.frame_24k.len() >= OPUS_FRAME_SAMPLES {
                 if shared.noise_cancel.load(Ordering::Relaxed) {
-                    processor.process_frame(frame);
+                    pipe.processor.process_frame(&mut pipe.frame_24k);
                 }
-                let rms = (frame
+                let rms = (pipe
+                    .frame_24k
                     .iter()
                     .map(|&s| {
                         let f = f32::from(s) / 32768.0;
                         f * f
                     })
                     .sum::<f32>()
-                    / frame.len() as f32)
+                    / pipe.frame_24k.len() as f32)
                     .sqrt();
                 if rms >= gate {
                     shared.speaking.store(true, Ordering::Relaxed);
-                    enc.encode_frame(frame, adpcm);
+                    let room_caps = shared.room_caps.load(Ordering::Acquire);
+                    let want_opus = (room_caps & CAP_OPUS_16K) != 0;
+                    let want_24k = want_opus && (room_caps & CAP_OPUS_24K) != 0;
+                    let mut codec_flags = 0u8;
+                    let mut payload_len = 0usize;
+
+                    if want_24k
+                        && let Some(enc) = pipe.opus_24k.as_mut()
+                    {
+                        pipe.encoded.resize(512, 0);
+                        if let Ok(n) =
+                            enc.encode_s16(&pipe.frame_24k, OPUS_FRAME_SAMPLES, &mut pipe.encoded)
+                            && n > 0
+                        {
+                            codec_flags = FLAG_OPUS | FLAG_OPUS_24K;
+                            payload_len = n;
+                        }
+                    } else if want_opus && pipe.opus_16k.is_some() {
+                        pipe.downsample_24k_to_16k();
+                        if let Some(enc) = pipe.opus_16k.as_mut() {
+                            pipe.encoded.resize(512, 0);
+                            if let Ok(n) =
+                                enc.encode_s16(&pipe.frame_16k, FRAME_SAMPLES, &mut pipe.encoded)
+                                && n > 0
+                            {
+                                codec_flags = FLAG_OPUS;
+                                payload_len = n;
+                            }
+                        }
+                    }
+
+                    if payload_len == 0 {
+                        pipe.downsample_24k_to_16k();
+                        pipe.adpcm_enc.encode_frame(&pipe.frame_16k, &mut pipe.encoded);
+                        codec_flags = 0;
+                        payload_len = pipe.encoded.len();
+                    }
+
                     let seq = shared.seq.fetch_add(1, Ordering::Relaxed);
-                    let mut pkt = Vec::with_capacity(12 + adpcm.len());
+                    let mut pkt = Vec::with_capacity(12 + payload_len);
                     pkt.extend_from_slice(&MAGIC);
                     pkt.push(PKT_AUDIO_UP);
                     pkt.extend_from_slice(&seq.to_le_bytes());
                     pkt.push(shared.range_mode.load(Ordering::Relaxed));
-                    let flags = if shared.is_admin.load(Ordering::Relaxed)
+                    let base_flags = if shared.is_admin.load(Ordering::Relaxed)
                         && shared.megaphone.load(Ordering::Relaxed)
                     {
                         FLAG_MEGAPHONE
                     } else {
                         0
                     };
-                    pkt.push(flags);
-                    pkt.extend_from_slice(&(adpcm.len() as u16).to_le_bytes());
-                    pkt.extend_from_slice(adpcm);
+                    pkt.push(base_flags | codec_flags);
+                    pkt.extend_from_slice(&(payload_len as u16).to_le_bytes());
+                    pkt.extend_from_slice(&pipe.encoded[..payload_len]);
                     let _ = tx.try_send(pkt);
                 } else {
                     shared.speaking.store(false, Ordering::Relaxed);
                 }
-                frame.clear();
+                pipe.frame_24k.clear();
             }
         }
     }
@@ -2276,30 +2659,43 @@ mod tests {
 
     #[test]
     fn pc_noise_cancel_reduces_white_noise_and_toggle_preserves_speech() {
-        let mut state: u32 = 0xCAFE_BABE;
-        let mut next_noise = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / 8_388_608.0 - 1.0) * 5000.0
+        let run_ratio = |mode: VoiceNrMode| -> f32 {
+            let mut state: u32 = 0xCAFE_BABE;
+            let mut next_noise = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 8) as f32 / 8_388_608.0 - 1.0) * 5000.0
+            };
+            let mut proc = PcMicProcessor::new();
+            proc.set_nr_mode(mode);
+            let mut in_energy = 0.0f32;
+            let mut out_energy = 0.0f32;
+            for i in 0..90 {
+                let mut frame: Vec<i16> = (0..FRAME_SAMPLES).map(|_| next_noise() as i16).collect();
+                if i >= 70 {
+                    for &s in &frame {
+                        in_energy += (s as f32).powi(2);
+                    }
+                }
+                proc.process_frame(&mut frame);
+                if i >= 70 {
+                    for &s in &frame {
+                        out_energy += (s as f32).powi(2);
+                    }
+                }
+            }
+            (out_energy / in_energy.max(1.0)).sqrt()
         };
-        let mut proc = PcMicProcessor::new();
-        let mut in_energy = 0.0f32;
-        let mut out_energy = 0.0f32;
-        for i in 0..90 {
-            let mut frame: Vec<i16> = (0..FRAME_SAMPLES).map(|_| next_noise() as i16).collect();
-            if i >= 70 {
-                for &s in &frame {
-                    in_energy += (s as f32).powi(2);
-                }
-            }
-            proc.process_frame(&mut frame);
-            if i >= 70 {
-                for &s in &frame {
-                    out_energy += (s as f32).powi(2);
-                }
-            }
-        }
-        let ratio = (out_energy / in_energy.max(1.0)).sqrt();
-        assert!(ratio < 0.35, "PC denoiser did not suppress noise: ratio={ratio}");
+        let clear_ratio = run_ratio(VoiceNrMode::Clear);
+        let aggr_ratio = run_ratio(VoiceNrMode::Aggressive);
+        assert!(
+            clear_ratio < 0.55,
+            "PC Clear denoiser did not suppress noise: ratio={clear_ratio}"
+        );
+        assert!(
+            aggr_ratio < 0.35,
+            "PC Aggressive denoiser did not suppress noise: ratio={aggr_ratio}"
+        );
+        assert!(aggr_ratio < clear_ratio);
     }
 
     #[test]
@@ -2393,7 +2789,53 @@ mod tests {
         assert!(!pair_retry_due(Duration::from_secs(10), 2));
 
         assert_eq!(JITTER_TARGET_FRAMES, 4);
-        assert_eq!(JITTER_MAX_FRAMES, 12);
+        assert_eq!(JITTER_MAX_FRAMES, 16);
+        assert_eq!(PLC_MAX_FRAMES, 5);
+    }
+
+    #[test]
+    fn anti_alias_and_nr_modes_are_clean() {
+        let mut aa = AntiAliasFilter::for_resample(48_000, 16_000);
+        // High-frequency 20 kHz tone at 48 kHz should be strongly attenuated before decimation.
+        let mut in_peak = 0.0f32;
+        let mut out_peak = 0.0f32;
+        for i in 0..480 {
+            let x = (2.0 * std::f32::consts::PI * 20_000.0 * i as f32 / 48_000.0).sin();
+            let y = aa.process(x);
+            if i >= 120 {
+                in_peak = in_peak.max(x.abs());
+                out_peak = out_peak.max(y.abs());
+            }
+        }
+        assert!(out_peak < in_peak * 0.2, "AA filter did not attenuate 20 kHz: {out_peak}");
+
+        assert_eq!(VoiceNrMode::default(), VoiceNrMode::Clear);
+        assert_eq!(VoiceNrMode::from_u8(0), VoiceNrMode::Clear);
+        assert_eq!(VoiceNrMode::from_u8(1), VoiceNrMode::Aggressive);
+        assert!(VoiceNrMode::Clear.params().2 >= 0.20);
+        assert!(VoiceNrMode::Aggressive.params().2 >= 0.20);
+    }
+
+    #[test]
+    fn codec_caps_negotiation_and_legacy_fallback() {
+        let pkt = encode_codec_caps(CAP_ADPCM_16K | CAP_OPUS_16K | CAP_OPUS_24K | CAP_INBAND_FEC);
+        assert_eq!(&pkt[0..4], &MAGIC);
+        assert_eq!(pkt[4], PKT_CODEC_CAPS);
+        assert_eq!(
+            parse_codec_caps(&[CAP_ADPCM_16K | CAP_OPUS_16K, CAP_ADPCM_16K]),
+            Some((CAP_ADPCM_16K | CAP_OPUS_16K, CAP_ADPCM_16K))
+        );
+        assert_eq!(parse_codec_caps(&[CAP_ADPCM_16K]), None);
+        // Legacy room without OPUS_16K strips all Opus/FEC/DTX bits and keeps ADPCM.
+        assert_eq!(
+            negotiate_room_caps(CAP_ADPCM_16K | CAP_OPUS_16K | CAP_OPUS_24K, CAP_ADPCM_16K | CAP_OPUS_24K),
+            CAP_ADPCM_16K
+        );
+        // Modern relay + Opus room enables Opus 24k + FEC + DTX.
+        let both = CAP_ADPCM_16K | CAP_OPUS_16K | CAP_OPUS_24K | CAP_INBAND_FEC | CAP_DTX;
+        assert_eq!(negotiate_room_caps(both, both), both);
+        // Old relay without OPUS_16K forces ADPCM even if peer advertises Opus.
+        assert_eq!(negotiate_room_caps(CAP_ADPCM_16K, both), CAP_ADPCM_16K);
     }
 
     #[test]
@@ -2424,18 +2866,17 @@ mod tests {
         assert_eq!(out.len(), FRAME_SAMPLES);
         assert!(out.iter().all(|&(l, r)| l.abs() <= 1.0 && r.abs() <= 1.0 && l > 0.1 && r > 0.1));
 
-        // Drain remaining 3 real frames, then verify 2 decayed PLC frames.
+        // Drain remaining 3 real frames, then verify PLC_MAX_FRAMES decayed PLC frames.
         for _ in 1..JITTER_TARGET_FRAMES {
             out.clear();
             assert_eq!(mixer.mix_next_frame(&mut out), 2);
         }
+        for _ in 0..PLC_MAX_FRAMES {
+            out.clear();
+            assert_eq!(mixer.mix_next_frame(&mut out), 2);
+            assert_eq!(out.len(), FRAME_SAMPLES);
+        }
         out.clear();
-        assert_eq!(mixer.mix_next_frame(&mut out), 2); // PLC step 1
-        assert_eq!(out.len(), FRAME_SAMPLES);
-        out.clear();
-        assert_eq!(mixer.mix_next_frame(&mut out), 2); // PLC step 2
-        assert_eq!(out.len(), FRAME_SAMPLES);
-        out.clear();
-        assert_eq!(mixer.mix_next_frame(&mut out), 0); // Re-primes on miss 3
+        assert_eq!(mixer.mix_next_frame(&mut out), 0); // Re-primes after PLC exhaustion
     }
 }

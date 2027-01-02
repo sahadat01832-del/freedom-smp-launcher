@@ -81,6 +81,7 @@ rustix = { version = "1", default-features = false, features = ["std", "time", "
 base64 = "0.22"
 cpal = { version = "0.16", optional = true }
 hmac = "0.12"
+opus-pure = { version = "0.2.7", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control"] }
@@ -114,8 +115,8 @@ winresource = "0.1"
 
 [features]
 default = ["audio", "controllers", "desktop-voice"]
-# Desktop microphone/speaker voice engine (cpal), gated out on Android and headless server builds.
-desktop-voice = ["dep:cpal"]
+# Desktop microphone/speaker voice engine (cpal + pure-Rust Opus), gated out on Android and headless server builds.
+desktop-voice = ["dep:cpal", "dep:opus-pure"]
 # Sound output. Without it (and `controllers`) the program links neither libasound nor libudev on
 # Linux: the server build (`--no-default-features`, released as horizon-engine; docs/server.md).
 audio = ["horizon-client-render/audio"]

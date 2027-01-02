@@ -1886,13 +1886,19 @@ public final class FreedomFloatingMenu {
                             try {
                                 if (AcousticEchoCanceler.isAvailable()) {
                                     aec = AcousticEchoCanceler.create(sessionId);
-                                    if (aec != null) aec.setEnabled(true);
+                                    if (aec != null) {
+                                        aec.setEnabled(true);
+                                        android.util.Log.i("FreedomVoice", "Hardware AcousticEchoCanceler enabled");
+                                    }
                                 }
                             } catch (Throwable ignored) {}
                             try {
                                 if (NoiseSuppressor.isAvailable()) {
                                     ns = NoiseSuppressor.create(sessionId);
-                                    if (ns != null) ns.setEnabled(noiseCancel);
+                                    if (ns != null) {
+                                        ns.setEnabled(noiseCancel);
+                                        android.util.Log.i("FreedomVoice", "Hardware NoiseSuppressor attached (enabled=" + noiseCancel + ")");
+                                    }
                                     activeNoiseSuppressor = ns;
                                 }
                             } catch (Throwable ignored) {}
@@ -2052,7 +2058,7 @@ public final class FreedomFloatingMenu {
                                     .setSampleRate(SAMPLE_RATE)
                                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                                     .build())
-                            .setBufferSizeInBytes(Math.max(minBuf * 2, FRAME_SAMPLES * 12))
+                            .setBufferSizeInBytes(Math.max(minBuf * 2, FRAME_SAMPLES * 24))
                             .setTransferMode(AudioTrack.MODE_STREAM)
                             .build();
                     if (track.getState() != AudioTrack.STATE_INITIALIZED) {

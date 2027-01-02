@@ -203,6 +203,7 @@ enum ClickAct {
     StepMicGain(i8),
     StepNoiseGate(i8),
     ToggleNoiseCancel,
+    SetVoiceNrMode(u8),
     StepSpeakerVol(i8),
     SetTeamMode(u8),
     CheckUpdates,
@@ -762,7 +763,8 @@ impl PcLauncherApp {
                 self.cfg.waving_world = false;
                 self.cfg.bloom = false;
                 self.cfg.visual_polish = false;
-                self.cfg.render_scale = 75;
+                // Keep 100% sharp native scale; tune FPS cap, RD, and culling instead of blurring.
+                self.cfg.render_scale = 100;
                 self.cfg.max_fps = 60;
                 self.cfg.render_distance = 4;
                 self.cfg.simulation_distance = 4;
@@ -828,11 +830,11 @@ impl PcLauncherApp {
                 self.cfg.models_quality = 0;
             }
         }
-        self.cfg.perf_profile_version = 5;
+        self.cfg.perf_profile_version = 6;
         self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
         self.cfg.save(&self.home);
         let note = match mode {
-            "potato" => "2 GB Lite applied: Vanilla, FIFO 60 FPS, 75% scale, RD 4, culling ON",
+            "potato" => "2 GB Lite applied: Vanilla, FIFO 60 FPS, 100% sharp scale, RD 4, culling ON",
             "lite" => "4-6 GB Auto Lite applied: Vanilla, FIFO capped, 100% scale, RD 6, culling ON",
             "ultra" => "12 GB+ Ultra applied: Native Ultra shader, shadows + mirror, RD 12",
             _ => "Balanced applied: Vanilla, 100% scale, RD 8",
@@ -2462,7 +2464,35 @@ impl PcLauncherApp {
         self.toggle_row(ui, x, ry, w, "Start Muted (Hotkey 'M')", "Mute outgoing microphone audio across all servers", self.cfg.voice_muted, ClickAct::ToggleMute);
         ry += 54.0;
         self.toggle_row(ui, x, ry, w, "Noise Cancellation", "Spectral noise suppression: removes fans, AC, keyboard and wind", self.cfg.voice_noise_cancel, ClickAct::ToggleNoiseCancel);
-        ry += 58.0;
+        ry += 56.0;
+        ui.text(Face::Medium, 11.5, x, ry, TEXT_SEC, "Voice Clarity Profile");
+        let mut nx = x;
+        for (mode, lbl) in [(0u8, "Clear / Studio"), (1u8, "Aggressive NR")] {
+            self.chip(
+                ui,
+                nx,
+                ry + 20.0,
+                168.0,
+                30.0,
+                lbl,
+                self.cfg.voice_nr_mode == mode,
+                ClickAct::SetVoiceNrMode(mode),
+            );
+            nx += 178.0;
+        }
+        let nr_hint = if self.cfg.voice_nr_mode == 0 {
+            "Gentle studio floor (0.22) — natural, warm voice with zero metallic artifacts"
+        } else {
+            "Stronger suppression floor (0.20) — best for loud fans, AC, or open rooms"
+        };
+        let nr_fit = ui.fit_text(
+            Face::Regular,
+            10.0,
+            nr_hint,
+            (w - (nx - x) - 10.0).max(80.0),
+        );
+        ui.text(Face::Regular, 10.0, nx + 6.0, ry + 28.0, TEXT_MUTED, &nr_fit);
+        ry += 62.0;
 
         for (label, val_txt, act_m, act_p) in [
             ("Mic Gain", format!("{:.0}%", self.cfg.voice_mic_gain * 100.0), ClickAct::StepMicGain(-1), ClickAct::StepMicGain(1)),
@@ -3328,7 +3358,7 @@ impl PcLauncherApp {
                 self.cfg.entity_culling = true;
                 self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 5;
+                self.cfg.perf_profile_version = 6;
                 self.cfg.save(&self.home);
                 let msg = if low_ram || integrated {
                     format!("MAX FPS safe mode (Vanilla, FIFO, {} FPS cap)", self.cfg.max_fps)
@@ -3353,7 +3383,7 @@ impl PcLauncherApp {
                 self.cfg.shadow_cache = true;
                 self.cfg.show_corner_minimap = false;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 5;
+                self.cfg.perf_profile_version = 6;
                 self.cfg.save(&self.home);
                 self.show_toast("Applied 4-6 GB Safe Preset (Vanilla, 100% Native, FIFO 60 FPS, RD 5)", EMERALD);
             }
@@ -3392,7 +3422,7 @@ impl PcLauncherApp {
                 self.cfg.entity_culling = true;
                 self.cfg.shadow_cache = true;
                 self.cfg.pipeline_cache = true;
-                self.cfg.perf_profile_version = 5;
+                self.cfg.perf_profile_version = 6;
                 self.cfg.write_native_shader_options(&self.home.join("shaderpacks"));
                 self.cfg.save(&self.home);
                 let msg = format!(
@@ -3444,6 +3474,17 @@ impl PcLauncherApp {
                     if self.cfg.voice_noise_cancel { "Noise Cancellation ON" } else { "Noise Cancellation OFF" },
                     if self.cfg.voice_noise_cancel { EMERALD } else { TEXT_SEC },
                 );
+            }
+            ClickAct::SetVoiceNrMode(mode) => {
+                self.cfg.voice_nr_mode = mode.min(1);
+                self.cfg.save(&self.home);
+                let mode_enum = voice::VoiceNrMode::from_u8(self.cfg.voice_nr_mode);
+                let msg = if mode_enum.is_aggressive() {
+                    "Voice NR: Aggressive (strong fan/AC suppression)"
+                } else {
+                    "Voice NR: Clear / Studio (natural voice)"
+                };
+                self.show_toast(msg, EMERALD);
             }
             ClickAct::StepSpeakerVol(d) => {
                 self.cfg.voice_speaker_vol = (self.cfg.voice_speaker_vol + d as f32 * 0.1).clamp(0.0, 2.0);

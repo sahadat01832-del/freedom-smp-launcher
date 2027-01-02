@@ -17,8 +17,8 @@ use crate::graphics::{GraphicsApi, PresentMode};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const LAUNCHER_VERSION: &str = "3.0.23";
-pub const LAUNCHER_VERSION_CODE: u32 = 76;
+pub const LAUNCHER_VERSION: &str = "3.0.24";
+pub const LAUNCHER_VERSION_CODE: u32 = 77;
 /// Written by the game when a shader pack fails to load/compile; shown in the launcher.
 pub use crate::freedom_bridge::SHADER_ERROR_FILE;
 pub const DEFAULT_SERVER_NAME: &str = "Freedom SMP";
@@ -185,6 +185,8 @@ pub struct PcConfig {
     pub voice_mic_gain: f32,     // 0.0..=2.0
     pub voice_noise_gate: f32,   // 0.0..=0.2
     pub voice_noise_cancel: bool, // spectral noise suppression on/off
+    /// Voice noise-reduction profile: 0=Clear/Studio (default), 1=Aggressive NR.
+    pub voice_nr_mode: u8,
     pub voice_speaker_vol: f32,  // 0.0..=2.0
     pub voice_range_mode: u8,    // 0=whisper, 1=normal, 2=megaphone
     pub voice_team_mode: u8,     // 0=off, 1=team_only, 2=hybrid
@@ -235,7 +237,7 @@ impl Default for PcConfig {
             visual_polish: false,
             nameplate_hud: true,
             show_floating_hub_btn: true,
-            perf_profile_version: 5,
+            perf_profile_version: 6,
             show_xyz_hud: true,
             show_fps_pill: true,
             show_corner_minimap: !low_ram,
@@ -251,6 +253,7 @@ impl Default for PcConfig {
             voice_mic_gain: 1.0,
             voice_noise_gate: 0.02,
             voice_noise_cancel: true,
+            voice_nr_mode: 0,
             voice_speaker_vol: 1.0,
             voice_range_mode: 1,
             voice_team_mode: 0,
@@ -296,12 +299,14 @@ impl PcConfig {
                 cfg.max_fps = if low_ram { 60 } else { 120 };
             }
         }
-        // One-time migration to v5 safe PC defaults:
+        // One-time migration to v6 safe sharp PC defaults:
         // - Never let legacy perf_profile_version < 4 overwrite FIFO to Auto/Immediate
         //   or disable entity_culling / shadow_cache (fixed 4GB / Intel HD 4000 stalls).
+        // - Upgrade stale preset-forced render_scale < 100 back to sharp 100% native
+        //   (users can still manually choose lower render_scale afterwards).
         // - Default <=6GB RAM, Intel HD, or OpenGL PCs to FIFO + 60 FPS (120 on >6GB iGPUs).
-        if cfg.perf_profile_version < 5 {
-            if cfg.render_scale == 75 && low_ram {
+        if cfg.perf_profile_version < 6 {
+            if cfg.render_scale < 100 {
                 cfg.render_scale = 100;
             }
             if cfg.perf_profile_version < 3 {
@@ -334,7 +339,7 @@ impl PcConfig {
                     cfg.max_fps = 120;
                 }
             }
-            cfg.perf_profile_version = 5;
+            cfg.perf_profile_version = 6;
         }
         // Even on v5+, never leave Auto resolving to uncapped Immediate on low-RAM / Intel HD / OpenGL PCs.
         if (safe_fifo || integrated) && cfg.present_mode == "auto" {
@@ -376,6 +381,7 @@ impl PcConfig {
         self.voice_noise_gate = self.voice_noise_gate.clamp(0.0, 0.25);
         self.voice_speaker_vol = self.voice_speaker_vol.clamp(0.0, 2.0);
         self.voice_range_mode = self.voice_range_mode.min(2);
+        self.voice_nr_mode = self.voice_nr_mode.min(1);
         self.models_quality = self.models_quality.min(4);
         self.voice_team_mode = self.voice_team_mode.min(2);
         if self.skin_model != "slim" {
@@ -1204,16 +1210,18 @@ mod tests {
         assert!(cfg.entity_culling);
         assert!(cfg.shadow_cache);
         assert!(cfg.enabled_mods.is_empty());
-        assert_eq!(cfg.perf_profile_version, 5);
+        assert_eq!(cfg.perf_profile_version, 6);
         assert_eq!(cfg.shader_style, 0);
         assert!(cfg.pipeline_cache);
         cfg.render_scale = 20;
         cfg.shader_tier = 9;
+        cfg.voice_nr_mode = 9;
         cfg.render_distance = 6;
         cfg.simulation_distance = 12;
         cfg.sanitize();
         assert_eq!(cfg.render_scale, 75);
         assert_eq!(cfg.shader_tier, 2);
+        assert_eq!(cfg.voice_nr_mode, 1);
         assert!(cfg.simulation_distance <= cfg.render_distance);
     }
 }

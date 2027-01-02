@@ -40,6 +40,7 @@ public final class FreedomExternalVoiceClient {
     private static final byte PKT_EXT_JOIN = 0x70;
     private static final byte PKT_EXT_OK = 0x71;
     private static final byte PKT_EXT_POS = 0x72;
+    private static final int FLAG_OPUS = 0x04;
 
     private static final int[] STEP_TABLE = {
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -76,8 +77,15 @@ public final class FreedomExternalVoiceClient {
     private volatile String statusText = "Idle";
     private final Object playLock = new Object();
     private final Object sendLock = new Object();
+    private static final int PLC_MAX_FRAMES = 4; // 80 ms gentle fade-out for Playit UDP drops
+    private static final int JITTER_PRIME_FRAMES = 3; // 60 ms initial cushion
+    private static final long JITTER_PRIME_WAIT_MS = 65L;
+    private static final int JITTER_MAX_FRAMES = 10; // 200 ms burst cap
+
     private static final class PeerTrack {
         final ArrayDeque<short[]> queue = new ArrayDeque<>();
+        short[] lastFrame;
+        int plcCount = 0;
         float pan = 0f;
         boolean primed = false;
         long lastRxMs = 0L;
@@ -220,22 +228,36 @@ public final class FreedomExternalVoiceClient {
             Iterator<Map.Entry<String, PeerTrack>> it = peers.entrySet().iterator();
             while (it.hasNext()) {
                 PeerTrack tr = it.next().getValue();
+                short[] pcm;
+                float plcScale = 1f;
                 if (tr.queue.isEmpty()) {
-                    if (now - tr.lastRxMs > 400L) tr.primed = false;
-                    if (now - tr.lastRxMs > 8000L) it.remove();
-                    continue;
+                    if (tr.primed && tr.lastFrame != null && tr.plcCount < PLC_MAX_FRAMES && (now - tr.lastRxMs) <= 220L) {
+                        tr.plcCount++;
+                        pcm = tr.lastFrame;
+                        plcScale = (float) Math.pow(0.76, tr.plcCount);
+                    } else {
+                        if (now - tr.lastRxMs > 400L) {
+                            tr.primed = false;
+                            tr.plcCount = 0;
+                            tr.lastFrame = null;
+                        }
+                        if (now - tr.lastRxMs > 8000L) it.remove();
+                        continue;
+                    }
+                } else {
+                    // Prime a 60 ms jitter cushion once for Playit UDP jitter, then play
+                    // queued frames smoothly without gaps. Reset only after > 400 ms pause.
+                    if (!tr.primed) {
+                        if (tr.queue.size() < JITTER_PRIME_FRAMES && (now - tr.lastRxMs) < JITTER_PRIME_WAIT_MS) continue;
+                        tr.primed = true;
+                    }
+                    pcm = tr.queue.removeFirst();
+                    tr.lastFrame = pcm;
+                    tr.plcCount = 0;
                 }
-                // Prime a 40 ms jitter cushion once, then play queued frames without gaps.
-                // Keep playing immediately when the queue briefly dips to one frame;
-                // only reset the prime after a real pause in speech (> 400 ms).
-                if (!tr.primed) {
-                    if (tr.queue.size() < 2 && (now - tr.lastRxMs) < 45L) continue;
-                    tr.primed = true;
-                }
-                short[] pcm = tr.queue.removeFirst();
                 float p = Math.max(-1f, Math.min(1f, tr.pan));
-                float gl = (float) Math.sqrt((1.0 - p) * 0.5);
-                float gr = (float) Math.sqrt((1.0 + p) * 0.5);
+                float gl = (float) Math.sqrt((1.0 - p) * 0.5) * plcScale;
+                float gr = (float) Math.sqrt((1.0 + p) * 0.5) * plcScale;
                 int n = Math.min(frames, pcm.length);
                 for (int i = 0; i < n; i++) {
                     float s = pcm[i] / 32768f;
@@ -333,8 +355,10 @@ public final class FreedomExternalVoiceClient {
     }
 
     private void handleAudioDown(byte[] buf, int off, int len) {
-        // [u32 seq][u8 gain][i8 pan][u8 dist][u8 flags][u8 name_len][name][u16 adpcm_len][adpcm]
+        // [u32 seq][u8 gain][i8 pan][u8 dist][u8 flags][u8 name_len][name][u16 payload_len][payload]
         if (off + 9 > len) return;
+        int flags = buf[off + 7] & 0xFF;
+        if ((flags & FLAG_OPUS) != 0) return; // Pure-Java path decodes legacy IMA-ADPCM only
         float gain = (buf[off + 4] & 0xFF) / 255.0f;
         float pan = Math.max(-1f, Math.min(1f, ((byte) buf[off + 5]) / 127f));
         int nlen = buf[off + 8] & 0xFF;
@@ -363,8 +387,8 @@ public final class FreedomExternalVoiceClient {
                     peers.put(peerKey, tr);
                 }
                 tr.pan = pan;
-                // ~160 ms max per peer; drop oldest frames on network bursts.
-                while (tr.queue.size() >= 8) tr.queue.removeFirst();
+                // ~200 ms max per peer; drop oldest frames on Playit network bursts.
+                while (tr.queue.size() >= JITTER_MAX_FRAMES) tr.queue.removeFirst();
                 tr.queue.addLast(decoded);
                 tr.lastRxMs = System.currentTimeMillis();
             }

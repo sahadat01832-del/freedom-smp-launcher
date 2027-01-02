@@ -10,18 +10,24 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pumpkin_voice_core::codec::{AdpcmState, FRAME_SAMPLES};
+#[cfg(feature = "opus")]
+use pumpkin_voice_core::codec::opus::{OpusVoiceDecoder, OpusVoiceEncoder};
+use pumpkin_voice_core::codec::has_opus;
 use pumpkin_voice_core::dsp::VoiceDsp;
 use pumpkin_voice_core::protocol::*;
 
 const JITTER_TARGET_FRAMES: usize = 4; // 80 ms jitter cushion
-const JITTER_MAX_FRAMES: usize = 12;   // 240 ms cap to prevent latency drift
-const PLC_MAX_FRAMES: u32 = 2;         // Conceal up to 2 missing 20 ms frames before re-priming
-const PLC_GAINS: [f32; 2] = [0.65, 0.30];
+const JITTER_MAX_FRAMES: usize = 15;   // 300 ms cap for Playit UDP jitter bursts
+const PLC_MAX_FRAMES: u32 = 4;         // Conceal up to 4 missing 20 ms frames (80 ms) before re-priming
+const PLC_GAINS: [f32; 4] = [0.75, 0.55, 0.35, 0.18];
 const SPEAKER_ACTIVE_MS: u128 = 1100;  // HUD lingers ~1s after speech stops
 const SPEAKER_LIST_MS: u128 = 60_000;  // Keep in Players tab for 60s
+const CLIENT_OPUS_CAPS: u8 =
+    CAP_ADPCM_16K | CAP_OPUS_16K | CAP_INBAND_FEC | CAP_DTX;
 
 struct JitterFrame {
     pcm: Vec<i16>,
+    opus_pkt: Option<Vec<u8>>,
     gain: f32,
     pan: f32,
 }
@@ -29,16 +35,20 @@ struct JitterFrame {
 struct SpeakerTrack {
     display_name: String,
     queue: BTreeMap<u32, JitterFrame>,
+    next_seq: Option<u32>,
     primed: bool,
     last_dist: u8,
     last_flags: u8,
     last_packet: Instant,
     last_pcm: Vec<i16>,
+    last_was_opus: bool,
     last_gain: f32,
     last_pan: f32,
     missing_streak: u32,
     user_vol: f32, // 0.0..=2.0
     local_muted: bool,
+    #[cfg(feature = "opus")]
+    opus_dec: Option<OpusVoiceDecoder>,
 }
 
 impl SpeakerTrack {
@@ -46,38 +56,130 @@ impl SpeakerTrack {
         Self {
             display_name: name,
             queue: BTreeMap::new(),
+            next_seq: None,
             primed: false,
             last_dist: 0,
             last_flags: 0,
             last_packet: Instant::now(),
             last_pcm: Vec::new(),
+            last_was_opus: false,
             last_gain: 0.0,
             last_pan: 0.0,
             missing_streak: 0,
             user_vol: 1.0,
             local_muted: false,
+            #[cfg(feature = "opus")]
+            opus_dec: None,
         }
     }
 
     fn push_frame(&mut self, seq: u32, pcm: Vec<i16>, gain: f32, pan: f32, dist: u8, flags: u8) {
+        self.push_entry(
+            seq,
+            JitterFrame {
+                pcm,
+                opus_pkt: None,
+                gain,
+                pan,
+            },
+            dist,
+            flags,
+        );
+    }
+
+    fn push_opus_frame(
+        &mut self,
+        seq: u32,
+        opus_pkt: Vec<u8>,
+        gain: f32,
+        pan: f32,
+        dist: u8,
+        flags: u8,
+    ) {
+        self.push_entry(
+            seq,
+            JitterFrame {
+                pcm: Vec::new(),
+                opus_pkt: Some(opus_pkt),
+                gain,
+                pan,
+            },
+            dist,
+            flags,
+        );
+    }
+
+    fn push_entry(&mut self, seq: u32, frame: JitterFrame, dist: u8, flags: u8) {
         self.last_dist = dist;
         self.last_flags = flags;
         self.last_packet = Instant::now();
-        self.queue.insert(seq, JitterFrame { pcm, gain, pan });
+        // Reset sequence cursor on large jumps (pause/resume or wrap mismatch).
+        if let Some(next) = self.next_seq {
+            let diff = seq.wrapping_sub(next) as i32;
+            if diff < 0 && diff > -1000 {
+                // Late packet that already played or was concealed — drop cleanly.
+                return;
+            }
+            if diff.abs() >= 1000 {
+                self.queue.clear();
+                self.next_seq = Some(seq);
+                self.primed = false;
+            }
+        }
+        self.queue.insert(seq, frame);
         while self.queue.len() > JITTER_MAX_FRAMES {
             if let Some((&oldest, _)) = self.queue.iter().next() {
                 self.queue.remove(&oldest);
+                if self.next_seq == Some(oldest) {
+                    self.next_seq = self.queue.keys().next().copied();
+                }
             } else {
                 break;
             }
+        }
+        if self.next_seq.is_none() {
+            self.next_seq = self.queue.keys().next().copied();
         }
         if self.queue.len() >= JITTER_TARGET_FRAMES {
             self.primed = true;
         }
     }
 
-    /// Returns the next buffered frame, or a decayed PLC frame for 1–2 missing
-    /// 20 ms slots during active speech. Re-primes only after 3 missing frames (60 ms).
+    #[cfg(feature = "opus")]
+    fn ensure_opus_dec(&mut self) -> Option<&mut OpusVoiceDecoder> {
+        if self.opus_dec.is_none() {
+            self.opus_dec = OpusVoiceDecoder::new(16_000).ok();
+        }
+        self.opus_dec.as_mut()
+    }
+
+    fn decode_entry_pcm(&mut self, mut frame: JitterFrame) -> Option<JitterFrame> {
+        if let Some(pkt) = frame.opus_pkt.take() {
+            #[cfg(feature = "opus")]
+            {
+                let mut pcm = Vec::with_capacity(FRAME_SAMPLES);
+                if let Some(dec) = self.ensure_opus_dec() {
+                    if dec.decode_frame(&pkt, &mut pcm) {
+                        frame.pcm = pcm;
+                        self.last_was_opus = true;
+                        return Some(frame);
+                    }
+                }
+                return None;
+            }
+            #[cfg(not(feature = "opus"))]
+            {
+                let _ = pkt;
+                return None;
+            }
+        }
+        self.last_was_opus = false;
+        Some(frame)
+    }
+
+    /// Returns the next buffered frame, recovering 1-frame gaps via Opus in-band FEC
+    /// when `seq+1` is already queued, or applying PLC for up to `PLC_MAX_FRAMES` (80 ms)
+    /// before re-priming the jitter buffer.
     fn pop_frame(&mut self) -> Option<JitterFrame> {
         if !self.primed {
             if self.queue.len() >= JITTER_TARGET_FRAMES
@@ -88,43 +190,98 @@ impl SpeakerTrack {
                 return None;
             }
         }
-        if let Some(first_key) = self.queue.keys().next().copied() {
-            if let Some(frame) = self.queue.remove(&first_key) {
-                self.missing_streak = 0;
+        let target_seq = match self.next_seq {
+            Some(s) => s,
+            None => {
+                let first = self.queue.keys().next().copied();
+                self.next_seq = first;
+                first?
+            }
+        };
+        if let Some(raw) = self.queue.remove(&target_seq) {
+            self.next_seq = Some(target_seq.wrapping_add(1));
+            self.missing_streak = 0;
+            if let Some(frame) = self.decode_entry_pcm(raw) {
                 self.last_pcm.clone_from(&frame.pcm);
                 self.last_gain = frame.gain;
                 self.last_pan = frame.pan;
                 return Some(frame);
             }
         }
-        // Queue underrun while primed: apply smooth decayed PLC for 1–2 frames.
-        if !self.last_pcm.is_empty() && self.missing_streak < PLC_MAX_FRAMES {
-            let step = self.missing_streak as usize;
-            self.missing_streak += 1;
-            let start_g = if step == 0 { 1.0 } else { PLC_GAINS[step - 1] };
-            let end_g = PLC_GAINS[step];
-            let n = self.last_pcm.len();
-            let denom = n.max(1) as f32;
-            let plc_pcm: Vec<i16> = self
-                .last_pcm
-                .iter()
-                .enumerate()
-                .map(|(i, &s)| {
-                    let t = i as f32 / denom;
-                    let g = start_g + (end_g - start_g) * t;
-                    ((s as f32) * g).clamp(-32768.0, 32767.0) as i16
-                })
-                .collect();
-            return Some(JitterFrame {
-                pcm: plc_pcm,
-                gain: self.last_gain,
-                pan: self.last_pan,
-            });
+        // Gap at `target_seq`: try Opus in-band FEC from `target_seq + 1` before PLC.
+        #[cfg(feature = "opus")]
+        if self.missing_streak < PLC_MAX_FRAMES {
+            let next_seq = target_seq.wrapping_add(1);
+            if let Some(next_pkt) = self.queue.get(&next_seq).and_then(|f| f.opus_pkt.clone()) {
+                let mut fec_pcm = Vec::with_capacity(FRAME_SAMPLES);
+                let ok = self
+                    .ensure_opus_dec()
+                    .is_some_and(|dec| dec.decode_fec_frame(&next_pkt, &mut fec_pcm));
+                if ok && !fec_pcm.is_empty() {
+                    self.next_seq = Some(next_seq);
+                    self.missing_streak += 1;
+                    self.last_pcm.clone_from(&fec_pcm);
+                    self.last_was_opus = true;
+                    return Some(JitterFrame {
+                        pcm: fec_pcm,
+                        opus_pkt: None,
+                        gain: self.last_gain,
+                        pan: self.last_pan,
+                    });
+                }
+            }
         }
-        // 3 consecutive missing frames (60 ms): re-prime jitter buffer cleanly.
+        // Queue underrun while primed: apply Opus PLC (when speaking Opus) or smooth decayed PCM PLC.
+        if (!self.last_pcm.is_empty() || self.last_was_opus) && self.missing_streak < PLC_MAX_FRAMES {
+            let step = self.missing_streak as usize;
+            self.next_seq = Some(target_seq.wrapping_add(1));
+            self.missing_streak += 1;
+            #[cfg(feature = "opus")]
+            if self.last_was_opus {
+                let mut plc_pcm = Vec::with_capacity(FRAME_SAMPLES);
+                let ok = self
+                    .ensure_opus_dec()
+                    .is_some_and(|dec| dec.decode_plc_frame(&mut plc_pcm));
+                if ok && !plc_pcm.is_empty() {
+                    let gain = self.last_gain * PLC_GAINS[step];
+                    self.last_pcm.clone_from(&plc_pcm);
+                    return Some(JitterFrame {
+                        pcm: plc_pcm,
+                        opus_pkt: None,
+                        gain,
+                        pan: self.last_pan,
+                    });
+                }
+            }
+            if !self.last_pcm.is_empty() {
+                let start_g = if step == 0 { 1.0 } else { PLC_GAINS[step - 1] };
+                let end_g = PLC_GAINS[step];
+                let n = self.last_pcm.len();
+                let denom = n.max(1) as f32;
+                let plc_pcm: Vec<i16> = self
+                    .last_pcm
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| {
+                        let t = i as f32 / denom;
+                        let g = start_g + (end_g - start_g) * t;
+                        ((s as f32) * g).clamp(-32768.0, 32767.0) as i16
+                    })
+                    .collect();
+                return Some(JitterFrame {
+                    pcm: plc_pcm,
+                    opus_pkt: None,
+                    gain: self.last_gain,
+                    pan: self.last_pan,
+                });
+            }
+        }
+        // Exhausted PLC budget: re-prime jitter buffer cleanly.
         self.missing_streak = 0;
+        self.next_seq = self.queue.keys().next().copied();
         self.primed = false;
         self.last_pcm.clear();
+        self.last_was_opus = false;
         None
     }
 }
@@ -185,6 +342,9 @@ struct SharedState {
     range: u8,
     team_mode: u8,
     team_name: String,
+    opus_enabled: bool,
+    relay_caps: u8,
+    room_caps: u8,
     last_error: String,
     last_ping_sent: Instant,
     last_pong: Instant,
@@ -224,6 +384,9 @@ impl Default for SharedState {
             range: 1, // Normal (32m)
             team_mode: 0,
             team_name: String::new(),
+            opus_enabled: has_opus(),
+            relay_caps: CAP_ADPCM_16K,
+            room_caps: CAP_ADPCM_16K,
             last_error: String::new(),
             last_ping_sent: now,
             last_pong: now,
@@ -253,8 +416,11 @@ pub struct VoiceEngine {
     rx_thread: Option<JoinHandle<()>>,
     dsp: Mutex<VoiceDsp>,
     adpcm: Mutex<AdpcmState>,
+    #[cfg(feature = "opus")]
+    opus_enc: Mutex<Option<OpusVoiceEncoder>>,
     tx_seq: Mutex<u32>,
     tx_adpcm_buf: Mutex<Vec<u8>>,
+    tx_opus_buf: Mutex<Vec<u8>>,
     tx_pkt_buf: Mutex<Vec<u8>>,
     mix_l: Mutex<Vec<f32>>,
     mix_r: Mutex<Vec<f32>>,
@@ -278,9 +444,12 @@ impl VoiceEngine {
             rx_thread,
             dsp: Mutex::new(VoiceDsp::new(0.012)),
             adpcm: Mutex::new(AdpcmState::new()),
+            #[cfg(feature = "opus")]
+            opus_enc: Mutex::new(OpusVoiceEncoder::new_mobile_16k().ok()),
             tx_seq: Mutex::new(0),
             tx_adpcm_buf: Mutex::new(Vec::with_capacity(200)),
-            tx_pkt_buf: Mutex::new(Vec::with_capacity(256)),
+            tx_opus_buf: Mutex::new(Vec::with_capacity(256)),
+            tx_pkt_buf: Mutex::new(Vec::with_capacity(320)),
             mix_l: Mutex::new(vec![0.0; FRAME_SAMPLES]),
             mix_r: Mutex::new(vec![0.0; FRAME_SAMPLES]),
         }
@@ -378,6 +547,8 @@ impl VoiceEngine {
         st.megaphone = false;
         st.has_token = false;
         st.token = [0u8; 32];
+        st.relay_caps = CAP_ADPCM_16K;
+        st.room_caps = CAP_ADPCM_16K;
         st.last_error.clear();
         st.speakers.clear();
         st.online_players.clear();
@@ -401,6 +572,17 @@ impl VoiceEngine {
         if let Ok(mut dsp) = self.dsp.lock() {
             dsp.set_noise_suppression(enabled);
         }
+    }
+
+    pub fn set_aggressive_nr(&self, aggressive: bool) {
+        if let Ok(mut dsp) = self.dsp.lock() {
+            dsp.set_aggressive_nr(aggressive);
+        }
+    }
+
+    pub fn set_opus_enabled(&self, enabled: bool) {
+        let mut st = self.state.lock().unwrap();
+        st.opus_enabled = enabled && has_opus();
     }
 
     pub fn set_deafen(&self, deafened: bool) {
@@ -643,28 +825,69 @@ impl VoiceEngine {
             return 0;
         }
 
-        let (sock_opt, addr_opt, range, flags) = {
+        let (sock_opt, addr_opt, range, base_flags, use_opus) = {
             let st = self.state.lock().unwrap();
             if !st.connected || (!st.is_admin && (st.mute_all || st.server_muted)) {
                 return 0;
             }
             let f = if st.megaphone && st.is_admin { FLAG_MEGAPHONE } else { 0 };
+            let opus = st.opus_enabled && (st.room_caps & CAP_OPUS_16K) != 0;
             (
                 st.socket.as_ref().and_then(|s| s.try_clone().ok()),
                 st.server_addr,
                 st.range,
                 f,
+                opus,
             )
         };
         let (Some(sock), Some(addr)) = (sock_opt, addr_opt) else {
             return 0;
         };
 
-        let mut adpcm_buf = self.tx_adpcm_buf.lock().unwrap();
-        {
-            let mut enc = self.adpcm.lock().unwrap();
-            enc.encode_frame(pcm, &mut adpcm_buf);
+        let mut flags = base_flags;
+        let mut tx_bytes_buf;
+        let tx_payload: &[u8];
+        #[cfg(feature = "opus")]
+        let encoded_opus = if use_opus && pcm.len() >= FRAME_SAMPLES {
+            let mut opus_buf = self.tx_opus_buf.lock().unwrap();
+            let mut enc_guard = self.opus_enc.lock().unwrap();
+            if let Some(enc) = enc_guard.as_mut() {
+                if enc.encode_frame(pcm, &mut opus_buf).is_ok() && !opus_buf.is_empty() {
+                    tx_bytes_buf = opus_buf.clone();
+                    flags |= FLAG_OPUS;
+                    true
+                } else {
+                    tx_bytes_buf = Vec::new();
+                    false
+                }
+            } else {
+                tx_bytes_buf = Vec::new();
+                false
+            }
+        } else {
+            tx_bytes_buf = Vec::new();
+            false
+        };
+        #[cfg(not(feature = "opus"))]
+        let encoded_opus = {
+            let _ = use_opus;
+            tx_bytes_buf = Vec::new();
+            false
+        };
+
+        if encoded_opus {
+            tx_payload = &tx_bytes_buf;
+        } else {
+            let mut adpcm_buf = self.tx_adpcm_buf.lock().unwrap();
+            {
+                let mut enc = self.adpcm.lock().unwrap();
+                enc.encode_frame(pcm, &mut adpcm_buf);
+            }
+            tx_bytes_buf.clear();
+            tx_bytes_buf.extend_from_slice(&adpcm_buf);
+            tx_payload = &tx_bytes_buf;
         }
+
         let mut seq_guard = self.tx_seq.lock().unwrap();
         *seq_guard = seq_guard.wrapping_add(1);
         let seq = *seq_guard;
@@ -674,8 +897,8 @@ impl VoiceEngine {
         pkt.extend_from_slice(&seq.to_le_bytes());
         pkt.push(range);
         pkt.push(flags);
-        pkt.extend_from_slice(&(adpcm_buf.len() as u16).to_le_bytes());
-        pkt.extend_from_slice(&adpcm_buf);
+        pkt.extend_from_slice(&(tx_payload.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(tx_payload);
         let _ = sock.send_to(&pkt, addr);
         1
     }
@@ -900,6 +1123,16 @@ impl VoiceEngine {
                                 st.connected = true;
                                 st.last_error.clear();
                                 st.last_pong = Instant::now();
+                                st.relay_caps = CAP_ADPCM_16K;
+                                st.room_caps = CAP_ADPCM_16K;
+                                // Advertise Opus/FEC/DTX capability (old relays ignore 0x12 cleanly).
+                                if has_opus() && st.opus_enabled {
+                                    if let Some(addr) = st.server_addr {
+                                        let mut cp = Vec::with_capacity(8);
+                                        encode_codec_caps_req(&mut cp, CLIENT_OPUS_CAPS);
+                                        let _ = sock.send_to(&cp, addr);
+                                    }
+                                }
                                 // Sync team state immediately if set
                                 if st.team_mode > 0 && !st.team_name.is_empty() {
                                     if let Some(addr) = st.server_addr {
@@ -924,6 +1157,20 @@ impl VoiceEngine {
                                 st.connected = true;
                                 st.last_error.clear();
                                 st.last_pong = Instant::now();
+                                if has_opus() && st.opus_enabled {
+                                    if let Some(addr) = st.server_addr {
+                                        let mut cp = Vec::with_capacity(8);
+                                        encode_codec_caps_req(&mut cp, CLIENT_OPUS_CAPS);
+                                        let _ = sock.send_to(&cp, addr);
+                                    }
+                                }
+                            }
+                        }
+                        PKT_CODEC_CAPS => {
+                            if let Some((relay_caps, room_caps)) = decode_codec_caps_res(payload) {
+                                let mut st = state.lock().unwrap();
+                                st.relay_caps = relay_caps;
+                                st.room_caps = room_caps;
                             }
                         }
                         PKT_ERROR => {
@@ -1114,7 +1361,7 @@ impl VoiceEngine {
                             }
                         }
                         PKT_AUDIO_DOWN => {
-                            // [u32 seq][u8 gain][i8 pan][u8 dist][u8 flags][u8 nlen][name][u16 alen][adpcm]
+                            // [u32 seq][u8 gain][i8 pan][u8 dist][u8 flags][u8 nlen][name][u16 alen][audio]
                             if payload.len() < 11 {
                                 continue;
                             }
@@ -1123,6 +1370,7 @@ impl VoiceEngine {
                             let pan = (payload[5] as i8) as f32 / 127.0;
                             let dist = payload[6];
                             let flags = payload[7];
+                            let is_opus = (flags & FLAG_OPUS) != 0;
                             let nlen = payload[8] as usize;
                             if payload.len() < 9 + nlen + 2 {
                                 continue;
@@ -1134,7 +1382,24 @@ impl VoiceEngine {
                             if payload.len() < astart + alen {
                                 continue;
                             }
-                            if AdpcmState::decode_frame(&payload[astart..astart + alen], &mut pcm_tmp) {
+                            let audio = &payload[astart..astart + alen];
+                            if is_opus {
+                                // DTX TOC-only packets can be 1 byte.
+                                if !audio.is_empty() && has_opus() {
+                                    let key = name.to_ascii_lowercase();
+                                    let mut st = state.lock().unwrap();
+                                    let pref = st.user_prefs.get(&key).copied();
+                                    let sp = st.speakers.entry(key).or_insert_with(|| {
+                                        let mut t = SpeakerTrack::new(name);
+                                        if let Some((v, m)) = pref {
+                                            t.user_vol = v;
+                                            t.local_muted = m;
+                                        }
+                                        t
+                                    });
+                                    sp.push_opus_frame(seq, audio.to_vec(), gain, pan, dist, flags);
+                                }
+                            } else if alen >= 4 && AdpcmState::decode_frame(audio, &mut pcm_tmp) {
                                 let key = name.to_ascii_lowercase();
                                 let mut st = state.lock().unwrap();
                                 let pref = st.user_prefs.get(&key).copied();
@@ -1237,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn jitter_buffer_plc_decays_and_reprimes_after_three_misses() {
+    fn jitter_buffer_plc_decays_and_reprimes_after_four_misses() {
         let mut sp = SpeakerTrack::new("Chisa".to_string());
         let tone: Vec<i16> = vec![10000; FRAME_SAMPLES];
         for seq in 1..=JITTER_TARGET_FRAMES as u32 {
@@ -1246,13 +1511,16 @@ mod tests {
         for _ in 0..JITTER_TARGET_FRAMES {
             assert!(sp.pop_frame().is_some());
         }
-        // Miss 1: PLC decays smoothly toward 0.65x.
+        // Miss 1..4: PLC decays smoothly along PLC_GAINS [0.75, 0.55, 0.35, 0.18].
         let p1 = sp.pop_frame().expect("1st missing frame uses PLC");
-        assert!(p1.pcm[FRAME_SAMPLES - 1] < 7000 && p1.pcm[FRAME_SAMPLES - 1] > 6000);
-        // Miss 2: PLC decays further toward 0.30x.
+        assert!(p1.pcm[FRAME_SAMPLES - 1] < 8000 && p1.pcm[FRAME_SAMPLES - 1] > 7000);
         let p2 = sp.pop_frame().expect("2nd missing frame uses PLC");
-        assert!(p2.pcm[FRAME_SAMPLES - 1] < 3500 && p2.pcm[FRAME_SAMPLES - 1] > 2500);
-        // Miss 3 (60 ms): returns None and re-primes.
+        assert!(p2.pcm[FRAME_SAMPLES - 1] < 6000 && p2.pcm[FRAME_SAMPLES - 1] > 5000);
+        let p3 = sp.pop_frame().expect("3rd missing frame uses PLC");
+        assert!(p3.pcm[FRAME_SAMPLES - 1] < 4000 && p3.pcm[FRAME_SAMPLES - 1] > 3000);
+        let p4 = sp.pop_frame().expect("4th missing frame uses PLC");
+        assert!(p4.pcm[FRAME_SAMPLES - 1] < 2200 && p4.pcm[FRAME_SAMPLES - 1] > 1400);
+        // Miss 5 (100 ms): returns None and re-primes.
         assert!(sp.pop_frame().is_none());
         assert!(!sp.primed);
         // Pushing 1 frame does not immediately unlock before reaching 4 frames.

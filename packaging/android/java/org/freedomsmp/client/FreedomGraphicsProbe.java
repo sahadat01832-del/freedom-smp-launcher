@@ -62,7 +62,7 @@ public final class FreedomGraphicsProbe {
     /** Refresh-rate selector value meaning Auto/Uncapped (highest supported panel mode). */
     public static final int DISPLAY_HZ_AUTO = 0;
     private static final int[] DISPLAY_HZ_OPTIONS = {0, 40, 60, 70, 90, 120};
-    private static final int PRESET_MODEL = 4;
+    private static final int PRESET_MODEL = 5;
 
     public static final int VULKAN_1_1 = 0x401000;
 
@@ -292,8 +292,9 @@ public final class FreedomGraphicsProbe {
         } else {
             defaultPreset = PRESET_STANDARD;
         }
-        // Version 1 stored the old 0..4 preset ids (Smooth/Standard/shader
-        // styles). Discard that value once so the new ladder starts clean.
+        // Version 1 stored old preset ids; versions < 5 also seeded blurry
+        // 65%/70%/75% render scales by default. Migrate once to sharp 100%
+        // (85% only in Safe Ultra-Low mode) while keeping later manual picks.
         int savedPreset = -1;
         if (sp.getInt(KEY_PRESET_MODEL, 1) >= PRESET_MODEL) {
             int stored = sp.getInt(KEY_ACTIVE_PRESET, -1);
@@ -301,7 +302,13 @@ public final class FreedomGraphicsProbe {
                 savedPreset = stored;
             }
         } else {
-            sp.edit().putInt(KEY_PRESET_MODEL, PRESET_MODEL).remove(KEY_ACTIVE_PRESET).apply();
+            SharedPreferences.Editor migEd = sp.edit()
+                    .putInt(KEY_PRESET_MODEL, PRESET_MODEL)
+                    .remove(KEY_ACTIVE_PRESET);
+            if (sp.contains(KEY_RENDER_SCALE) && sp.getInt(KEY_RENDER_SCALE, 100) <= 75) {
+                migEd.putInt(KEY_RENDER_SCALE, safeMode ? 85 : 100);
+            }
+            migEd.apply();
         }
         int finalPreset = (savedPreset >= 0) ? savedPreset : defaultPreset;
         if (safeMode) {
@@ -574,9 +581,9 @@ public final class FreedomGraphicsProbe {
     }
 
     // ---- Resolution scale preference (50%..100% in 5% steps) ----
-    // Defaults match the pre-existing env defaults: 70% on budget / safe-mode
-    // devices, 100% elsewhere. Applied offscreen by the native renderer only;
-    // the surface size is never changed.
+    // Default is sharp 100% native resolution on normal and budget phones;
+    // only Safe Ultra-Low mode drops to 85% (never 70% by default). Applied
+    // offscreen by the native renderer only; the surface size is never changed.
 
     private static int sanitizeRenderScale(int pct) {
         int clamped = Math.max(50, Math.min(100, pct));
@@ -584,7 +591,7 @@ public final class FreedomGraphicsProbe {
     }
 
     public static int getDefaultRenderScale(Context ctx) {
-        return (isBudgetDevice(ctx) || isSafeUltraLowMode(ctx)) ? 70 : 100;
+        return isSafeUltraLowMode(ctx) ? 85 : 100;
     }
 
     public static int getRenderScalePref(Context ctx) {
@@ -692,9 +699,9 @@ public final class FreedomGraphicsProbe {
 
     public static int presetResolutionScale(int preset) {
         switch (preset) {
-            case PRESET_VERY_LOW: return 65;
-            case PRESET_LOW: return 75;
-            case PRESET_MEDIUM: return 85;
+            case PRESET_VERY_LOW: return 85;
+            case PRESET_LOW: return 100;
+            case PRESET_MEDIUM: return 100;
             case PRESET_STANDARD: return 100;
             case PRESET_HIGH: return 100;
             case PRESET_VERY_HIGH: return 100;

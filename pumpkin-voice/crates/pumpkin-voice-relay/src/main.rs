@@ -25,8 +25,50 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use pumpkin_voice_core::codec::has_opus;
 use pumpkin_voice_core::protocol::*;
 use pumpkin_voice_core::spatial::{compute_spatial, PlayerPos, VoiceRange};
+
+fn relay_codec_caps() -> u8 {
+    if has_opus() {
+        CAPS_OPUS_FULL
+    } else {
+        CAP_ADPCM_16K
+    }
+}
+
+fn room_codec_caps(clients: &HashMap<String, Client>, room: &str) -> u8 {
+    let relay_caps = relay_codec_caps();
+    let mut eff = relay_caps;
+    let mut saw_any = false;
+    for c in clients.values() {
+        if c.room == room {
+            eff &= c.caps | CAP_ADPCM_16K;
+            saw_any = true;
+        }
+    }
+    if !saw_any {
+        relay_caps
+    } else {
+        eff | CAP_ADPCM_16K
+    }
+}
+
+fn broadcast_room_codec_caps(
+    socket: &UdpSocket,
+    clients: &HashMap<String, Client>,
+    room: &str,
+    buf: &mut Vec<u8>,
+) {
+    let relay_caps = relay_codec_caps();
+    let eff = room_codec_caps(clients, room);
+    encode_codec_caps_res(buf, relay_caps, eff);
+    for c in clients.values() {
+        if c.room == room && (c.caps & CAP_OPUS_16K) != 0 {
+            let _ = socket.send_to(buf, c.addr);
+        }
+    }
+}
 
 const ROSTER_FLAG_ADMIN: u8 = 1 << 0;
 const ROSTER_FLAG_SERVER_MUTED: u8 = 1 << 1;
@@ -291,6 +333,7 @@ struct Client {
     pos: PlayerPos,
     has_pos: bool,
     pos_seen: Option<Instant>, // last PKT_POS update; shop buys require freshness <= 10s
+    caps: u8,
     last_seen: Instant,
     last_spoke: Option<Instant>,
 }
@@ -1097,6 +1140,7 @@ fn main() {
                                 pos: prev.as_ref().map(|p| p.pos).unwrap_or_default(),
                                 has_pos: prev.as_ref().map(|p| p.has_pos).unwrap_or(false),
                                 pos_seen: prev.as_ref().and_then(|p| p.pos_seen),
+                                caps: CAP_ADPCM_16K,
                                 last_seen: Instant::now(),
                                 last_spoke: None,
                             },
@@ -1114,6 +1158,7 @@ fn main() {
                         if let Some(c) = clients.get(&key) {
                             send_auth_state(&socket, c, &key, mute_all, &server_muted, &mut send_buf);
                         }
+                        broadcast_room_codec_caps(&socket, &clients, DEFAULT_ROOM, &mut send_buf);
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
                         sync_npc_listeners(&clients);
                     }
@@ -1169,6 +1214,7 @@ fn main() {
                             pos: PlayerPos::default(),
                             has_pos: false,
                             pos_seen: None,
+                            caps: CAP_ADPCM_16K,
                             last_seen: Instant::now(),
                             last_spoke: None,
                         });
@@ -1176,9 +1222,11 @@ fn main() {
                         entry.addr = src;
                         entry.is_admin = is_admin;
                         entry.token = tok;
+                        entry.caps = CAP_ADPCM_16K;
                         entry.last_seen = Instant::now();
                         addr_to_name.insert(src, key.clone());
                         send_auth_state(&socket, entry, &key, mute_all, &server_muted, &mut send_buf);
+                        broadcast_room_codec_caps(&socket, &clients, DEFAULT_ROOM, &mut send_buf);
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
                         sync_npc_listeners(&clients);
                     }
@@ -1423,6 +1471,25 @@ fn main() {
                         }
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
                     }
+                    PKT_CODEC_CAPS => {
+                        let Some(key) = addr_to_name.get(&src).cloned() else { continue };
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let client_caps = (payload[0] | CAP_ADPCM_16K) & relay_codec_caps();
+                        let Some(room) = clients.get_mut(&key).map(|c| {
+                            c.caps = client_caps;
+                            c.last_seen = Instant::now();
+                            c.room.clone()
+                        }) else {
+                            continue;
+                        };
+                        let eff = room_codec_caps(&clients, &room);
+                        // Always reply directly to sender, and notify Opus peers if room_caps shifted.
+                        encode_codec_caps_res(&mut send_buf, relay_codec_caps(), eff);
+                        let _ = socket.send_to(&send_buf, src);
+                        broadcast_room_codec_caps(&socket, &clients, &room, &mut send_buf);
+                    }
                     PKT_AUDIO_UP => {
                         let Some(sender_key) = addr_to_name.get(&src).cloned() else { continue };
                         if payload.len() < 8 {
@@ -1431,11 +1498,13 @@ fn main() {
                         let seq = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
                         let range = VoiceRange::from_u8(payload[4]);
                         let req_flags = payload[5];
-                        let adpcm_len = u16::from_le_bytes([payload[6], payload[7]]) as usize;
-                        if payload.len() < 8 + adpcm_len {
+                        let codec_flags = req_flags & CODEC_FLAG_MASK;
+                        let is_opus = (codec_flags & FLAG_OPUS) != 0;
+                        let audio_len = u16::from_le_bytes([payload[6], payload[7]]) as usize;
+                        if payload.len() < 8 + audio_len {
                             continue;
                         }
-                        let adpcm = &payload[8..8 + adpcm_len];
+                        let audio = &payload[8..8 + audio_len];
 
                         let Some(sender) = clients.get_mut(&sender_key) else { continue };
                         let now = Instant::now();
@@ -1461,6 +1530,10 @@ fn main() {
                             if l_key == &sender_key || listener.room != s_room {
                                 continue;
                             }
+                            // Never feed raw Opus bytes into a legacy ADPCM-only listener.
+                            if is_opus && (listener.caps & CAP_OPUS_16K) == 0 {
+                                continue;
+                            }
                             let same_team = !s_team.is_empty() && s_team == listener.team;
                             let (gain, pan, dist, out_flags) = if is_mega {
                                 (1.0, 0.0, 0.0, FLAG_MEGAPHONE)
@@ -1484,12 +1557,21 @@ fn main() {
                                 }
                                 (g, p, d, 0)
                             };
-                            encode_audio_down(&mut send_buf, seq, gain, pan, dist, out_flags, &s_name, adpcm);
+                            encode_audio_down(
+                                &mut send_buf,
+                                seq,
+                                gain,
+                                pan,
+                                dist,
+                                out_flags | codec_flags,
+                                &s_name,
+                                audio,
+                            );
                             let _ = socket.send_to(&send_buf, listener.addr);
                         }
                         // Private Team-Only P2P chat (team_mode == 1) does not wake AI NPCs.
-                        if s_pos_fresh && s_team_mode != 1 && s_room == DEFAULT_ROOM && !adpcm.is_empty() {
-                            npc_ai.try_feed_audio(&s_name, &s_room, s_pos, adpcm);
+                        if s_pos_fresh && s_team_mode != 1 && s_room == DEFAULT_ROOM && !audio.is_empty() {
+                            npc_ai.try_feed_audio(&s_name, &s_room, s_pos, audio, is_opus);
                         }
                     }
                     PKT_POS => {
@@ -1701,6 +1783,7 @@ fn main() {
                                 pos: PlayerPos { x, y, z, yaw_deg: 0.0, dim },
                                 has_pos: true,
                                 pos_seen: Some(Instant::now()),
+                                caps: CAP_ADPCM_16K,
                                 last_seen: Instant::now(),
                                 last_spoke: None,
                             },
@@ -1716,6 +1799,7 @@ fn main() {
                         send_buf.push(nb.len().min(32) as u8);
                         send_buf.extend_from_slice(&nb[..nb.len().min(32)]);
                         let _ = socket.send_to(&send_buf, src);
+                        broadcast_room_codec_caps(&socket, &clients, &room_id, &mut send_buf);
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
                     }
                     PKT_EXT_POS => {
@@ -1752,12 +1836,17 @@ fn main() {
                         .map(|(k, _)| k.clone())
                         .collect();
                     let removed = !stale.is_empty();
+                    let mut touched_rooms: HashSet<String> = HashSet::new();
                     for k in stale {
                         if let Some(c) = clients.remove(&k) {
                             addr_to_name.remove(&c.addr);
+                            touched_rooms.insert(c.room);
                         }
                     }
                     if removed {
+                        for r in &touched_rooms {
+                            broadcast_room_codec_caps(&socket, &clients, r, &mut send_buf);
+                        }
                         send_roster_to_all(&socket, &clients, &server_muted, &teams, &mut send_buf);
                         sync_npc_listeners(&clients);
                     }
@@ -1919,8 +2008,38 @@ mod tests {
             pos: PlayerPos::default(),
             has_pos: false,
             pos_seen: None,
+            caps: CAP_ADPCM_16K,
             last_seen: Instant::now(),
             last_spoke: None,
+        }
+    }
+
+    #[test]
+    fn room_codec_caps_falls_back_in_mixed_rooms() {
+        let mut clients = HashMap::new();
+        let mut opus_a = mock_client("alice");
+        opus_a.caps = CAPS_OPUS_FULL;
+        let mut opus_b = mock_client("bob");
+        opus_b.caps = CAP_ADPCM_16K | CAP_OPUS_16K | CAP_INBAND_FEC | CAP_DTX;
+        clients.insert("alice".into(), opus_a);
+        clients.insert("bob".into(), opus_b);
+        let eff_opus = room_codec_caps(&clients, DEFAULT_ROOM);
+        if has_opus() {
+            assert_ne!(eff_opus & CAP_OPUS_16K, 0);
+            assert_eq!(eff_opus & CAP_OPUS_24K, 0);
+        } else {
+            assert_eq!(eff_opus, CAP_ADPCM_16K);
+        }
+        // Adding a legacy ADPCM-only client drops the room cleanly to ADPCM.
+        clients.insert("legacy".into(), mock_client("legacy"));
+        assert_eq!(room_codec_caps(&clients, DEFAULT_ROOM), CAP_ADPCM_16K);
+        // External rooms are negotiated independently.
+        let mut ext = mock_client("eve");
+        ext.room = "ext_room_123".into();
+        ext.caps = CAPS_OPUS_FULL;
+        clients.insert("ext_room_123|eve".into(), ext);
+        if has_opus() {
+            assert_eq!(room_codec_caps(&clients, "ext_room_123"), CAPS_OPUS_FULL);
         }
     }
 

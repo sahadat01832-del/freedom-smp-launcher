@@ -326,6 +326,7 @@ impl Default for FreedomPcState {
             cfg.voice_speaker_vol,
             cfg.voice_range_mode,
         );
+        voice.set_nr_mode(voice::VoiceNrMode::from_u8(cfg.voice_nr_mode));
         let (bg_tx, bg_rx) = mpsc::channel();
         let shader_packs = shader_pack_list::scan(&home.join("shaderpacks"));
         horizon_client::glb_avatars::init_runtime(
@@ -2035,6 +2036,9 @@ impl Game<'_> {
             self.freedom_pc.cfg.voice_speaker_vol,
             self.freedom_pc.cfg.voice_range_mode,
         );
+        self.freedom_pc
+            .voice
+            .set_nr_mode(voice::VoiceNrMode::from_u8(self.freedom_pc.cfg.voice_nr_mode));
         self.freedom_pc.cfg.save(&self.freedom_pc.home);
     }
 

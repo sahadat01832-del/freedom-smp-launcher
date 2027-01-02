@@ -10,10 +10,91 @@ use std::f32::consts::PI;
 const FFT_SIZE: usize = 256;
 const FFT_HOP: usize = 128;
 const FFT_BINS: usize = FFT_SIZE / 2 + 1;
+/// Soft spectral gain floor for natural "Clear / Studio" voice (zero metallic/underwater artifacts).
+pub const DENOISER_FLOOR_CLEAR: f32 = 0.22;
+/// Slightly tighter spectral gain floor for "Aggressive NR" mode (kept >= 0.20 for clean consonants).
+pub const DENOISER_FLOOR_AGGRESSIVE: f32 = 0.20;
+
+/// 2nd-order Butterworth low-pass biquad filter (zero heap allocations).
+/// Use before downsampling `48 kHz` audio to `24 kHz` (cutoff ~10.5 kHz) or `16 kHz` (cutoff ~7.2 kHz)
+/// to suppress aliasing distortion.
+#[derive(Clone, Debug)]
+pub struct LowPassFilter {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl LowPassFilter {
+    pub fn butterworth(sample_rate: f32, cutoff_hz: f32) -> Self {
+        let fc = cutoff_hz.clamp(100.0, sample_rate * 0.45);
+        let k = (PI * fc / sample_rate).tan();
+        let norm = 1.0 / (1.0 + std::f32::consts::SQRT_2 * k + k * k);
+        let b0 = k * k * norm;
+        let b1 = 2.0 * b0;
+        let b2 = b0;
+        let a1 = 2.0 * (k * k - 1.0) * norm;
+        let a2 = (1.0 - std::f32::consts::SQRT_2 * k + k * k) * norm;
+        Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    pub fn process_sample(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Anti-aliased 48 kHz -> 24 kHz (2:1) mono downsampler with a 10.5 kHz Butterworth LPF.
+pub fn downsample_48k_to_24k(lpf: &mut LowPassFilter, input: &[i16], out: &mut Vec<i16>) {
+    out.clear();
+    out.reserve(input.len() / 2);
+    let mut i = 0usize;
+    while i + 1 < input.len() {
+        let _ = lpf.process_sample(f32::from(input[i]) / 32768.0);
+        let y = lpf.process_sample(f32::from(input[i + 1]) / 32768.0);
+        out.push((y.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        i += 2;
+    }
+}
+
+/// Anti-aliased 48 kHz -> 16 kHz (3:1) mono downsampler with a 7.2 kHz Butterworth LPF.
+pub fn downsample_48k_to_16k(lpf: &mut LowPassFilter, input: &[i16], out: &mut Vec<i16>) {
+    out.clear();
+    out.reserve(input.len() / 3);
+    let mut i = 0usize;
+    while i + 2 < input.len() {
+        let _ = lpf.process_sample(f32::from(input[i]) / 32768.0);
+        let _ = lpf.process_sample(f32::from(input[i + 1]) / 32768.0);
+        let y = lpf.process_sample(f32::from(input[i + 2]) / 32768.0);
+        out.push((y.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        i += 3;
+    }
+}
 
 /// Lightweight real-time spectral noise canceller (16 kHz, 20 ms frames).
 /// Keeps a per-bin noise profile updated on noise-like frames (spectral flatness),
-/// then applies smoothed spectral subtraction. Pure Rust, no allocations per frame.
+/// then applies smoothed spectral subtraction with a softened gain floor (>= 0.20).
 #[derive(Clone, Debug)]
 pub struct SpectralDenoiser {
     in_buf: Vec<f32>,
@@ -22,6 +103,7 @@ pub struct SpectralDenoiser {
     window: [f32; FFT_SIZE],
     noise_psd: [f32; FFT_BINS],
     prev_gain: [f32; FFT_BINS],
+    gain_floor: f32,
     initialized: bool,
 }
 
@@ -39,10 +121,19 @@ impl SpectralDenoiser {
             window,
             noise_psd: [1e-8; FFT_BINS],
             prev_gain: [1.0; FFT_BINS],
+            gain_floor: DENOISER_FLOOR_CLEAR,
             initialized: false,
         };
         den.reset();
         den
+    }
+
+    pub fn set_gain_floor(&mut self, floor: f32) {
+        self.gain_floor = floor.clamp(DENOISER_FLOOR_AGGRESSIVE, 0.85);
+    }
+
+    pub fn gain_floor(&self) -> f32 {
+        self.gain_floor
     }
 
     pub fn reset(&mut self) {
@@ -151,7 +242,11 @@ impl SpectralDenoiser {
             let coeff = if raw_gain > prev { 0.55 } else { 0.25 };
             let smoothed = prev + (raw_gain - prev) * coeff;
             self.prev_gain[k] = smoothed;
-            let gain = if k == 0 { 1.0 } else { smoothed.max(0.04) };
+            let gain = if k == 0 {
+                1.0
+            } else {
+                smoothed.max(self.gain_floor)
+            };
             re[k] *= gain;
             im[k] *= gain;
         }
@@ -299,6 +394,21 @@ impl VoiceDsp {
         self.noise_suppression
     }
 
+    /// Switches between natural "Clear / Studio" suppression (floor 0.22) and
+    /// slightly stronger "Aggressive NR" (floor 0.20, still >= 0.20 to avoid artifacts).
+    pub fn set_aggressive_nr(&mut self, aggressive: bool) {
+        let floor = if aggressive {
+            DENOISER_FLOOR_AGGRESSIVE
+        } else {
+            DENOISER_FLOOR_CLEAR
+        };
+        self.denoiser.set_gain_floor(floor);
+    }
+
+    pub fn aggressive_nr(&self) -> bool {
+        self.denoiser.gain_floor() <= DENOISER_FLOOR_AGGRESSIVE + 0.001
+    }
+
     /// Processes a 20 ms PCM frame in-place. Returns `true` if voice activity passed the gate.
     pub fn process_frame(&mut self, pcm: &mut [i16]) -> bool {
         self.process_frame_with_bypass(pcm, false)
@@ -442,7 +552,7 @@ mod tests {
             }
         }
         let ratio = (output_energy / input_energy.max(1.0)).sqrt();
-        assert!(ratio < 0.35, "white noise was not suppressed enough: ratio={ratio}");
+        assert!(ratio < 0.50, "white noise was not suppressed enough: ratio={ratio}");
 
         let mut dsp = VoiceDsp::new(0.0);
         let mut speech_in = 0.0f32;
@@ -485,5 +595,45 @@ mod tests {
         dsp.process_frame(&mut frame);
         let rms = (frame.iter().map(|&s| (s as f32).powi(2)).sum::<f32>() / 320.0).sqrt();
         assert!(rms > 3000.0);
+    }
+
+    #[test]
+    fn anti_alias_lpf_attenuates_above_nyquist_on_48k_to_24k() {
+        let mut lpf = LowPassFilter::butterworth(48_000.0, 10_500.0);
+        // 1 kHz passband tone should stay strong after 48k -> 24k downsampling.
+        let pass: Vec<i16> = (0..960)
+            .map(|i| ((2.0 * PI * 1000.0 * i as f32 / 48_000.0).sin() * 12000.0) as i16)
+            .collect();
+        let mut out_pass = Vec::new();
+        downsample_48k_to_24k(&mut lpf, &pass, &mut out_pass);
+        assert_eq!(out_pass.len(), 480);
+        let pass_rms = (out_pass[80..].iter().map(|&s| (s as f32).powi(2)).sum::<f32>()
+            / (out_pass.len() - 80) as f32)
+            .sqrt();
+
+        // 18 kHz stopband tone (above 12 kHz Nyquist) must be heavily attenuated.
+        lpf.reset();
+        let stop: Vec<i16> = (0..960)
+            .map(|i| ((2.0 * PI * 18_000.0 * i as f32 / 48_000.0).sin() * 12000.0) as i16)
+            .collect();
+        let mut out_stop = Vec::new();
+        downsample_48k_to_24k(&mut lpf, &stop, &mut out_stop);
+        let stop_rms = (out_stop[80..].iter().map(|&s| (s as f32).powi(2)).sum::<f32>()
+            / (out_stop.len() - 80) as f32)
+            .sqrt();
+        assert!(pass_rms > 6500.0, "passband attenuated too much: {pass_rms}");
+        assert!(stop_rms < pass_rms * 0.45, "stopband leaked: stop={stop_rms} pass={pass_rms}");
+    }
+
+    #[test]
+    fn denoiser_floor_never_drops_below_soft_minimum() {
+        let mut dsp = VoiceDsp::new(0.0);
+        assert!((dsp.denoiser.gain_floor() - DENOISER_FLOOR_CLEAR).abs() < 1e-4);
+        assert!(dsp.denoiser.gain_floor() >= 0.20);
+        dsp.set_aggressive_nr(true);
+        assert!(dsp.aggressive_nr());
+        assert!(dsp.denoiser.gain_floor() >= 0.20);
+        dsp.denoiser.set_gain_floor(0.01);
+        assert!(dsp.denoiser.gain_floor() >= 0.20);
     }
 }
